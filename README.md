@@ -94,7 +94,7 @@ tar -xzf bubbleton-0.1.0-x86_64-linux.tar.gz -C ~/.local --strip-components=1
 
 ## More documentation
 
-- [Contributing and running the checks locally](CONTRIBUTING.md)
+- [Contributing](CONTRIBUTING.md)
 - [Platform details, file paths & Nix setup](docs/details.md)
 - [Changelog](CHANGELOG.md)
 - [Architecture & building from source](ARCHITECTURE.md)

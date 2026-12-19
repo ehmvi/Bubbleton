@@ -1,40 +1,28 @@
 # Contributing to Bubbleton
 
-Bug reports, documentation fixes and code changes are welcome. For a bug, [open an issue](https://github.com/ehmvi/Bubbleton/issues/new) with your OS, Bubbleton version or commit, steps to reproduce, and what you expected. For audio or plugin bugs, include the device or plugin name and version. Remove personal paths and private session data before sharing logs.
+[Open an issue](https://github.com/ehmvi/Bubbleton/issues/new) to report a bug or propose a feature.
+For bugs, include your OS, Bubbleton version and steps to reproduce. Describe the expected
+and actual behaviour. Name any device or plugin involved and remove private data from logs.
 
-## First change
+Discuss major changes in an issue before starting work. Small fixes can go straight to a pull request.
 
-1. [Fork Bubbleton](https://github.com/ehmvi/Bubbleton/fork) and clone your fork with a recent Git that supports SHA-256 repositories.
+## Development
 
-   ```sh
-   git clone https://github.com/YOUR-USERNAME/Bubbleton.git
-   cd Bubbleton
-   git switch -c fix/send-labels
-   ```
+See [build requirements](ARCHITECTURE.md#4-building-and-testing) and
+[rules for audio, plugins and session data](ARCHITECTURE.md#3-rules-for-changes).
 
-2. Set up a build environment.
+```sh
+tools/dev.sh run     # Launch a separate development session
+tools/dev.sh check   # Run formatting, Clippy, tests and a local release rehearsal
+```
 
-   - **NixOS or Apple Silicon with Nix** — The commands below enter the pinned build environment automatically when Cargo is unavailable. See the [build notes](ARCHITECTURE.md#4-building-and-testing) to enter it manually.
-   - **Ubuntu** — Install `build-essential pkg-config libjack-jackd2-dev` and [rustup](https://rustup.rs/). Run `rustup toolchain install` in the checkout to use the pinned toolchain.
-   - **macOS** — Install Xcode Command Line Tools with `xcode-select --install`, then install [rustup](https://rustup.rs/) and run `rustup toolchain install`.
+The development session uses separate settings and shares presets and racks in Documents.
+On Linux it runs without PipeWire.
 
-3. Run `tools/dev.sh check` for the same formatting, lint, test and release script checks as CI. It uses a temporary local Git remote for the release tests. No GitHub token, audio device or display is required. For a quick iteration, run a focused test such as `cargo test --locked send_band_and_knob_geometry`.
+## Pull requests
 
-   To try a UI change, run `tools/dev.sh run`. This builds your working tree and opens a second mixer with its own session, theme and cache in `target/dev-profile`. On Linux it runs offline from PipeWire. Presets and racks in Documents remain shared. Quit the development instance before trying another build.
-
-4. Commit your change and push your branch to your fork.
-
-   ```sh
-   git add src/ui/strip.rs
-   git commit -m "fix(ui): keep send labels clear of knobs"
-   git push -u origin HEAD
-   ```
-
-5. Open a pull request against `ehmvi/Bubbleton:main`. Describe the change and how you tested it. If you only have one platform, CI also runs on the other one.
-
-## Project conventions
-
-- Keep each pull request focused. Include a regression test when practical and a screenshot for visible changes.
-- Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/). To check the subject locally, run `git config core.hooksPath .githooks` once per clone.
-- For a user-visible change, add a short note under **Unreleased** in [CHANGELOG.md](CHANGELOG.md). Maintainers handle [versions and tags](docs/releasing.md).
-- Read the [architecture notes](ARCHITECTURE.md) before changing the audio callback, plugin threading or session format. The optional hardware and display tests have separate isolation instructions.
+- Target `main` with one focused change. Explain why it matters and how you tested it.
+- Add a regression test where practical. Include a screenshot for visible UI changes.
+- Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
+  Enable the local check with `git config core.hooksPath .githooks`.
+- Document user-visible changes under [Unreleased](CHANGELOG.md#unreleased). Maintainers handle [releases](docs/releasing.md).

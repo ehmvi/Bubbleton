@@ -139,21 +139,19 @@ Shared state between threads:
 
 ## 4. Building and testing
 
-`nix develop path:.` gives cargo, clippy, rustfmt and the run-time libraries; without Nix see
-the [contribution guide](CONTRIBUTING.md). Then:
+Use Git with SHA-256 repository support. Choose one build environment.
 
-```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-```
+- **Ubuntu** — Install `build-essential pkg-config libjack-jackd2-dev` and [rustup](https://rustup.rs/).
+- **macOS** — Install Xcode Command Line Tools (`xcode-select --install`) and [rustup](https://rustup.rs/).
+- **NixOS or Apple Silicon with Nix** — If Cargo is unavailable, `tools/dev.sh` enters the pinned
+  Nix shell automatically and builds the working tree.
 
-Why `path:.` (and `nix build path:.`): this repository stores its history with SHA-256
-object names, which Nix cannot read yet, so a plain `nix develop` in a clone fails with
-"unknown object format". `path:.` makes Nix take the folder as it is, without git. It copies
-the whole folder into the Nix store, so keep the build output out of it, for example with
-`export CARGO_TARGET_DIR=~/.cache/bubbleton-target`. For the same reason the flake is
-fetched from GitHub by archive URL (see the README), not as `github:ehmvi/Bubbleton`.
+With rustup, run `rustup toolchain install` in the checkout to install the pinned toolchain.
+Run `tools/dev.sh check` for the same checks as CI.
+
+For a manual Nix shell, use `nix develop path:.` to bypass Git object format detection.
+Nix copies the entire directory into the store, so keep build output outside the checkout
+with `export CARGO_TARGET_DIR=~/.cache/bubbleton-target`.
 
 `cargo test` needs no display and no audio server. The macOS integration test builds a small VST3
 factory using the platform C compiler and runs it through the real probe child.
