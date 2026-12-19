@@ -6,6 +6,10 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Send letters now sit beside the knobs in the expanded mixer so the arcs stay clear of the labels.
+
 ## [0.1.0] - 2026-12-19
 
 Bubbleton is a fast, lightweight live audio mixer and plugin host for macOS and Linux.

@@ -87,13 +87,18 @@ jobs:
 
   publish:
     name: Publish the release
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [build, macos]
     runs-on: ubuntu-24.04
     permissions:
+      actions: read
       contents: write
     steps:
       - uses: actions/checkout@v7
+      - name: Require successful CI for this commit on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/check-release-ci.sh "$(git rev-parse HEAD)"
       - uses: actions/download-artifact@v8
         with:
           pattern: bubbleton-*
@@ -104,6 +109,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.build.outputs.version }}
         run: |
+          (cd dist && sha256sum --check -- *.tar.gz.sha256 *.zip.sha256)
           tools/changelog.sh "$VERSION" > notes.md
           flags=""
           case "$VERSION" in *-*) flags="--prerelease" ;; esac

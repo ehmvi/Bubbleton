@@ -276,8 +276,8 @@ mod tests {
     fn changelog_filters_by_version() {
         assert_eq!(entries_since(""), WHATS_NEW);
         assert_eq!(entries_since("0.0.9"), WHATS_NEW);
-        assert!(entries_since("0.1.0").is_empty());
-        assert!(entries_since("0.2.0").is_empty());
+        assert!(entries_since(crate::model::VERSION).is_empty());
+        assert!(entries_since("999.0.0").is_empty());
         assert!(entries_since("bad").is_empty());
     }
 

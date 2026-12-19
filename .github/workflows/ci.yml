@@ -14,9 +14,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Tests never talk to an audio server.
-  PIPEWIRE_REMOTE: bubbleton-ci-none
-  JACK_NO_START_SERVER: "1"
 
 jobs:
   check:
@@ -34,12 +31,8 @@ jobs:
       - name: Install the Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: Format
-        run: cargo fmt --check
-      - name: Lint
-        run: cargo clippy --all-targets --locked -- -D warnings
-      - name: Test
-        run: cargo test --locked
+      - name: Format, lint, test and rehearse a release locally
+        run: tools/dev.sh check
 
   nix:
     name: Nix package (${{ matrix.os }})
