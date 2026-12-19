@@ -303,18 +303,18 @@ impl App {
         if let Some(t) = persist::load_theme() {
             super::style::set_theme(t);
         }
-        let (mut sess, existed) = persist::load_session();
+        let (sess, existed) = persist::load_session();
         // Native Login Items are opt-in. Only Linux manages an autostart file.
         let dirty = cfg!(target_os = "linux") && !sess.autostart_set;
+        let mut app = App::blank(sess);
         #[cfg(target_os = "linux")]
         if dirty {
             crate::shell::autostart::set(true);
-            sess.autostart_set = true;
+            app.sess.autostart_set = true;
         } else if crate::shell::autostart::enabled() {
             // Rewrites the entry so a moved program is still found (app-shell 2.6 step 2).
             crate::shell::autostart::set(true);
         }
-        let mut app = App::blank(sess);
         app.init_whats_new(existed);
         app.dirty = dirty;
         midi::spawn(app.midi.clone(), app.engine.clone());
