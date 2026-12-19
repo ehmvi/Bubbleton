@@ -152,7 +152,9 @@ impl Geo {
     }
 
     fn send_knob(&self, i: usize) -> Rect {
-        let x = self.x0 + if i.is_multiple_of(2) { 22.0 } else { 54.0 };
+        // Leave room for the letter on the left of each half-strip.
+        let column_width = (self.x1 - self.x0) / 2.0;
+        let x = self.x0 + column_width * (i % 2 + 1) as f32 - 14.0;
         let y = self.s0 + 30.0 * (i / 2) as f32 + 13.0;
         Rect::from_center_size(pos2(x, y), vec2(24.0, 24.0))
     }
@@ -519,8 +521,8 @@ pub(super) fn show_in_band(app: &mut App, ui: &mut egui::Ui, i: usize, rect: Rec
                 let (rect, change) = if band.expanded {
                     let rect = g.send_knob(k);
                     painter.text(
-                        rect.center() + vec2(-13.0, 8.0),
-                        Align2::LEFT_BOTTOM,
+                        rect.left_center() - vec2(2.0, 0.0),
+                        Align2::RIGHT_CENTER,
                         letter,
                         mono(TEXT_PT),
                         col(t.text),
@@ -1323,9 +1325,9 @@ mod tests {
         }
         let rect = Rect::from_min_max(pos2(0.0, 28.0), pos2(74.0, 620.0));
         let g = Geo::with_band(rect, SendBand::new(5, true));
-        assert_eq!(g.send_knob(0).center(), pos2(22.0, 169.0));
-        assert_eq!(g.send_knob(1).center(), pos2(54.0, 169.0));
-        assert_eq!(g.send_knob(4).center(), pos2(22.0, 229.0));
+        assert_eq!(g.send_knob(0).center(), pos2(23.0, 169.0));
+        assert_eq!(g.send_knob(1).center(), pos2(60.0, 169.0));
+        assert_eq!(g.send_knob(4).center(), pos2(23.0, 229.0));
         assert_eq!(g.send_knob(4).size(), vec2(24.0, 24.0));
         assert_eq!(g.vol.min.y, g.b + 5.0);
         assert_eq!(g.pan.center().y, g.vol.center().y);
