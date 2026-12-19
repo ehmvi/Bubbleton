@@ -140,7 +140,7 @@ Shared state between threads:
 ## 4. Building and testing
 
 `nix develop path:.` gives cargo, clippy, rustfmt and the run-time libraries; without Nix see
-the README. Then:
+the [contribution guide](CONTRIBUTING.md). Then:
 
 ```sh
 cargo fmt --check
