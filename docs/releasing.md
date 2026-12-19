@@ -1,56 +1,36 @@
-# Making a release
+# Releasing Bubbleton
 
-A release is a git tag `vX.Y.Z`. Pushing the tag builds two archives and publishes them together
-with SHA-256 checksums and the notes from `CHANGELOG.md`.
+Changes reach users when a maintainer pushes a new version tag. A push to `main` runs CI. Contributors can merge fixes and test the mixer between releases.
 
-- `bubbleton-X.Y.Z-x86_64-linux.tar.gz` targets glibc 2.35 or newer (Ubuntu 22.04 build).
-- `bubbleton-X.Y.Z-universal-macos.zip` contains an ad-hoc signed app for Apple Silicon
-  and Intel on macOS 14.2 or newer. The workflow verifies the signature and runs a
-  headless plugin probe after extraction. It does not notarize the app.
+## Prepare a version
 
-## Steps
-
-1. Make sure `main` is green (the CI workflow).
-2. Write the notes of the new version under `## [Unreleased]` in `CHANGELOG.md`.
-3. Rewrite `WHATS_NEW` in `src/ui/dialogs.rs`: it is the text of the "What's new" window,
-   shown once to people who had an older version. Commit both.
-4. Run the helper with the new version number:
+1. Review **Unreleased** in [CHANGELOG.md](../CHANGELOG.md). For in-app highlights, prepend versioned entries to `CHANGELOG` in [dialogs.rs](../src/ui/dialogs.rs). Keep older entries for users who skip versions.
+2. Commit the notes and run the helper from a clean checkout. Replace the example version with the next version number.
 
    ```sh
-   tools/release.sh 0.2.0
+   tools/release.sh 0.1.1
    ```
 
-   It sets the version in `Cargo.toml` and `Cargo.lock`, puts the notes under a dated
-   `## [0.2.0]` heading, commits as "chore(release): 0.2.0" and creates the tag `v0.2.0`. It pushes
-   nothing.
-5. Push the commit and the tag:
+   It makes one local commit updating the package version, Cargo lockfile, dated changelog and installation examples. A pre-release such as `0.2.0-rc.1` leaves the stable install instructions in place. Review `git show`. No tag has been created.
+3. Merge the preparation commit through a pull request or push it to `main`. Wait for [CI](https://github.com/ehmvi/Bubbleton/actions/workflows/ci.yml) to pass on that commit. Check out the merged commit and test that revision. If another change lands, review and test the new revision before publishing.
 
-   ```sh
-   git push origin main v0.2.0
-   ```
+## Publish the tested commit
 
-The Release workflow refuses a tag that does not match the version in `Cargo.toml`, or a
-version without notes in `CHANGELOG.md`. A version with a suffix (`0.2.0-rc.1`) is published
-as a pre-release.
+From an up-to-date, clean checkout of `main`, with Git push access and an authenticated GitHub CLI, run
 
-## Trying the build without releasing
+```sh
+tools/publish.sh 0.1.1
+```
 
-In the Actions tab, run the Release workflow by hand ("Run workflow"). It builds and tests
-as for a release and stores both archives as workflow artifacts without publishing them.
+The helper checks the version, release notes, remote `main`, tag availability and CI result. It pushes the exact commit ID as a new tag. The [Release workflow](https://github.com/ehmvi/Bubbleton/actions/workflows/release.yml) checks the tag against Cargo, runs tests, verifies both checksums and publishes the changelog section with the archives.
 
-On macOS, use the [universal build commands](../README.md#macos-142-or-newer) with Xcode
-Command Line Tools. On Linux, `cargo build --release && tools/package.sh` writes the
-Linux archive to `dist/`.
-A binary built inside the Nix dev shell only runs on a system with Nix, so do not hand such
-an archive out.
+- The Linux tarball targets x86-64 with glibc 2.35 or newer. It is built on Ubuntu 22.04.
+- The macOS zip contains an ad-hoc signed universal app for macOS 14.2 or newer. The workflow verifies the signature and probes the extracted app. The app is unnotarized.
 
-## Where the version lives
+Check the assets on the [release page](https://github.com/ehmvi/Bubbleton/releases). Re-run the failed job for a transient build failure. If the code needs a fix, prepare a new version. Never move a published tag. Nix installations and downloaded archives can retain the original contents.
 
-Only in `Cargo.toml`. The program (`model::VERSION`, the "What's new" title), the Nix
-package and the archive names all read it from there.
+## Rehearse without publishing
 
-## Toolchain
+Run `tools/test-release.sh` to exercise preparation and tag checks against a temporary local remote. For actual Linux and macOS archives, select **Actions → Release → Run workflow** on GitHub. Manual runs keep the builds as workflow artifacts, even when a tag is selected.
 
-`rust-toolchain.toml` pins the Rust version that CI and the release build use. Keep it
-equal to the version in the Nix dev shell (`nix develop path:. -c rustc --version`); after
-`nix flake update`, change both together.
+For local packaging use `cargo build --locked --release && tools/package.sh` on Linux. A binary built in a Nix dev shell depends on Nix store paths. Use the workflow archives for distribution.

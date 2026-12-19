@@ -74,7 +74,7 @@ Because this repository uses SHA-256 Git object names, reference it as an archiv
 
 ```nix
 {
-  inputs.bubbleton.url = "https://github.com/ehmvi/Bubbleton/archive/refs/heads/main.tar.gz";
+  inputs.bubbleton.url = "https://github.com/ehmvi/Bubbleton/archive/refs/tags/v0.1.0.tar.gz";
   inputs.bubbleton.inputs.nixpkgs.follows = "nixpkgs";
 
   outputs = { nixpkgs, bubbleton, ... }: {
@@ -89,7 +89,9 @@ Because this repository uses SHA-256 Git object names, reference it as an archiv
 }
 ```
 
-For a pinned release tag, use `https://github.com/ehmvi/Bubbleton/archive/refs/tags/v0.1.0.tar.gz`.
+To test a change before release, replace `refs/tags/v0.1.0` in the URL with the full commit ID.
+Run `nix flake lock` and rebuild your configuration. Quit the running mixer from the tray
+before reopening it. Closing the window alone keeps the old process running.
 Make sure PipeWire is enabled (`services.pipewire.enable = true;`).
 
 On Apple Silicon macOS with `nix-darwin` or Home Manager, use
