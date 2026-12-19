@@ -1,0 +1,166 @@
+//! Shared mixer device API. The main output clocks the engine on both platforms.
+#[cfg(target_os = "linux")]
+mod jack;
+#[cfg(target_os = "linux")]
+pub use jack::*;
+
+#[cfg(any(target_os = "macos", test))]
+mod bridge;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::*;
+
+/// What is running. Shown by Preferences and the top bar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Info {
+    /// Sample rates offered in Preferences.
+    pub rates: Vec<u32>,
+    /// Buffer sizes offered in Preferences.
+    pub blocks: Vec<usize>,
+    pub sr: f64,
+    pub block: usize,
+    /// Channels of the main input device (0 without one).
+    pub in_ch: usize,
+    /// Channels of the main output device.
+    pub out_ch: usize,
+    pub latency_ms: f64,
+    /// Name of the main output device actually used (for the top bar).
+    pub out_name: String,
+}
+
+/// A selectable device: name and number of available channels in that direction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dev {
+    pub name: String,
+    pub channels: usize,
+}
+
+const CLIENT_NAME: &str = "Bubbleton";
+/// Most flat channels per direction (main and extra groups together, holes included).
+const MAX_CH: usize = 512;
+/// Most MIDI-track events kept per callback.
+const MAX_EVENTS: usize = 512;
+const RATES: [u32; 4] = [44100, 48000, 88200, 96000];
+const BLOCKS: [usize; 7] = [32, 64, 128, 256, 512, 1024, 2048];
+
+/// `base` with `actual` added when missing, ascending.
+fn with_value<T: Ord + Copy>(base: &[T], actual: T) -> Vec<T> {
+    let mut v = base.to_vec();
+    if !v.contains(&actual) {
+        v.push(actual);
+    }
+    v.sort_unstable();
+    v
+}
+
+/// The info record. Latency: one buffer for the output, doubled when an input is running
+/// (audio-devices 2.5 item 8). JACK port latency ranges are not used: on PipeWire they depend on
+/// the device's own headroom settings and the simple figure stays comparable to the original.
+fn make_info(sr: u32, block: usize, in_ch: usize, out_ch: usize, out_name: &str) -> Info {
+    let bufs = if in_ch > 0 { 2.0 } else { 1.0 };
+    let latency_ms = if sr > 0 {
+        bufs * block as f64 * 1000.0 / sr as f64
+    } else {
+        0.0
+    };
+    Info {
+        rates: with_value(&RATES, sr),
+        blocks: with_value(&BLOCKS, block),
+        sr: sr as f64,
+        block,
+        in_ch,
+        out_ch,
+        latency_ms,
+        out_name: out_name.to_string(),
+    }
+}
+
+/// A MIDI event as the 3-byte channel message the rest of the program uses (midi.md: every
+/// channel-voice message 0x80..=0xEF). Program Change and Channel Pressure are 2 bytes;
+/// they get a third byte 0, as a Windows short message carries them. Everything else
+/// (system messages, SysEx, malformed lengths) gives `None`.
+fn channel_msg(bytes: &[u8]) -> Option<[u8; 3]> {
+    let msg = match *bytes {
+        [st @ 0xC0..=0xDF, d1] => [st, d1, 0],
+        [st @ 0x80..=0xEF, d1, d2] => [st, d1, d2],
+        _ => return None,
+    };
+    Some(msg)
+}
+
+/// Flush-to-zero and denormals-are-zero for the calling thread, so decaying signals (a muted
+/// Utility, reverb tails) never turn into slow subnormal floats.
+#[inline(always)]
+fn denormals_off() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut csr: u32 = 0;
+        // SAFETY: stmxcsr/ldmxcsr only read/write the local and MXCSR; FTZ (0x8000) and DAZ
+        // (0x0040) change denormal handling only.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &mut csr, options(nostack, preserves_flags));
+            if (csr & 0x8040) != 0x8040 {
+                csr |= 0x8040;
+                std::arch::asm!("ldmxcsr [{}]", in(reg) &csr, options(nostack, preserves_flags, readonly));
+            }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut fpcr: u64;
+        // SAFETY: reads and writes FPCR only; bit 24 (FZ) flushes denormals to zero.
+        unsafe {
+            std::arch::asm!("mrs {}, fpcr", out(reg) fpcr, options(nomem, nostack, preserves_flags));
+            fpcr |= 1 << 24;
+            std::arch::asm!("msr fpcr, {}", in(reg) fpcr, options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn info_lists_and_latency() {
+        let i = make_info(48000, 1024, 4, 2, "Steinberg UR22C Stereo Line (output)");
+        assert_eq!(i.rates, vec![44100, 48000, 88200, 96000]);
+        assert_eq!(i.blocks, vec![32, 64, 128, 256, 512, 1024, 2048]);
+        assert!((i.latency_ms - 42.666_666).abs() < 1e-3);
+        let i = make_info(44100, 480, 0, 2, "x");
+        assert_eq!(i.rates, vec![44100, 48000, 88200, 96000]);
+        assert_eq!(i.blocks, vec![32, 64, 128, 256, 480, 512, 1024, 2048]);
+        assert!((i.latency_ms - 480.0 * 1000.0 / 44100.0).abs() < 1e-9);
+        let i = make_info(192000, 16, 2, 2, "x");
+        assert_eq!(i.rates, vec![44100, 48000, 88200, 96000, 192000]);
+        assert_eq!(i.blocks[0], 16);
+        assert_eq!(make_info(0, 0, 0, 0, "").latency_ms, 0.0);
+    }
+
+    #[test]
+    fn midi_events_become_channel_messages() {
+        assert_eq!(channel_msg(&[0x90, 60, 100]), Some([0x90, 60, 100]));
+        assert_eq!(channel_msg(&[0xEF, 0, 64]), Some([0xEF, 0, 64]));
+        // Program Change and Channel Pressure are 2 bytes on JACK.
+        assert_eq!(channel_msg(&[0xC3, 5]), Some([0xC3, 5, 0]));
+        assert_eq!(channel_msg(&[0xD0, 77]), Some([0xD0, 77, 0]));
+        assert_eq!(channel_msg(&[0xC0, 5, 0]), Some([0xC0, 5, 0]));
+        // Truncated 3-byte messages, system messages, SysEx, data bytes: dropped.
+        assert_eq!(channel_msg(&[0x90, 60]), None);
+        assert_eq!(channel_msg(&[0xB0]), None);
+        assert_eq!(channel_msg(&[0xF8]), None);
+        assert_eq!(channel_msg(&[0xF2, 1, 2]), None);
+        assert_eq!(channel_msg(&[0xF0, 1, 2, 0xF7]), None);
+        assert_eq!(channel_msg(&[0x40, 1, 2]), None);
+        assert_eq!(channel_msg(&[]), None);
+    }
+
+    #[test]
+    fn denormals_are_flushed() {
+        denormals_off();
+        let tiny = std::hint::black_box(f32::MIN_POSITIVE);
+        let r = std::hint::black_box(tiny * 0.5);
+        assert_eq!(r, 0.0);
+    }
+}

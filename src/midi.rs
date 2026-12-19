@@ -1,0 +1,668 @@
+//! MIDI: routing of incoming messages, the mapping thread, mapping rules and texts.
+//! Spec: `midi`.
+//!
+//! Flow: the audio callback reads the JACK MIDI port and calls [`Shared::from_audio`] for every
+//! 3-byte channel message. Note and CC messages go to the mapping thread ([`spawn`]), which
+//! applies mappings to the engine at once and then queues the message for the UI. The UI takes
+//! [`Shared::take_ui`] every frame and applies the same mappings to its model
+//! ([`apply_to_strip`]) or, in Map Mode, learns.
+use crate::dsp::gain::{FADER_UNITY, fader_db};
+use crate::engine::EngineHandle;
+use crate::model::{DB_OFF, Kind, Map, Strip, Target};
+use parking_lot::{Mutex, RwLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub struct Shared {
+    /// Copy of `Session::maps` for the audio and MIDI threads. The UI replaces it whenever its
+    /// list differs.
+    pub maps: RwLock<Vec<Map>>,
+    /// True while MIDI Map Mode is on: the mapping thread then applies nothing.
+    pub map_mode: AtomicBool,
+    /// Messages waiting for the UI (Note Off, Note On, CC), in arrival order.
+    pub ui_queue: Mutex<Vec<[u8; 3]>>,
+    tx: crossbeam_channel::Sender<[u8; 3]>,
+    rx: crossbeam_channel::Receiver<[u8; 3]>,
+}
+
+/// Most messages kept for the UI. While the window is hidden nobody takes the queue, so the
+/// oldest entries are dropped beyond this.
+const UI_QUEUE_CAP: usize = 4096;
+
+impl Shared {
+    pub fn new() -> Arc<Shared> {
+        let (tx, rx) = crossbeam_channel::bounded(1024);
+        Arc::new(Shared {
+            maps: RwLock::new(Vec::new()),
+            map_mode: AtomicBool::new(false),
+            ui_queue: Mutex::new(Vec::new()),
+            tx,
+            rx,
+        })
+    }
+
+    /// Audio thread, realtime-safe (no allocation, no blocking). Routes one channel message:
+    /// forwards Note Off / Note On / CC to the mapping thread, and returns true if the message
+    /// must also be given to MIDI tracks (status 0x80..=0xEF, and not a CC whose key is mapped).
+    pub fn from_audio(&self, msg: [u8; 3]) -> bool {
+        let [status, d1, _] = msg;
+        let hi = status & 0xF0;
+        if matches!(hi, 0x80 | 0x90 | 0xB0) {
+            // A full channel means the mapping thread is far behind: dropping beats blocking.
+            let _ = self.tx.try_send(msg);
+        }
+        if hi == 0xB0 {
+            // A writer holds the lock only for a moment; treating that moment as "not mapped"
+            // lets at most one CC through to MIDI tracks.
+            if let Some(maps) = self.maps.try_read()
+                && maps.iter().any(|m| matches(m, status, d1))
+            {
+                return false;
+            }
+        }
+        (0x80..=0xEF).contains(&status)
+    }
+
+    /// UI thread: takes everything queued for the UI.
+    pub fn take_ui(&self) -> Vec<[u8; 3]> {
+        std::mem::take(&mut *self.ui_queue.lock())
+    }
+
+    /// UI thread: replaces the shared mapping copy if it differs from `maps`.
+    pub fn set_maps(&self, maps: &[Map]) {
+        if *self.maps.read() != maps {
+            *self.maps.write() = maps.to_vec();
+        }
+    }
+
+    /// Mapping thread: one message, as described on [`spawn`].
+    fn handle(&self, engine: &EngineHandle, msg: [u8; 3], found: &mut Vec<Map>) {
+        let [status, d1, d2] = msg;
+        if !self.map_mode.load(Ordering::Relaxed) && is_learnable(status, d2) {
+            self.collect(status, d1, d2, found);
+            if !found.is_empty() {
+                let mut eng = engine.engine.lock();
+                for m in found.iter() {
+                    eng.apply_map(m, status, d2);
+                }
+            }
+        }
+        self.push_ui(msg);
+        crate::shell::request_repaint();
+    }
+
+    /// Copies out, in session order, the mappings the mapping thread applies for a message.
+    /// A value of 0 does nothing on a toggle target.
+    fn collect(&self, status: u8, d1: u8, d2: u8, found: &mut Vec<Map>) {
+        found.clear();
+        let maps = self.maps.read();
+        found.extend(
+            maps.iter()
+                .filter(|m| matches(m, status, d1) && !(d2 == 0 && is_toggle(m.target)))
+                .copied(),
+        );
+    }
+
+    /// Queues a message for the UI, dropping the oldest beyond [`UI_QUEUE_CAP`].
+    fn push_ui(&self, msg: [u8; 3]) {
+        let mut q = self.ui_queue.lock();
+        if q.len() >= UI_QUEUE_CAP {
+            let excess = q.len() + 1 - UI_QUEUE_CAP;
+            q.drain(..excess);
+        }
+        q.push(msg);
+    }
+}
+
+/// Starts the mapping thread (runs for the life of the process). For each message: when Map
+/// Mode is off and the message is a CC or a Note On with velocity > 0, applies every matching
+/// mapping to the engine under its lock (`Engine::apply_map`); then, always, queues the
+/// message for the UI and calls `crate::shell::request_repaint()`.
+pub fn spawn(shared: Arc<Shared>, engine: EngineHandle) {
+    let rx = shared.rx.clone();
+    let res = std::thread::Builder::new().name("midi".into()).spawn(move || {
+        let mut found = Vec::new();
+        // `shared` owns a sender, so the channel never disconnects and this runs forever.
+        for msg in rx.iter() {
+            shared.handle(&engine, msg, &mut found);
+        }
+    });
+    if let Err(e) = res {
+        eprintln!("bubbleton: cannot start the MIDI thread: {e}");
+    }
+}
+
+/// True if `map` reacts to a message with this status byte and data1.
+pub fn matches(map: &Map, status: u8, d1: u8) -> bool {
+    map.msg == [status, d1]
+}
+
+/// True for the messages that drive mappings and learning: every CC, and Note On with
+/// velocity > 0.
+pub fn is_learnable(status: u8, d2: u8) -> bool {
+    match status & 0xF0 {
+        0xB0 => true,
+        0x90 => d2 > 0,
+        _ => false,
+    }
+}
+
+/// Targets that toggle (only the sign of the value matters).
+fn is_toggle(t: Target) -> bool {
+    matches!(t, Target::Active(_) | Target::Solo(_) | Target::DevOn(..))
+}
+
+/// What applying a mapping to the UI model did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Applied {
+    /// Nothing changed (index out of range, CC value 0 on a toggle, ...).
+    Nothing,
+    /// A strip field changed.
+    Strip,
+    /// `strip.plugins[i].enabled` was toggled; the caller copies it to the live device.
+    Device(usize),
+}
+
+/// Fader dB for a Vol or Send toggle by a note: off if it was on, else 0 dB.
+fn toggled_db(db: f32) -> f32 {
+    if db > DB_OFF { DB_OFF } else { 0.0 }
+}
+
+/// UI side of a mapping: applies `map` to the strip it targets (the caller found it by id)
+/// with the rules of `midi` section 2.5 (UI column), including "Solo is forced off
+/// on a Master" and "Solo does nothing on a Return".
+pub fn apply_to_strip(strip: &mut Strip, map: &Map, status: u8, d2: u8) -> Applied {
+    let note = match status & 0xF0 {
+        0xB0 => false,
+        0x90 if d2 > 0 => true,
+        _ => return Applied::Nothing,
+    };
+    let x = map.min + (map.max - map.min) * d2 as f32 / 127.0;
+    match map.target {
+        Target::Vol(_) => {
+            strip.vol = if note { toggled_db(strip.vol) } else { fader_db(x) };
+        }
+        Target::Pan(_) => {
+            strip.pan = if note { 0.0 } else { (2.0 * x - 1.0).clamp(-1.0, 1.0) };
+        }
+        Target::Send(_, i) => {
+            let Some(s) = strip.sends.get_mut(i as usize) else {
+                return Applied::Nothing;
+            };
+            *s = if note {
+                toggled_db(*s)
+            } else {
+                fader_db(FADER_UNITY * x)
+            };
+        }
+        _ if d2 == 0 => return Applied::Nothing,
+        Target::Active(_) => strip.active = !strip.active,
+        Target::Solo(_) => match strip.kind {
+            Kind::Master => strip.solo = false,
+            // Choice: the engine never solos a Return by MIDI, so the model does not either.
+            Kind::Return => return Applied::Nothing,
+            _ => strip.solo = !strip.solo,
+        },
+        Target::DevOn(_, i) => {
+            let Some(p) = strip.plugins.get_mut(i as usize) else {
+                return Applied::Nothing;
+            };
+            p.enabled = !p.enabled;
+            return Applied::Device(i as usize);
+        }
+    }
+    Applied::Strip
+}
+
+const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+
+/// "C3" for note 60, "C#3" for 61, ... (middle C = C3).
+pub fn note_name(note: u8) -> String {
+    format!("{}{}", NOTE_NAMES[(note % 12) as usize], note as i32 / 12 - 2)
+}
+
+fn is_note(status: u8) -> bool {
+    matches!(status & 0xF0, 0x80 | 0x90)
+}
+
+/// Long text of a message key for Preferences and status lines: "Note C3 ch1" or "CC 7 ch1".
+pub fn msg_text(msg: [u8; 2]) -> String {
+    let [status, d1] = msg;
+    let ch = (status & 0x0F) + 1;
+    if is_note(status) {
+        format!("Note {} ch{ch}", note_name(d1))
+    } else {
+        format!("CC {d1} ch{ch}")
+    }
+}
+
+/// Short text drawn on a mapped control in Map Mode: "N60" or "CC7".
+pub fn overlay_text(msg: [u8; 2]) -> String {
+    let [status, d1] = msg;
+    if is_note(status) {
+        format!("N{d1}")
+    } else {
+        format!("CC{d1}")
+    }
+}
+
+/// Text of a target for Preferences and status lines, e.g. "<strip> Volume". `send_name` is
+/// the name of the Return a `Send` target feeds; `device_name` the device of a `DevOn` target.
+///
+/// The spec names a send by its letter ("Send A" for index 0), so `send_name` is not used.
+/// An empty `device_name` means the index is out of range and gives "Device On".
+pub fn target_text(target: Target, strip_name: &str, send_name: &str, device_name: &str) -> String {
+    let _ = send_name;
+    let control = match target {
+        Target::Vol(_) => "Volume".to_string(),
+        Target::Pan(_) => "Pan".to_string(),
+        Target::Send(_, i) => match char::from_u32('A' as u32 + i as u32) {
+            Some(c) => format!("Send {c}"),
+            None => "Send".to_string(),
+        },
+        Target::Active(_) => "Track Activator".to_string(),
+        Target::Solo(_) => "Solo".to_string(),
+        Target::DevOn(..) if device_name.is_empty() => "Device On".to_string(),
+        Target::DevOn(..) => format!("{device_name} On"),
+    };
+    format!("{strip_name} {control}")
+}
+
+/// Target text looked up in a strip list: "(deleted)" when no strip has the target's id,
+/// otherwise [`target_text`] with the strip's name and, for `DevOn`, its top-level device.
+pub fn target_name(target: Target, strips: &[Strip]) -> String {
+    let Some(s) = strips.iter().find(|s| s.id == target.strip()) else {
+        return "(deleted)".to_string();
+    };
+    let dev = match target {
+        Target::DevOn(_, i) => s.plugins.get(i as usize).map_or("", |p| p.name.as_str()),
+        _ => "",
+    };
+    target_text(target, &s.name, "", dev)
+}
+
+/// Status text after learning: "Mapped <msg> to <target>".
+pub fn mapped_text(msg: [u8; 2], target_name: &str) -> String {
+    format!("Mapped {} to {target_name}", msg_text(msg))
+}
+
+/// Status text for a message received in Map Mode with no control picked.
+pub fn received_text(msg: [u8; 2]) -> String {
+    format!(
+        "Received {}. Click a control first, then press it again.",
+        msg_text(msg)
+    )
+}
+
+/// Label of one row of the mappings list in Preferences: "<msg>   ->   <target>".
+pub fn row_text(msg: [u8; 2], target_name: &str) -> String {
+    format!("{}   ->   {target_name}", msg_text(msg))
+}
+
+/// Hover text of a control in Map Mode. `msg` is the message mapped to it, if any.
+pub fn hover_text(target_name: &str, msg: Option<[u8; 2]>) -> String {
+    match msg {
+        Some(m) => format!("{target_name} (mapped to {})\nRight-click to remove", msg_text(m)),
+        None => format!("{target_name}\nClick, then press a button on your controller"),
+    }
+}
+
+/// True when the Preferences row shows Min and Max: a CC mapped to Vol, Pan or Send.
+pub fn has_range(map: &Map) -> bool {
+    map.msg[0] & 0xF0 == 0xB0 && matches!(map.target, Target::Vol(_) | Target::Pan(_) | Target::Send(..))
+}
+
+/// Min/Max display for a Vol or Send mapping: the fader value `v` gives (Send: `0.85 * v`), as
+/// "<x.x> dB", or "-inf dB" at or below -70 dB. Pan uses the strip's pan formatter instead.
+pub fn range_db_text(target: Target, v: f32) -> String {
+    let p = if matches!(target, Target::Send(..)) {
+        FADER_UNITY * v
+    } else {
+        v
+    };
+    let db = fader_db(p);
+    if p <= 0.0 || db <= DB_OFF {
+        "-inf dB".to_string()
+    } else {
+        format!("{db:.1} dB")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::PluginDesc;
+
+    fn map(msg: [u8; 2], target: Target, min: f32, max: f32) -> Map {
+        Map { msg, target, min, max }
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-4
+    }
+
+    #[test]
+    fn routing() {
+        let sh = Shared::new();
+        sh.set_maps(&[
+            map([0xB0, 7], Target::Vol(1), 0.0, 1.0),
+            map([0x90, 60], Target::Active(1), 0.0, 1.0),
+        ]);
+        // Note on (mapped or not) and note off reach tracks and the mapping thread.
+        assert!(sh.from_audio([0x90, 60, 100]));
+        assert!(sh.from_audio([0x91, 61, 100]));
+        assert!(sh.from_audio([0x80, 60, 0]));
+        // Mapped CC: mapping thread only. Same CC on another channel or controller: both.
+        assert!(!sh.from_audio([0xB0, 7, 64]));
+        assert!(sh.from_audio([0xB1, 7, 64]));
+        assert!(sh.from_audio([0xB0, 8, 64]));
+        // Pitch bend, pressure, program change: tracks only.
+        assert!(sh.from_audio([0xE0, 0, 64]));
+        assert!(sh.from_audio([0xD3, 10, 0]));
+        assert!(sh.from_audio([0xC0, 5, 0]));
+        assert!(sh.from_audio([0xA0, 60, 5]));
+        // System messages: nowhere.
+        assert!(!sh.from_audio([0xF8, 0, 0]));
+        assert!(!sh.from_audio([0xF0, 1, 2]));
+        let got: Vec<[u8; 3]> = sh.rx.try_iter().collect();
+        assert_eq!(
+            got,
+            vec![
+                [0x90, 60, 100],
+                [0x91, 61, 100],
+                [0x80, 60, 0],
+                [0xB0, 7, 64],
+                [0xB1, 7, 64],
+                [0xB0, 8, 64]
+            ]
+        );
+    }
+
+    #[test]
+    fn mapped_cc_passes_while_maps_are_written() {
+        let sh = Shared::new();
+        sh.set_maps(&[map([0xB0, 7], Target::Vol(1), 0.0, 1.0)]);
+        let _w = sh.maps.write();
+        assert!(sh.from_audio([0xB0, 7, 1]));
+    }
+
+    #[test]
+    fn full_channel_drops() {
+        let sh = Shared::new();
+        for _ in 0..2000 {
+            sh.from_audio([0x90, 1, 1]);
+        }
+        assert_eq!(sh.rx.len(), 1024);
+    }
+
+    #[test]
+    fn thread_collects_in_order_and_skips_zero_toggles() {
+        let sh = Shared::new();
+        sh.set_maps(&[
+            map([0xB0, 7], Target::Active(1), 0.0, 1.0),
+            map([0xB0, 7], Target::Vol(2), 0.0, 1.0),
+            map([0xB1, 7], Target::Vol(3), 0.0, 1.0),
+            map([0xB0, 7], Target::Send(3, 1), 0.0, 1.0),
+        ]);
+        let mut found = Vec::new();
+        sh.collect(0xB0, 7, 64, &mut found);
+        let t: Vec<Target> = found.iter().map(|m| m.target).collect();
+        assert_eq!(t, vec![Target::Active(1), Target::Vol(2), Target::Send(3, 1)]);
+        sh.collect(0xB0, 7, 0, &mut found);
+        let t: Vec<Target> = found.iter().map(|m| m.target).collect();
+        assert_eq!(t, vec![Target::Vol(2), Target::Send(3, 1)]);
+    }
+
+    #[test]
+    fn ui_queue_is_capped() {
+        let sh = Shared::new();
+        for i in 0..UI_QUEUE_CAP + 10 {
+            sh.push_ui([0x90, (i % 128) as u8, (i / 128) as u8]);
+        }
+        let q = sh.take_ui();
+        assert_eq!(q.len(), UI_QUEUE_CAP);
+        assert_eq!(q[0], [0x90, 10, 0]);
+        assert!(sh.take_ui().is_empty());
+    }
+
+    #[test]
+    fn learnable() {
+        assert!(is_learnable(0xB0, 0));
+        assert!(is_learnable(0x9F, 1));
+        assert!(!is_learnable(0x90, 0));
+        assert!(!is_learnable(0x80, 64));
+        assert!(!is_learnable(0xE0, 64));
+    }
+
+    fn track() -> Strip {
+        let mut s = Strip::new(Kind::Track, "Mic", 0, 2);
+        s.id = 1;
+        s.plugins.push(PluginDesc::builtin("builtin:limiter", "Limiter"));
+        s
+    }
+
+    #[test]
+    fn vol_cc() {
+        let mut s = track();
+        let m = map([0xB0, 7], Target::Vol(1), 0.0, 1.0);
+        assert_eq!(apply_to_strip(&mut s, &m, 0xB0, 127), Applied::Strip);
+        assert!(close(s.vol, 6.0));
+        apply_to_strip(&mut s, &m, 0xB0, 0);
+        assert_eq!(s.vol, -70.0);
+        // max = 0.85 puts the top of the controller at 0 dB.
+        let m = map([0xB0, 7], Target::Vol(1), 0.0, 0.85);
+        apply_to_strip(&mut s, &m, 0xB0, 127);
+        assert!(close(s.vol, 0.0));
+        // max = 0.24 puts the top of the controller at -36 dB.
+        let m = map([0xB0, 7], Target::Vol(1), 0.0, 0.24);
+        apply_to_strip(&mut s, &m, 0xB0, 127);
+        assert!(close(s.vol, -36.0));
+        // min > max inverts.
+        let m = map([0xB0, 7], Target::Vol(1), 1.0, 0.0);
+        apply_to_strip(&mut s, &m, 0xB0, 0);
+        assert!(close(s.vol, 6.0));
+        apply_to_strip(&mut s, &m, 0xB0, 127);
+        assert_eq!(s.vol, -70.0);
+        // min = max = 0.42 gives -24 dB whatever the value.
+        let m = map([0xB0, 7], Target::Vol(1), 0.42, 0.42);
+        apply_to_strip(&mut s, &m, 0xB0, 3);
+        assert!(close(s.vol, -24.0));
+    }
+
+    #[test]
+    fn pan_cc() {
+        let mut s = track();
+        let m = map([0xB0, 10], Target::Pan(1), 0.0, 1.0);
+        apply_to_strip(&mut s, &m, 0xB0, 0);
+        assert!(close(s.pan, -1.0));
+        apply_to_strip(&mut s, &m, 0xB0, 127);
+        assert!(close(s.pan, 1.0));
+        apply_to_strip(&mut s, &m, 0xB0, 64);
+        assert!(close(s.pan, 2.0 * 64.0 / 127.0 - 1.0));
+        let m = map([0xB0, 10], Target::Pan(1), 0.25, 0.75);
+        apply_to_strip(&mut s, &m, 0xB0, 0);
+        assert!(close(s.pan, -0.5));
+        apply_to_strip(&mut s, &m, 0xB0, 127);
+        assert!(close(s.pan, 0.5));
+    }
+
+    #[test]
+    fn send_cc() {
+        let mut s = track();
+        let m = map([0xB0, 7], Target::Send(1, 1), 0.0, 1.0);
+        assert_eq!(apply_to_strip(&mut s, &m, 0xB0, 127), Applied::Strip);
+        assert!(close(s.sends[1], 0.0));
+        assert_eq!(s.sends[0], -70.0);
+        apply_to_strip(&mut s, &m, 0xB0, 0);
+        assert_eq!(s.sends[1], -70.0);
+        let bad = map([0xB0, 7], Target::Send(1, 2), 0.0, 1.0);
+        assert_eq!(apply_to_strip(&mut s, &bad, 0xB0, 127), Applied::Nothing);
+    }
+
+    #[test]
+    fn note_toggles() {
+        let mut s = track();
+        let vol = map([0x90, 60], Target::Vol(1), 0.0, 1.0);
+        assert_eq!(apply_to_strip(&mut s, &vol, 0x90, 1), Applied::Strip);
+        assert_eq!(s.vol, -70.0);
+        apply_to_strip(&mut s, &vol, 0x90, 127);
+        assert_eq!(s.vol, 0.0);
+        s.vol = -12.0;
+        apply_to_strip(&mut s, &vol, 0x90, 5);
+        assert_eq!(s.vol, -70.0);
+
+        let send = map([0x90, 61], Target::Send(1, 0), 0.0, 1.0);
+        apply_to_strip(&mut s, &send, 0x90, 100);
+        assert_eq!(s.sends[0], 0.0);
+        apply_to_strip(&mut s, &send, 0x90, 100);
+        assert_eq!(s.sends[0], -70.0);
+
+        s.pan = 0.7;
+        let pan = map([0x90, 62], Target::Pan(1), 0.0, 1.0);
+        apply_to_strip(&mut s, &pan, 0x90, 100);
+        assert_eq!(s.pan, 0.0);
+
+        // Note off and velocity 0 do nothing.
+        assert_eq!(apply_to_strip(&mut s, &vol, 0x90, 0), Applied::Nothing);
+        assert_eq!(apply_to_strip(&mut s, &vol, 0x80, 64), Applied::Nothing);
+        assert_eq!(s.vol, -70.0);
+        assert_eq!(apply_to_strip(&mut s, &vol, 0xE0, 64), Applied::Nothing);
+    }
+
+    #[test]
+    fn switch_toggles() {
+        let mut s = track();
+        let act = map([0xB0, 1], Target::Active(1), 0.0, 1.0);
+        assert_eq!(apply_to_strip(&mut s, &act, 0xB0, 0), Applied::Nothing);
+        assert!(s.active);
+        assert_eq!(apply_to_strip(&mut s, &act, 0xB0, 1), Applied::Strip);
+        assert!(!s.active);
+        apply_to_strip(&mut s, &act, 0x90, 64);
+        assert!(s.active);
+
+        let solo = map([0xB0, 2], Target::Solo(1), 0.0, 1.0);
+        apply_to_strip(&mut s, &solo, 0xB0, 127);
+        assert!(s.solo);
+        apply_to_strip(&mut s, &solo, 0xB0, 127);
+        assert!(!s.solo);
+
+        let dev = map([0x90, 3], Target::DevOn(1, 0), 0.0, 1.0);
+        assert_eq!(apply_to_strip(&mut s, &dev, 0x90, 10), Applied::Device(0));
+        assert!(!s.plugins[0].enabled);
+        assert_eq!(apply_to_strip(&mut s, &dev, 0xB0, 0), Applied::Nothing);
+        assert!(!s.plugins[0].enabled);
+        apply_to_strip(&mut s, &dev, 0xB0, 9);
+        assert!(s.plugins[0].enabled);
+        let bad = map([0x90, 3], Target::DevOn(1, 1), 0.0, 1.0);
+        assert_eq!(apply_to_strip(&mut s, &bad, 0x90, 10), Applied::Nothing);
+    }
+
+    #[test]
+    fn solo_exceptions() {
+        let solo = map([0x90, 2], Target::Solo(1), 0.0, 1.0);
+        let mut m = Strip::new(Kind::Master, "Main", 0, 0);
+        m.solo = true;
+        assert_eq!(apply_to_strip(&mut m, &solo, 0x90, 1), Applied::Strip);
+        assert!(!m.solo);
+        apply_to_strip(&mut m, &solo, 0x90, 1);
+        assert!(!m.solo);
+        let mut r = Strip::new(Kind::Return, "Return", 0, 0);
+        assert_eq!(apply_to_strip(&mut r, &solo, 0x90, 1), Applied::Nothing);
+        assert!(!r.solo);
+        let mut g = Strip::new(Kind::Group, "Group", 0, 0);
+        apply_to_strip(&mut g, &solo, 0x90, 1);
+        assert!(g.solo);
+    }
+
+    #[test]
+    fn note_names() {
+        assert_eq!(note_name(0), "C-2");
+        assert_eq!(note_name(60), "C3");
+        assert_eq!(note_name(61), "C#3");
+        assert_eq!(note_name(127), "G8");
+        assert_eq!(note_name(23), "B-1");
+    }
+
+    #[test]
+    fn texts() {
+        assert_eq!(msg_text([144, 60]), "Note C3 ch1");
+        assert_eq!(msg_text([0x8F, 61]), "Note C#3 ch16");
+        assert_eq!(msg_text([176, 7]), "CC 7 ch1");
+        assert_eq!(msg_text([177, 10]), "CC 10 ch2");
+        assert_eq!(overlay_text([144, 60]), "N60");
+        assert_eq!(overlay_text([176, 7]), "CC7");
+
+        assert_eq!(target_text(Target::Vol(1), "Mic", "", ""), "Mic Volume");
+        assert_eq!(target_text(Target::Pan(1), "Mic", "", ""), "Mic Pan");
+        assert_eq!(target_text(Target::Send(1, 0), "Mic", "Reverb", ""), "Mic Send A");
+        assert_eq!(target_text(Target::Send(1, 1), "Mic", "", ""), "Mic Send B");
+        assert_eq!(
+            target_text(Target::Active(1), "Microphone", "", ""),
+            "Microphone Track Activator"
+        );
+        assert_eq!(target_text(Target::Solo(1), "Mic", "", ""), "Mic Solo");
+        assert_eq!(target_text(Target::DevOn(1, 0), "Mic", "", "Limiter"), "Mic Limiter On");
+        assert_eq!(target_text(Target::DevOn(1, 4), "Mic", "", ""), "Mic Device On");
+
+        let strips = vec![track()];
+        assert_eq!(target_name(Target::Vol(9), &strips), "(deleted)");
+        assert_eq!(target_name(Target::DevOn(1, 0), &strips), "Mic Limiter On");
+        assert_eq!(target_name(Target::DevOn(1, 1), &strips), "Mic Device On");
+        assert_eq!(target_name(Target::Send(1, 1), &strips), "Mic Send B");
+
+        assert_eq!(
+            mapped_text([144, 60], "Microphone Track Activator"),
+            "Mapped Note C3 ch1 to Microphone Track Activator"
+        );
+        assert_eq!(
+            received_text([176, 7]),
+            "Received CC 7 ch1. Click a control first, then press it again."
+        );
+        assert_eq!(row_text([176, 7], "Mic Volume"), "CC 7 ch1   ->   Mic Volume");
+        assert_eq!(
+            hover_text("Mic Volume", None),
+            "Mic Volume\nClick, then press a button on your controller"
+        );
+        assert_eq!(
+            hover_text("Mic Volume", Some([176, 7])),
+            "Mic Volume (mapped to CC 7 ch1)\nRight-click to remove"
+        );
+    }
+
+    #[test]
+    fn range() {
+        assert!(has_range(&map([176, 7], Target::Vol(1), 0.0, 1.0)));
+        assert!(has_range(&map([177, 7], Target::Pan(1), 0.0, 1.0)));
+        assert!(has_range(&map([176, 7], Target::Send(1, 0), 0.0, 1.0)));
+        assert!(!has_range(&map([144, 7], Target::Vol(1), 0.0, 1.0)));
+        assert!(!has_range(&map([176, 7], Target::Active(1), 0.0, 1.0)));
+        assert_eq!(range_db_text(Target::Vol(1), 1.0), "6.0 dB");
+        assert_eq!(range_db_text(Target::Vol(1), 0.85), "0.0 dB");
+        assert_eq!(range_db_text(Target::Vol(1), 0.0), "-inf dB");
+        assert_eq!(range_db_text(Target::Send(1, 0), 1.0), "0.0 dB");
+        assert_eq!(range_db_text(Target::Vol(1), 0.62), "-12.0 dB");
+    }
+
+    #[test]
+    fn thread_forwards_every_note_and_cc_to_the_ui() {
+        let sh = Shared::new();
+        // Strip 1 does not exist in the empty engine: the mapping is ignored there.
+        sh.set_maps(&[map([0xB0, 7], Target::Vol(1), 0.0, 1.0)]);
+        spawn(sh.clone(), EngineHandle::new());
+        let sent = [[0xB0, 7, 64], [0x90, 60, 100], [0x80, 60, 0], [0xE0, 0, 64]];
+        for m in sent {
+            sh.from_audio(m);
+        }
+        sh.map_mode.store(true, Ordering::Relaxed);
+        sh.from_audio([0xB0, 7, 1]);
+        let mut got = Vec::new();
+        for _ in 0..200 {
+            got.extend(sh.take_ui());
+            if got.len() >= 4 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(got, vec![[0xB0, 7, 64], [0x90, 60, 100], [0x80, 60, 0], [0xB0, 7, 1]]);
+    }
+}

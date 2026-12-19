@@ -1,0 +1,885 @@
+//! Bodies of built-in device tiles: parameter rows, value bars, toggles, the IR Loader and
+//! IR Capture buttons and texts. Spec: `ui-devices` (built-in panels) and
+//! `fx-ir` sections 2.8 and 2.13.
+use super::style::{col, mono, theme};
+use super::widgets;
+use super::{App, Cmd, DevLoc};
+use crate::builtin::{self, ircapture, ircapture::IrCapture, irloader::IrLoader};
+use crate::builtin::{gate::AdaptiveGate, tuner::StrobeTuner};
+use crate::device::{DevKind, DeviceRef, Param};
+use crate::dsp::tuner;
+use eframe::egui;
+use egui::{Align2, Id, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+/// Row pitch, row height and control width (ui-devices 2.5).
+const PITCH: f32 = 17.0;
+const ROW_H: f32 = 15.0;
+const CTRL_W: f32 = 72.0;
+/// Font size of labels, value texts and the status line.
+const FONT: f32 = 10.5;
+/// Pointer travel for the full range of a value bar; with Shift.
+const DRAG_PX: f32 = 150.0;
+const DRAG_PX_FINE: f32 = 600.0;
+
+const HINT_CAPTURE: &str = "Use two: IR Capture, then the plugin to copy, then IR Capture. Click Capture IR on either.";
+
+/// State owned by this module.
+#[derive(Default)]
+pub struct State {
+    /// Per-gate trigger level in dB and last display time.
+    triggers: std::collections::HashMap<usize, (f32, f64)>,
+    /// The value bar whose typed entry is open, with its edit buffer and whether it still has to
+    /// take the keyboard focus.
+    edit: Option<(Id, String, bool)>,
+    /// The value bar being dragged and its unrounded position `t` (0..1), so that the stepped
+    /// "rate" bar can move over several frames of small pointer moves.
+    drag: Option<(Id, f32)>,
+    /// An open "Load IR..." dialog: the IR Loader it is for and the channel its thread answers on.
+    dialog: Option<(DeviceRef, Receiver<Option<PathBuf>>)>,
+}
+
+/// Draws the panel of a built-in device. `rect` is the tile's body field
+/// `(x0 + 4, y0 + 22) .. (x1 - 4, y1 - 4)`, which every position of the spec is measured from.
+/// Sets `app.dirty` when a value changes.
+pub fn show(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, dev: &DeviceRef, loc: DevLoc, sidechain: Option<u32>) {
+    poll_dialog(app, ui);
+    let base = ui.scope_id().with(("panel", Arc::as_ptr(dev) as *const () as usize));
+    let gate = dev.imp.as_any().downcast_ref::<AdaptiveGate>();
+    if gate.is_some_and(|g| g.poll_learn().is_some()) {
+        app.touch();
+    }
+    let params = dev.imp.params();
+    let painter = ui.painter_at(rect);
+    let t = theme();
+    for (i, p) in params.iter().enumerate() {
+        let Some(row) = row_rect(rect, i) else { break };
+        painter.text(
+            pos2(rect.left() + 4.0, row.center().y),
+            Align2::LEFT_CENTER,
+            p.name,
+            mono(FONT),
+            col(t.text),
+        );
+        let c = ctrl_rect(rect, row);
+        let id = base.with(("fx", i));
+        if is_toggle(p.unit) {
+            let v = p.get();
+            if widgets::button(ui, c, &builtin::value_text(p.unit, v), v >= 0.5).clicked() {
+                p.set(if v >= 0.5 { 0.0 } else { 1.0 });
+                app.dirty = true;
+            }
+        } else if value_bar(app, ui, id, c, p) {
+            app.dirty = true;
+        }
+    }
+    match dev.kind {
+        DevKind::Gate => {
+            if let Some(gate) = gate {
+                gate_panel(app, ui, rect, gate, loc, sidechain);
+            }
+        }
+        DevKind::Tuner => {
+            if let Some(tuner) = dev.imp.as_any().downcast_ref::<StrobeTuner>() {
+                strobe(&painter, rect, tuner.update_ui(Instant::now()));
+                ui.ctx().request_repaint_after(Duration::from_millis(33));
+            }
+        }
+        DevKind::IrLoader => ir_loader(app, ui, rect, dev),
+        DevKind::IrCapture => ir_capture(ui, rect, dev),
+        _ => {}
+    }
+}
+
+/// Shared detector input picker. The outer option indicates a change, the inner one
+/// is the chosen strip, track input (zero), or the device's default (None).
+pub fn sidechain_combo(
+    ui: &mut egui::Ui,
+    id: Id,
+    rect: Rect,
+    label: &str,
+    own_text: &str,
+    current: Option<u32>,
+    strips: &[(u32, String)],
+) -> Option<Option<u32>> {
+    ui.painter().text(
+        rect.left_center(),
+        Align2::LEFT_CENTER,
+        label,
+        mono(FONT),
+        col(theme().text),
+    );
+    let selected = match current {
+        None => own_text,
+        Some(0) => "Track input",
+        Some(id) => strips.iter().find(|(i, _)| *i == id).map_or(own_text, |(_, name)| name),
+    };
+    let combo = Rect::from_min_max(pos2(rect.left() + 66.0, rect.top()), rect.max);
+    let response = widgets::combo_frame(ui, id, combo, selected, true);
+    let mut value = current;
+    egui::Popup::menu(&response).width(combo.width()).show(|ui| {
+        ui.set_min_width(combo.width());
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        ui.selectable_value(&mut value, None, own_text);
+        ui.selectable_value(&mut value, Some(0), "Track input")
+            .on_hover_text("This track before any of its devices");
+        ui.separator();
+        for (id, name) in strips {
+            ui.selectable_value(&mut value, Some(*id), name)
+                .on_hover_text("After its devices, before its fader");
+        }
+    });
+    (value != current).then_some(value)
+}
+
+fn gate_panel(app: &mut App, ui: &mut egui::Ui, f: Rect, gate: &AdaptiveGate, loc: DevLoc, sidechain: Option<u32>) {
+    let t = theme();
+    let (x0, x1, y0) = (f.left(), f.right(), f.top());
+    let learning = gate.is_learning();
+    let learn = Rect::from_min_size(pos2(x0 + 4.0, y0 + 20.0), vec2(76.0, 15.0));
+    let label = if learning { "Listening" } else { "Learn Noise" };
+    if widgets::button(ui, learn, label, learning).clicked() && !learning {
+        gate.start_learn();
+    }
+    let (learned, freqs) = gate.profile_tones();
+    let status_right = if learned && !learning { x1 - 18.0 } else { x1 - 4.0 };
+    let status = Rect::from_min_max(pos2(x0 + 84.0, learn.top()), pos2(status_right, learn.bottom()));
+    let (text, colour) = if learning {
+        let seconds = gate.learn_remaining_secs().ceil().max(1.0) as u32;
+        (format!("Don't play: {seconds} s"), t.orange)
+    } else if learned {
+        (format!("{} tones removed", freqs.len()), t.dim)
+    } else {
+        ("Mute the strings first".into(), t.dim)
+    };
+    ui.painter_at(status)
+        .text(status.left_center(), Align2::LEFT_CENTER, text, mono(FONT), col(colour));
+    let id = ui.scope_id().with("gate");
+    if learned && !learning {
+        ui.interact(status, id.with("tones"), Sense::hover()).on_hover_ui(|ui| {
+            if freqs.is_empty() {
+                ui.label("No steady tones in your noise. The gate is set to its level.");
+            } else {
+                let tones = freqs.iter().map(|hz| format!("{hz:.0}")).collect::<Vec<_>>().join(", ");
+                ui.label(format!("Hz: {tones}"));
+            }
+        });
+        let forget = Rect::from_min_max(pos2(x1 - 16.0, learn.top()), pos2(x1 - 4.0, learn.bottom()));
+        if widgets::button(ui, forget, "x", false)
+            .on_hover_text("Forget the noise")
+            .clicked()
+        {
+            gate.forget_noise();
+            app.dirty = true;
+        }
+    }
+
+    let row = Rect::from_min_max(pos2(x0 + 4.0, y0 + 37.0), pos2(x1 - 4.0, y0 + 54.0));
+    let strips = app.sidechain_strip_choices(loc.strip);
+    if let Some(new) = sidechain_combo(
+        ui,
+        id.with("source"),
+        row,
+        "Listens to",
+        "Its own sound",
+        sidechain,
+        &strips,
+    ) {
+        app.queue(Cmd::SetSidechain(loc, new));
+        gate.rebuild_bank_from_profile();
+    }
+
+    let (peak, gain, threshold) = gate.take_meters();
+    let now = ui.input(|i| i.time);
+    let level = app.panel_ui.trigger_level(gate as *const _ as usize, peak, now);
+    let painter = ui.painter();
+    let track = |label: &str, y: f32| {
+        let rect = Rect::from_min_max(pos2(x0 + 66.0, y), pos2(x1 - 4.0, y + 10.0));
+        painter.text(
+            pos2(x0 + 4.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            mono(FONT),
+            col(t.text),
+        );
+        painter.rect_filled(rect, 0.0, col(t.panel));
+        rect
+    };
+    let trigger = track("Trigger", y0 + 56.0);
+    let mut bar = trigger;
+    bar.set_width(trigger.width() * (level + 90.0) / 90.0);
+    painter.rect_filled(bar, 0.0, col(if gain > 0.5 { t.cyan } else { t.dim }));
+    let mark = (20.0 * threshold.max(1e-9).log10() + 90.0) / 90.0;
+    if mark > 0.0 {
+        let x = trigger.left() + mark.min(1.0) * trigger.width();
+        painter.vline(
+            x,
+            trigger.top() - 2.0..=trigger.bottom() + 2.0,
+            Stroke::new(1.5, col(t.text)),
+        );
+    }
+    let mut reduction = track("Reduction", y0 + 68.0);
+    let db = if gain > 0.0 { 20.0 * gain.log10() } else { -70.0 };
+    reduction.min.x = reduction.right() - reduction.width() * (db / -60.0).clamp(0.0, 1.0);
+    painter.rect_filled(reduction, 0.0, col(t.orange));
+    ui.ctx().request_repaint_after(Duration::from_millis(33));
+}
+
+impl State {
+    fn trigger_level(&mut self, key: usize, peak: f32, now: f64) -> f32 {
+        // After 90 / 40 seconds even a full-scale peak has decayed to the floor.
+        self.triggers.retain(|_, (_, last)| now - *last < 2.25);
+        let (level, last) = self.triggers.entry(key).or_insert((-90.0, now));
+        let db = 20.0 * peak.max(1e-5).log10();
+        *level = db.max(*level - 40.0 * (now - *last) as f32).clamp(-90.0, 0.0);
+        *last = now;
+        *level
+    }
+}
+
+fn strobe(painter: &egui::Painter, rect: Rect, snap: tuner::Snapshot) {
+    let t = theme();
+    let inner = rect.shrink(6.0);
+    let s = Rect::from_min_max(
+        pos2(inner.left() + 84.0, inner.top()),
+        pos2(inner.right(), inner.bottom() - 14.0),
+    );
+    let prop = egui::FontId::proportional;
+    if snap.has_note {
+        let colour = if snap.in_tune { t.orange } else { t.text };
+        painter.text(
+            inner.min,
+            Align2::LEFT_TOP,
+            tuner::note_name(snap.note),
+            mono(24.0),
+            col(colour),
+        );
+        painter.text(
+            inner.min + vec2(0.0, 29.0),
+            Align2::LEFT_TOP,
+            tuner::format_cents(snap.cents),
+            mono(13.0),
+            col(t.text),
+        );
+        painter.text(
+            inner.min + vec2(0.0, 45.0),
+            Align2::LEFT_TOP,
+            tuner::format_hz(snap.hz),
+            mono(9.5),
+            col(t.dim),
+        );
+    } else {
+        painter.text(inner.min, Align2::LEFT_TOP, "--", mono(24.0), col(t.dim));
+        painter.text(
+            inner.min + vec2(0.0, 31.0),
+            Align2::LEFT_TOP,
+            "Pluck a string",
+            prop(FONT),
+            col(t.dim),
+        );
+    }
+    painter.text(
+        inner.left_bottom(),
+        Align2::LEFT_BOTTOM,
+        "A4 = 440 Hz",
+        prop(9.5),
+        col(t.dim),
+    );
+
+    painter.rect_filled(s, 2.0, col(t.win_bg));
+    let row_h = (s.height() - 4.0) / 3.0;
+    let base = col(if snap.in_tune { t.orange } else { t.cyan });
+    for (k, (period, width, alpha)) in tuner::STROBE_ROWS.into_iter().enumerate() {
+        let y = s.top() + 2.0 + k as f32 * row_h;
+        let colour = base.gamma_multiply(if snap.has_note { alpha } else { tuner::IDLE_ALPHA });
+        let mut x = s.left() - period + period * snap.phase;
+        while x < s.right() {
+            let bar = Rect::from_min_max(
+                pos2(x.max(s.left()), y + 1.0),
+                pos2((x + width).min(s.right()), y + row_h - 1.0),
+            );
+            if bar.is_positive() {
+                painter.rect_filled(bar, 0.0, colour);
+            }
+            x += period;
+        }
+    }
+    painter.vline(
+        s.center().x,
+        s.y_range(),
+        Stroke::new(1.0, col(t.text).gamma_multiply(0.3)),
+    );
+    let (status, colour) = if snap.in_tune {
+        ("IN TUNE", t.orange)
+    } else if snap.has_note && snap.cents < 0.0 {
+        ("< FLAT", t.text)
+    } else if snap.has_note && snap.cents > 0.0 {
+        ("SHARP >", t.text)
+    } else {
+        ("NO SIGNAL", t.dim)
+    };
+    painter.text(
+        pos2(s.left(), inner.bottom()),
+        Align2::LEFT_BOTTOM,
+        "FLAT",
+        prop(9.5),
+        col(t.dim),
+    );
+    painter.text(
+        pos2(s.center().x, inner.bottom()),
+        Align2::CENTER_BOTTOM,
+        status,
+        prop(FONT),
+        col(colour),
+    );
+    painter.text(
+        inner.right_bottom(),
+        Align2::RIGHT_BOTTOM,
+        "SHARP",
+        prop(9.5),
+        col(t.dim),
+    );
+}
+
+/// Rect of parameter row `i`, or `None` when it does not fit in the field.
+fn row_rect(f: Rect, i: usize) -> Option<Rect> {
+    let top = f.top() + 3.0 + PITCH * i as f32;
+    (top + ROW_H <= f.bottom()).then(|| Rect::from_min_max(pos2(f.left(), top), pos2(f.right(), top + ROW_H)))
+}
+
+/// The 72 x 15 control at the right of a row.
+fn ctrl_rect(f: Rect, row: Rect) -> Rect {
+    Rect::from_min_max(
+        pos2(f.right() - 4.0 - CTRL_W, row.top()),
+        pos2(f.right() - 4.0, row.bottom()),
+    )
+}
+
+fn is_toggle(unit: &str) -> bool {
+    matches!(unit, "on" | "fmt")
+}
+
+/// Filled share of a value bar, `(v - min) / (max - min)` clamped to 0..1.
+fn fraction(v: f32, min: f32, max: f32) -> f32 {
+    if max > min {
+        ((v - min) / (max - min)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Value at bar position `t`. The "rate" unit only takes whole values (its texts are a table).
+fn value_at(t: f32, p: &Param) -> f32 {
+    let v = (p.min + t.clamp(0.0, 1.0) * (p.max - p.min)).clamp(p.min, p.max);
+    if p.unit == "rate" { v.round() } else { v }
+}
+
+/// New bar position after a vertical pointer move of `dy` points (positive downward).
+fn drag_t(t: f32, dy: f32, fine: bool) -> f32 {
+    (t - dy / if fine { DRAG_PX_FINE } else { DRAG_PX }).clamp(0.0, 1.0)
+}
+
+/// Text a typed entry starts with: the value text without a trailing " dB".
+fn entry_text(unit: &str, v: f32) -> String {
+    let s = builtin::value_text(unit, v);
+    s.strip_suffix(" dB").map(str::to_string).unwrap_or(s)
+}
+
+/// Value of a typed entry, `None` when the text is not a number. A balance is typed in the
+/// units of its text (50L .. 50R), so the number is divided by 50.
+fn typed_value(text: &str, p: &Param) -> Option<f32> {
+    let x = widgets::parse_value(text, p.unit)?;
+    let x = if p.unit == "bal" { x / 50.0 } else { x };
+    if x.is_nan() {
+        return None;
+    }
+    let t = if p.max > p.min {
+        ((x - p.min) / (p.max - p.min)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    Some(value_at(t, p))
+}
+
+/// The value bar of one parameter: drawing, drag, typed entry, double-click reset.
+/// Returns true when the value changed.
+fn value_bar(app: &mut App, ui: &mut egui::Ui, id: Id, c: Rect, p: &Param) -> bool {
+    let t = theme();
+    let st = &mut app.panel_ui;
+    let double = ui.input(|i| {
+        i.pointer.button_double_clicked(egui::PointerButton::Primary)
+            && i.pointer.interact_pos().is_some_and(|pos| c.contains(pos))
+    });
+    if let Some((eid, buf, first)) = st.edit.as_mut().filter(|e| e.0 == id) {
+        let _ = eid;
+        if double {
+            st.edit = None;
+            p.set(value_at(fraction(p.default, p.min, p.max), p));
+            return true;
+        }
+        ui.painter().rect_filled(c, 1.0, col(t.field));
+        ui.painter()
+            .rect_stroke(c, 1.0, Stroke::new(1.0, col(t.dim)), StrokeKind::Inside);
+        let edit = egui::TextEdit::singleline(buf)
+            .font(mono(FONT))
+            .text_color(col(t.text))
+            .frame(egui::Frame::NONE)
+            .margin(egui::Margin::ZERO)
+            .align(Align2::CENTER_CENTER)
+            .desired_width(c.width());
+        let r = ui.put(c, edit);
+        if *first {
+            r.request_focus();
+            *first = false;
+            return false;
+        }
+        // Enter, Escape and a click elsewhere all end with the focus lost; each commits.
+        if r.lost_focus() || !r.has_focus() {
+            let text = std::mem::take(buf);
+            st.edit = None;
+            if let Some(v) = typed_value(&text, p) {
+                p.set(v);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    let r = ui.interact(c, id, Sense::click_and_drag());
+    let mut changed = false;
+    if r.double_clicked() {
+        p.set(value_at(fraction(p.default, p.min, p.max), p));
+        st.edit = None;
+        changed = true;
+    } else if r.clicked() {
+        st.edit = Some((id, entry_text(p.unit, p.get()), true));
+    } else if r.dragged() {
+        let start = match st.drag {
+            Some((d, pos)) if d == id && !r.drag_started() => pos,
+            _ => fraction(p.get(), p.min, p.max),
+        };
+        let fine = ui.input(|i| i.modifiers.shift);
+        let pos = drag_t(start, r.drag_delta().y, fine);
+        st.drag = Some((id, pos));
+        let v = value_at(pos, p);
+        if v != p.get() {
+            p.set(v);
+            changed = true;
+        }
+    } else if st.drag.is_some_and(|d| d.0 == id) {
+        st.drag = None;
+    }
+
+    let v = p.get();
+    let painter = ui.painter_at(c);
+    painter.rect_filled(c, 1.0, col(t.field));
+    let frac = fraction(v, p.min, p.max);
+    if frac > 0.0 {
+        let fill = Rect::from_min_max(c.min, pos2(c.left() + frac * c.width(), c.bottom()));
+        painter.rect_filled(fill, 1.0, col(t.teal));
+    }
+    if r.hovered() || r.dragged() {
+        painter.rect_stroke(c, 1.0, Stroke::new(1.0, col(t.dim)), StrokeKind::Inside);
+    }
+    painter.text(
+        c.center(),
+        Align2::CENTER_CENTER,
+        builtin::value_text(p.unit, v),
+        mono(FONT),
+        col(t.text),
+    );
+    changed
+}
+
+/// Left and right button of the IR panels' button row (fx-ir 2.8).
+fn button_rects(f: Rect) -> (Rect, Rect) {
+    let y = f.top() + 3.0 + PITCH * 3.0 + 4.0;
+    let w = f.width() - 8.0;
+    let l = Rect::from_min_max(pos2(f.left() + 4.0, y), pos2(f.left() + 4.0 + w / 2.0 - 2.0, y + ROW_H));
+    let r = Rect::from_min_max(
+        pos2(f.left() + 4.0 + w / 2.0 + 2.0, y),
+        pos2(f.right() - 4.0, y + ROW_H),
+    );
+    (l, r)
+}
+
+/// Where the status line under the buttons starts, and the rect that clips it. Measured on
+/// screen 24e: the text starts 4 px below the buttons and only its rows 726 and 727 show, so
+/// the clip ends 2 px above the bottom of the field (730).
+fn status_geometry(f: Rect) -> (Pos2, Rect) {
+    let (l, _) = button_rects(f);
+    let clip = Rect::from_min_max(f.min, pos2(f.max.x, f.max.y - 2.0));
+    (Pos2::new(f.left() + 4.0, l.bottom() + 4.0), clip)
+}
+
+/// The status line under the buttons: font 10.5, `dim`, wrapped to the inner width.
+fn status_line(ui: &egui::Ui, f: Rect, text: String) {
+    let (pos, clip) = status_geometry(f);
+    let painter = ui.painter_at(clip);
+    let galley = painter.layout(text, mono(FONT), col(theme().dim), f.width() - 8.0);
+    painter.galley(pos, galley, col(theme().dim));
+}
+
+fn ir_loader(app: &mut App, ui: &mut egui::Ui, f: Rect, dev: &DeviceRef) {
+    let Some(ldr) = dev.imp.as_any().downcast_ref::<IrLoader>() else {
+        return;
+    };
+    let (l, r) = button_rects(f);
+    if widgets::button(ui, l, "Load IR...", false).clicked() && app.panel_ui.dialog.is_none() {
+        app.panel_ui.dialog = open_dialog().map(|rx| (dev.clone(), rx));
+    }
+    if widgets::button(ui, r, "IR Folder", false).clicked() {
+        open_ir_folder();
+    }
+    status_line(ui, f, ldr.status_text());
+}
+
+fn ir_capture(ui: &mut egui::Ui, f: Rect, dev: &DeviceRef) {
+    let Some(cap) = dev.imp.as_any().downcast_ref::<IrCapture>() else {
+        return;
+    };
+    let (l, r) = button_rects(f);
+    let busy = ircapture::is_capturing();
+    let label = if busy { "Capturing..." } else { "Capture IR" };
+    if widgets::button(ui, l, label, busy).clicked() && !busy {
+        cap.start_capture();
+    }
+    if widgets::button(ui, r, "IR Folder", false).clicked() {
+        open_ir_folder();
+    }
+    if busy {
+        // The button text and the status follow the audio thread.
+        ui.ctx().request_repaint();
+    }
+    let status = ircapture::status();
+    status_line(
+        ui,
+        f,
+        if status.is_empty() {
+            HINT_CAPTURE.to_string()
+        } else {
+            status
+        },
+    );
+}
+
+/// "IR Folder": create the folder (errors ignored, fx-ir 2.12) and open it.
+fn open_ir_folder() {
+    let dir = crate::paths::ir_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = open::that_detached(&dir);
+}
+
+/// Opens the "Load IR..." file dialog on its own thread, so the UI and the engine keep running.
+/// The answer (`None` = cancelled) arrives on the returned channel.
+fn open_dialog() -> Option<Receiver<Option<PathBuf>>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dir = crate::paths::ir_dir();
+    std::thread::Builder::new()
+        .name("ir-dialog".into())
+        .spawn(move || {
+            let mut d = rfd::FileDialog::new()
+                .add_filter("Impulse responses (*.wav)", &["wav"])
+                .add_filter("All files", &["*"]);
+            // The folder is not created for the dialog (fx-ir 2.12).
+            if dir.is_dir() {
+                d = d.set_directory(&dir);
+            }
+            let _ = tx.send(d.pick_file());
+        })
+        .ok()
+        .map(|_| rx)
+}
+
+/// Loads the file a finished "Load IR..." dialog returned.
+fn poll_dialog(app: &mut App, ui: &egui::Ui) {
+    let Some((dev, rx)) = &app.panel_ui.dialog else { return };
+    match rx.try_recv() {
+        Err(TryRecvError::Empty) => {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        Err(TryRecvError::Disconnected) | Ok(None) => app.panel_ui.dialog = None,
+        Ok(Some(path)) => {
+            if let Some(ldr) = dev.imp.as_any().downcast_ref::<IrLoader>() {
+                ldr.load_ir(&path);
+                app.dirty = true;
+            }
+            app.panel_ui.dialog = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{BUILTIN_IRCAPTURE, BUILTIN_IRLOADER, BUILTIN_LIMITER, BUILTIN_UTILITY, PluginDesc, Session};
+    use egui::vec2;
+
+    /// Field of a 190 x 109 tile at (22, 625): the Limiter of screen 24b.
+    fn field() -> Rect {
+        Rect::from_min_max(pos2(26.0, 647.0), pos2(207.0, 729.0))
+    }
+
+    #[test]
+    fn gate_peaks_decay_independently_at_40_db_per_second() {
+        let mut state = State::default();
+        assert_eq!(state.trigger_level(0, 0.0, 0.0), -90.0);
+        assert_eq!(state.trigger_level(1, 2.0, 0.0), 0.0);
+        assert_eq!(state.trigger_level(0, 0.1, 0.5), -20.0);
+        assert_eq!(state.trigger_level(1, 0.0, 0.75), -30.0);
+        assert_eq!(state.trigger_level(0, 0.0, 1.5), -60.0);
+        assert_eq!(state.trigger_level(1, 0.0, 4.0), -90.0);
+    }
+
+    fn labels(output: &egui::FullOutput) -> Vec<&str> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn gate_learn_and_forget() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        let desc = PluginDesc::builtin(crate::model::BUILTIN_GATE, "Adaptive Gate");
+        let dev = crate::device::load(&desc, 8000.0, 160).unwrap();
+        let gate = dev.imp.as_any().downcast_ref::<AdaptiveGate>().unwrap();
+        let loc = DevLoc {
+            strip: 0,
+            dev: 1,
+            chain: None,
+        };
+        let f = Rect::from_min_size(pos2(20.0, 20.0), vec2(222.0, 83.0));
+        let mut time = 0.0;
+        let mut step = |app: &mut App, events| {
+            time += 0.05;
+            let mut out = ctx.run_ui(input(events, time), |ui| show(app, ui, f, &dev, loc, Some(0)));
+            out.textures_delta.clear();
+            out
+        };
+        let idle = step(&mut app, vec![]);
+        for label in [
+            "Noise Reduction",
+            "Learn Noise",
+            "Mute the strings first",
+            "Listens to",
+            "Track input",
+            "Trigger",
+            "Reduction",
+        ] {
+            assert!(labels(&idle).contains(&label), "{label}");
+        }
+        let learn = pos2(55.0, 45.0);
+        step(&mut app, vec![egui::Event::PointerMoved(learn)]);
+        step(&mut app, vec![press(learn, true), press(learn, false)]);
+        let listening = step(&mut app, vec![]);
+        assert!(labels(&listening).contains(&"Listening"));
+        assert!(labels(&listening).contains(&"Don't play: 3 s"));
+        for _ in 0..150 {
+            dev.imp.process(&mut [0.01; 160], &mut [0.01; 160]);
+        }
+        step(&mut app, vec![]);
+        assert!(gate.profile_tones().0);
+        assert!(app.dirty && app.need_sync);
+        app.dirty = false;
+        let forget = pos2(232.0, 45.0);
+        step(&mut app, vec![egui::Event::PointerMoved(forget)]);
+        step(&mut app, vec![press(forget, true), press(forget, false)]);
+        assert!(!gate.profile_tones().0);
+        assert!(app.dirty);
+    }
+
+    #[test]
+    fn tuner_readout_and_strobe_rows() {
+        let ctx = egui::Context::default();
+        let mut snap = tuner::Snapshot::default();
+        for (cents, label) in [(0.0, "NO SIGNAL"), (-2.0, "< FLAT"), (2.0, "SHARP >"), (0.0, "IN TUNE")] {
+            snap.cents = cents;
+            snap.in_tune = snap.has_note && cents == 0.0;
+            let mut out = ctx.run_ui(input(vec![], 0.0), |ui| {
+                strobe(ui.painter(), Rect::from_min_size(Pos2::ZERO, vec2(322.0, 83.0)), snap);
+            });
+            out.textures_delta.clear();
+            let text = labels(&out);
+            assert!(text.contains(&label));
+            assert!(text.contains(&"A4 = 440 Hz"));
+            assert!(text.contains(&if snap.has_note { "A4" } else { "Pluck a string" }));
+            let bars = out
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(r) if r.rect.width() <= 13.0 => Some(r.rect),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(bars.iter().filter(|b| b.left() == 90.0).count(), 3);
+            assert!(bars.iter().all(|b| b.left() >= 90.0 && b.right() <= 316.0));
+            snap.has_note = true;
+            snap.note = 69;
+            snap.hz = 440.0;
+        }
+    }
+
+    #[test]
+    fn rows_and_controls() {
+        let f = field();
+        let tops: Vec<f32> = (0..7).filter_map(|i| row_rect(f, i)).map(|r| r.top()).collect();
+        // Four rows fit (y 650/667/684/701); Utility's Phase L, Phase R and Mute are not drawn.
+        assert_eq!(tops, vec![650.0, 667.0, 684.0, 701.0]);
+        let c = ctrl_rect(f, row_rect(f, 0).unwrap());
+        assert_eq!((c.left(), c.right(), c.height()), (131.0, 203.0, 15.0));
+        // IR button row of screen 24e (field 418..599): 422..506 and 511..595, y 705..719.
+        let f2 = Rect::from_min_max(pos2(418.0, 647.0), pos2(599.0, 729.0));
+        let (l, r) = button_rects(f2);
+        assert_eq!((l.left(), l.right(), l.top(), l.bottom()), (422.0, 506.5, 705.0, 720.0));
+        assert_eq!((r.left(), r.right()), (510.5, 595.0));
+        // Status line of 24e (tile 625..734, field 647..730): starts at 724, clipped at 728.
+        let f3 = Rect::from_min_max(pos2(418.0, 647.0), pos2(599.0, 730.0));
+        let (pos, clip) = status_geometry(f3);
+        assert_eq!((pos.x, pos.y, clip.bottom()), (422.0, 724.0, 728.0));
+    }
+
+    #[test]
+    fn bar_maths() {
+        let gain = Param::new("Gain", "dB", 0.0, 24.0, 0.0);
+        assert_eq!(fraction(0.0, 0.0, 24.0), 0.0);
+        assert_eq!(fraction(12.0, 0.0, 24.0), 0.5);
+        assert_eq!(fraction(30.0, 0.0, 24.0), 1.0);
+        assert_eq!(fraction(1.0, 1.0, 1.0), 0.0);
+        // 150 px up covers the range; 600 px with Shift.
+        assert_eq!(drag_t(0.0, -150.0, false), 1.0);
+        assert_eq!(drag_t(0.0, -150.0, true), 0.25);
+        assert_eq!(drag_t(0.5, 75.0, false), 0.0);
+        assert_eq!(drag_t(0.5, 1000.0, false), 0.0);
+        assert_eq!(value_at(0.5, &gain), 12.0);
+        let rate = Param::new("Save At", "rate", 0.0, 5.0, 0.0);
+        assert_eq!(value_at(0.29, &rate), 1.0);
+        assert_eq!(value_at(0.31, &rate), 2.0);
+        // Small moves accumulate in `t` and step the rate once enough travel is reached.
+        let mut t = 0.0;
+        for _ in 0..14 {
+            t = drag_t(t, -1.0, false);
+        }
+        assert_eq!(value_at(t, &rate), 0.0);
+        for _ in 0..2 {
+            t = drag_t(t, -1.0, false);
+        }
+        assert_eq!(value_at(t, &rate), 1.0);
+    }
+
+    #[test]
+    fn entry_texts() {
+        assert_eq!(entry_text("dB", 0.0), "0.0");
+        assert_eq!(entry_text("dB", -0.3), "-0.3");
+        assert_eq!(entry_text("ms", 100.0), "100 ms");
+        assert_eq!(entry_text("%", 100.0), "100 %");
+        assert_eq!(entry_text("bal", -0.5), "25L");
+        assert!(is_toggle("on") && is_toggle("fmt") && !is_toggle("rate") && !is_toggle("bal"));
+    }
+
+    fn devices() -> Vec<DeviceRef> {
+        [BUILTIN_LIMITER, BUILTIN_UTILITY, BUILTIN_IRLOADER, BUILTIN_IRCAPTURE]
+            .iter()
+            .map(|p| crate::device::load(&PluginDesc::builtin(p, ""), 48000.0, 256).unwrap())
+            .collect()
+    }
+
+    fn frame(ctx: &egui::Context, app: &mut App, devs: &[DeviceRef], input: egui::RawInput) {
+        let out = ctx.run_ui(input, |ui| {
+            for (k, d) in devs.iter().enumerate() {
+                let x0 = 22.0 + 196.0 * k as f32;
+                let f = Rect::from_min_max(pos2(x0 + 4.0, 647.0), pos2(x0 + 186.0, 729.0));
+                show(
+                    app,
+                    ui,
+                    f,
+                    d,
+                    DevLoc {
+                        strip: 0,
+                        dev: k,
+                        chain: None,
+                    },
+                    None,
+                );
+            }
+        });
+        out.drop_without_applying_deltas();
+    }
+
+    fn input(events: Vec<egui::Event>, t: f64) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 760.0))),
+            time: Some(t),
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn press(pos: Pos2, down: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: down,
+            modifiers: Default::default(),
+        }
+    }
+
+    /// Runs the four panels headless and drives the Limiter's Gain bar and Utility's Mono toggle.
+    #[test]
+    fn headless_panels() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        let devs = devices();
+        let mut t = 0.0;
+        let mut step = |app: &mut App, ev: Vec<egui::Event>| {
+            t += 0.05;
+            frame(&ctx, app, &devs, input(ev, t));
+        };
+        for _ in 0..3 {
+            step(&mut app, vec![]);
+        }
+        assert!(!app.dirty);
+        // Drag the Limiter's Gain bar (row 0, x 131..203, y 650..665) up by 75 px: half range.
+        let at = pos2(160.0, 657.0);
+        step(&mut app, vec![egui::Event::PointerMoved(at)]);
+        step(&mut app, vec![press(at, true)]);
+        for k in 1..=15 {
+            step(
+                &mut app,
+                vec![egui::Event::PointerMoved(at - vec2(0.0, 5.0 * k as f32))],
+            );
+        }
+        step(&mut app, vec![press(at - vec2(0.0, 75.0), false)]);
+        let gain = &devs[0].imp.params()[0];
+        // The few points before egui decides it is a drag are not counted.
+        assert!(gain.get() > 10.0 && gain.get() <= 12.0, "{}", gain.get());
+        assert!(app.dirty);
+        // Double-click resets to the default.
+        app.dirty = false;
+        for _ in 0..2 {
+            step(&mut app, vec![press(at, true)]);
+            step(&mut app, vec![press(at, false)]);
+        }
+        step(&mut app, vec![]);
+        assert_eq!(gain.get(), 0.0);
+        assert!(app.dirty);
+        assert!(app.panel_ui.edit.is_none());
+        // Utility's Mono toggle (row 3, tile 2: x 327..399, y 701..716).
+        let mono_at = pos2(360.0, 708.0);
+        step(&mut app, vec![egui::Event::PointerMoved(mono_at)]);
+        step(&mut app, vec![press(mono_at, true)]);
+        step(&mut app, vec![press(mono_at, false)]);
+        assert_eq!(devs[1].imp.params()[3].get(), 1.0);
+        for _ in 0..3 {
+            step(&mut app, vec![]);
+        }
+    }
+}

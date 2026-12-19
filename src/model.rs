@@ -1,0 +1,807 @@
+//! Serialised data model: session, presets, theme, plugin catalogue.
+//! Field names, field order and enum forms stay stable across versions.
+use serde::{Deserialize, Serialize};
+
+/// Version this build is equivalent to. Used for `Session::seen_version`.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Whether a changelog entry is newer than the last seen version. A longer
+/// version wins on a shared prefix, so 0.3.0 follows 0.3.
+pub fn version_newer(entry: &str, seen: &str) -> bool {
+    fn parse(version: &str) -> Option<Vec<u32>> {
+        version.trim().split('.').map(|part| part.parse().ok()).collect()
+    }
+
+    let seen = if seen.is_empty() { "0" } else { seen };
+    matches!((parse(entry), parse(seen)), (Some(entry), Some(seen)) if entry > seen)
+}
+
+/// Display name and `PluginDesc::name` of a rack. A rack has `path == ""` and `chains == Some(..)`.
+pub const RACK_NAME: &str = "Audio Effect Rack";
+
+pub const BUILTIN_LIMITER: &str = "builtin:limiter";
+pub const BUILTIN_UTILITY: &str = "builtin:utility";
+pub const BUILTIN_GATE: &str = "builtin:gate";
+pub const BUILTIN_IRLOADER: &str = "builtin:irloader";
+pub const BUILTIN_IRCAPTURE: &str = "builtin:ircapture";
+pub const BUILTIN_TUNER: &str = "builtin:tuner";
+
+/// Built-in device paths and display names in browser order.
+pub const BUILTINS: &[(&str, &str)] = &[
+    (BUILTIN_LIMITER, "Limiter"),
+    (BUILTIN_UTILITY, "Utility"),
+    (BUILTIN_GATE, "Adaptive Gate"),
+    (BUILTIN_IRLOADER, "IR Loader"),
+    (BUILTIN_IRCAPTURE, "IR Capture"),
+    (BUILTIN_TUNER, "Strobe Tuner"),
+];
+
+/// dB value that means "off / minus infinity" for volumes and sends.
+pub const DB_OFF: f32 = -70.0;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Session {
+    /// Only filled while loading and saving. At runtime the strips live in `ui::App::chans`.
+    pub strips: Vec<Strip>,
+    pub audio: AudioCfg,
+    pub plugin_dirs: Vec<String>,
+    /// Plugin catalogue shown in the browser (result of the last scan).
+    pub plugins: Vec<Entry>,
+    pub autostart_set: bool,
+    /// Names of the MIDI inputs that are ticked in Preferences.
+    pub midi_in: Vec<String>,
+    pub maps: Vec<Map>,
+    /// Name of the current preset, or "".
+    pub preset: String,
+    pub seen_version: String,
+    /// Show knobs for sends and pan on all strips.
+    pub expanded: bool,
+    /// Selected theme label. The colours are stored in theme.json.
+    pub theme: String,
+}
+
+/// Audio settings. The field names are those of the Windows program so that files stay
+/// compatible.
+/// - `asio`, `asio_driver`: unused, kept as read.
+/// - `wasapi_in`: input device name, "" = "No Device".
+/// - `wasapi_out`: output device name, "" = "Default".
+/// - `sr`: requested sample rate, 0 = use the server rate. `block`: requested buffer size.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AudioCfg {
+    pub asio: bool,
+    pub asio_driver: String,
+    pub wasapi_in: String,
+    pub wasapi_out: String,
+    pub sr: u32,
+    pub block: usize,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Preset {
+    pub strips: Vec<Strip>,
+    #[serde(default)]
+    pub maps: Vec<Map>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Strip {
+    #[serde(default)]
+    pub id: u32,
+    pub kind: Kind,
+    pub name: String,
+    /// Palette index, used as `color % 14`.
+    pub color: usize,
+    pub input: Input,
+    pub out: Out,
+    /// "Audio From" device name. "" = the main device.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub in_dev: String,
+    /// "Audio To" device name. "" = the main device.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub out_dev: String,
+    /// Fader in dB. `<= -70.0` is silence.
+    pub vol: f32,
+    /// -1.0 (left) ..= 1.0 (right).
+    pub pan: f32,
+    /// One dB value per Return strip, in Return order. Empty for Return and Master.
+    pub sends: Vec<f32>,
+    pub active: bool,
+    pub solo: bool,
+    /// Only meaningful on a Return: its sends are taken pre-fader.
+    pub pre: bool,
+    pub plugins: Vec<PluginDesc>,
+    /// Id of the Group this strip belongs to, 0 = none.
+    #[serde(default)]
+    pub parent: u32,
+    #[serde(default)]
+    pub folded: bool,
+    /// `Some(ch)` makes a Track a MIDI track. 0 = all channels, 1..=16 = one channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi: Option<u8>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Track,
+    Return,
+    Master,
+    Group,
+}
+
+/// A channel choice on a device. `Mono(k)` is channel k (0-based). `Stereo(p)` is the pair
+/// of channels `2p` and `2p + 1`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Input {
+    None,
+    Mono(u16),
+    Stereo(u16),
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Out {
+    Master,
+    SendsOnly,
+    Ext(Input),
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PluginDesc {
+    /// `builtin:*`, a `.vst3` bundle path, a VST2 plugin path, or "" for a rack.
+    pub path: String,
+    /// VST3 class id as 32 upper-case hex digits, otherwise "".
+    pub cid: String,
+    pub name: String,
+    pub enabled: bool,
+    /// Lower-case hex of the device state bytes.
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chains: Option<Vec<ChainDesc>>,
+    /// None uses the device's own sound, 0 the track input, and other values a strip id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidechain: Option<u32>,
+    /// Collapse this device in the device panel.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub folded: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ChainDesc {
+    pub name: String,
+    /// dB, same law as a strip fader.
+    pub vol: f32,
+    pub pan: f32,
+    pub active: bool,
+    pub plugins: Vec<PluginDesc>,
+}
+
+/// One catalogue item of the plugin browser.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub name: String,
+    pub path: String,
+    pub cid: String,
+    pub vst3: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Map {
+    /// `[status byte including the channel, data1]`.
+    pub msg: [u8; 2],
+    pub target: Target,
+    #[serde(default)]
+    pub min: f32,
+    #[serde(default = "one")]
+    pub max: f32,
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+/// A mappable control. The `u32` is a `Strip::id`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Vol(u32),
+    Pan(u32),
+    /// Strip id, send index.
+    Send(u32, u16),
+    Active(u32),
+    Solo(u32),
+    /// Strip id, index in the strip's top-level device chain.
+    DevOn(u32, u16),
+}
+
+impl Target {
+    pub fn strip(self) -> u32 {
+        match self {
+            Target::Vol(i)
+            | Target::Pan(i)
+            | Target::Send(i, _)
+            | Target::Active(i)
+            | Target::Solo(i)
+            | Target::DevOn(i, _) => i,
+        }
+    }
+}
+
+/// UI colours as `[r, g, b]`. Written to `theme.json` as pretty JSON, 2-space indent.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct Theme {
+    pub win_bg: [u8; 3],
+    pub strip_bg: [u8; 3],
+    pub strip_sel: [u8; 3],
+    pub panel: [u8; 3],
+    pub field: [u8; 3],
+    pub text: [u8; 3],
+    pub dim: [u8; 3],
+    pub teal: [u8; 3],
+    pub orange: [u8; 3],
+    pub amber: [u8; 3],
+    pub off: [u8; 3],
+    pub cyan: [u8; 3],
+    pub solo: [u8; 3],
+    pub map: [u8; 3],
+    /// Scanline opacity. Bubbleton's themes and older files default to zero.
+    #[serde(default)]
+    pub scanlines: u8,
+}
+
+impl Theme {
+    /// Classic dark theme (default).
+    pub const CLASSIC_DARK: Theme = Theme {
+        win_bg: [16, 16, 18],
+        strip_bg: [30, 30, 34],
+        strip_sel: [44, 44, 50],
+        panel: [23, 23, 26],
+        field: [13, 13, 15],
+        text: [232, 232, 236],
+        dim: [136, 136, 146],
+        teal: [50, 98, 146],
+        orange: [242, 158, 48],
+        amber: [240, 184, 72],
+        off: [56, 56, 64],
+        cyan: [72, 202, 184],
+        solo: [96, 168, 250],
+        map: [94, 106, 210],
+        scanlines: 0,
+    };
+
+    /// Classic light theme.
+    pub const CLASSIC_LIGHT: Theme = Theme {
+        win_bg: [206, 208, 214],
+        strip_bg: [230, 232, 236],
+        strip_sel: [214, 219, 228],
+        panel: [220, 222, 227],
+        field: [246, 247, 249],
+        text: [28, 30, 36],
+        dim: [104, 108, 118],
+        teal: [156, 198, 240],
+        orange: [216, 120, 18],
+        amber: [184, 112, 12],
+        off: [196, 199, 206],
+        cyan: [18, 148, 132],
+        solo: [76, 152, 242],
+        map: [84, 96, 206],
+        scanlines: 0,
+    };
+
+    /// Cool dark theme.
+    pub const COOL_DARK: Theme = Theme {
+        win_bg: [34, 36, 44],
+        strip_bg: [47, 50, 61],
+        strip_sel: [66, 70, 87],
+        panel: [40, 43, 53],
+        field: [25, 27, 34],
+        text: [218, 224, 240],
+        dim: [128, 136, 162],
+        teal: [74, 84, 140],
+        orange: [255, 128, 178],
+        amber: [255, 160, 200],
+        off: [58, 62, 77],
+        cyan: [255, 112, 168],
+        solo: [104, 160, 255],
+        map: [92, 104, 230],
+        scanlines: 0,
+    };
+
+    /// Warm dark theme.
+    pub const WARM_DARK: Theme = Theme {
+        win_bg: [30, 29, 28],
+        strip_bg: [55, 53, 51],
+        strip_sel: [76, 72, 67],
+        panel: [43, 42, 40],
+        field: [23, 22, 21],
+        text: [226, 222, 214],
+        dim: [142, 135, 126],
+        teal: [122, 80, 36],
+        orange: [255, 165, 41],
+        amber: [255, 192, 92],
+        off: [66, 63, 59],
+        cyan: [255, 178, 64],
+        solo: [108, 166, 255],
+        map: [92, 104, 230],
+        scanlines: 0,
+    };
+
+    /// Default theme.
+    pub const DEFAULT: Theme = Self::CLASSIC_DARK;
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self::CLASSIC_DARK
+    }
+}
+
+/// Strip colours, indexed by `Strip::color % 14`.
+pub const PALETTE: [[u8; 3]; 14] = [
+    [255, 148, 166],
+    [255, 165, 41],
+    [204, 153, 39],
+    [247, 244, 124],
+    [191, 251, 0],
+    [26, 255, 47],
+    [37, 255, 168],
+    [92, 255, 232],
+    [139, 197, 255],
+    [84, 128, 228],
+    [146, 167, 255],
+    [216, 108, 228],
+    [229, 83, 160],
+    [255, 255, 255],
+];
+
+impl Strip {
+    /// `n_sends` is the number of Return strips; it only matters for Track and Group.
+    pub fn new(kind: Kind, name: &str, color: usize, n_sends: usize) -> Strip {
+        Strip {
+            id: 0,
+            kind,
+            name: name.to_string(),
+            color,
+            input: if kind == Kind::Track {
+                Input::Stereo(0)
+            } else {
+                Input::None
+            },
+            out: if kind == Kind::Master {
+                Out::Ext(Input::Stereo(0))
+            } else {
+                Out::Master
+            },
+            in_dev: String::new(),
+            out_dev: String::new(),
+            vol: 0.0,
+            pan: 0.0,
+            sends: match kind {
+                Kind::Track | Kind::Group => vec![DB_OFF; n_sends],
+                _ => Vec::new(),
+            },
+            active: true,
+            solo: false,
+            pre: false,
+            plugins: Vec::new(),
+            parent: 0,
+            folded: false,
+            midi: None,
+        }
+    }
+
+    pub fn is_midi(&self) -> bool {
+        self.kind == Kind::Track && self.midi.is_some()
+    }
+}
+
+impl PluginDesc {
+    pub fn is_rack(&self) -> bool {
+        self.chains.is_some()
+    }
+
+    pub fn builtin(path: &str, name: &str) -> PluginDesc {
+        PluginDesc {
+            path: path.to_string(),
+            cid: String::new(),
+            name: name.to_string(),
+            enabled: true,
+            state: String::new(),
+            chains: None,
+            sidechain: None,
+            folded: false,
+        }
+    }
+
+    /// A new rack with one empty chain called "Chain 1".
+    pub fn rack() -> PluginDesc {
+        PluginDesc {
+            path: String::new(),
+            cid: String::new(),
+            name: RACK_NAME.to_string(),
+            enabled: true,
+            state: String::new(),
+            chains: Some(vec![ChainDesc::new("Chain 1")]),
+            sidechain: None,
+            folded: false,
+        }
+    }
+}
+
+impl ChainDesc {
+    pub fn new(name: &str) -> ChainDesc {
+        ChainDesc {
+            name: name.to_string(),
+            vol: 0.0,
+            pan: 0.0,
+            active: true,
+            plugins: Vec::new(),
+        }
+    }
+}
+
+impl Default for AudioCfg {
+    fn default() -> Self {
+        AudioCfg {
+            asio: false,
+            asio_driver: String::new(),
+            wasapi_in: String::new(),
+            wasapi_out: String::new(),
+            sr: 48000,
+            block: 128,
+        }
+    }
+}
+
+impl Default for Session {
+    /// The first-run session: two tracks, two returns, one master. Ids are 0 here; the caller
+    /// runs [`repair`] after loading.
+    fn default() -> Self {
+        let mut t2 = Strip::new(Kind::Track, "2 Audio", 8, 2);
+        t2.input = Input::Stereo(1);
+        Session {
+            strips: vec![
+                Strip::new(Kind::Track, "1 Audio", 1, 2),
+                t2,
+                Strip::new(Kind::Return, "Return", 7, 0),
+                Strip::new(Kind::Return, "Return", 10, 0),
+                Strip::new(Kind::Master, "Main", 3, 0),
+            ],
+            audio: AudioCfg::default(),
+            plugin_dirs: default_plugin_dirs(),
+            plugins: Vec::new(),
+            autostart_set: false,
+            midi_in: Vec::new(),
+            maps: Vec::new(),
+            preset: String::new(),
+            seen_version: String::new(),
+            expanded: false,
+            theme: String::new(),
+        }
+    }
+}
+
+/// Standard per-user and system plugin bundles on macOS.
+#[cfg(target_os = "macos")]
+pub fn default_plugin_dirs() -> Vec<String> {
+    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty());
+    let mut dirs = Vec::new();
+    for format in ["VST3", "VST"] {
+        let path = format!("/Library/Audio/Plug-Ins/{format}");
+        if let Some(home) = &home {
+            dirs.push(format!("{home}{path}"));
+        }
+        dirs.push(path);
+    }
+    dirs
+}
+
+/// Linux plugin folders offered in a new session: the standard VST3 and VST2 locations plus
+/// the NixOS profile locations.
+#[cfg(target_os = "linux")]
+pub fn default_plugin_dirs() -> Vec<String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let user = std::env::var("USER").unwrap_or_default();
+    let mut v = Vec::new();
+    // Entries built from an unset HOME or USER would name folders that mean nothing.
+    for sub in ["vst3", "vst"] {
+        if !home.is_empty() {
+            v.push(format!("{home}/.{sub}"));
+        }
+        v.push(format!("/usr/lib/{sub}"));
+        v.push(format!("/usr/local/lib/{sub}"));
+        if !home.is_empty() {
+            v.push(format!("{home}/.nix-profile/lib/{sub}"));
+        }
+        if !user.is_empty() {
+            v.push(format!("/etc/profiles/per-user/{user}/lib/{sub}"));
+        }
+        v.push(format!("/run/current-system/sw/lib/{sub}"));
+    }
+    v
+}
+
+/// Highest volume the fader reaches (dB).
+pub const VOL_MAX: f32 = 6.0;
+/// Highest send level the send bar reaches (dB).
+pub const SEND_MAX: f32 = 0.0;
+
+/// Repairs strip ids after a session or preset load (spec: `strip-ops`). If any id
+/// is 0 or two strips share an id, every strip gets the id `index + 1` and every group link
+/// (`parent`) is cleared. Otherwise nothing changes. Also pads short `sends` lists of tracks
+/// and groups with -70 dB up to the number of returns, and brings values from the file into
+/// the ranges the controls offer (see [`clamp_ranges`]).
+///
+/// Returns true when the ids were renumbered: MIDI maps stored with these strips name strip
+/// ids, so the caller drops them (they would point at whichever strip now has each id).
+pub fn repair(strips: &mut [Strip]) -> bool {
+    for s in strips.iter_mut() {
+        clamp_ranges(s);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let renumber = strips.iter().any(|s| s.id == 0 || !seen.insert(s.id));
+    if renumber {
+        for (i, s) in strips.iter_mut().enumerate() {
+            s.id = i as u32 + 1;
+            s.parent = 0;
+        }
+    }
+    let returns = strips.iter().filter(|s| s.kind == Kind::Return).count();
+    for s in strips.iter_mut() {
+        if matches!(s.kind, Kind::Track | Kind::Group) && s.sends.len() < returns {
+            s.sends.resize(returns, DB_OFF);
+        }
+    }
+    renumber
+}
+
+/// Choice (the original copies file values as they are): gains above what the controls reach
+/// are lowered to the control's top (volume and rack chain volume +6 dB, sends 0 dB), pans are
+/// clamped to -1..=1, and a MIDI channel above 16 becomes 0 ("All Channels"). A hand-edited
+/// or damaged file can then not drive the outputs at an unbounded gain. Values below -70 dB
+/// already mean silence and are kept.
+fn clamp_ranges(s: &mut Strip) {
+    s.vol = s.vol.min(VOL_MAX);
+    s.pan = s.pan.clamp(-1.0, 1.0);
+    for v in &mut s.sends {
+        *v = v.min(SEND_MAX);
+    }
+    if s.midi.is_some_and(|c| c > 16) {
+        s.midi = Some(0);
+    }
+    fn chains(descs: &mut [PluginDesc]) {
+        for d in descs {
+            for c in d.chains.iter_mut().flatten() {
+                c.vol = c.vol.min(VOL_MAX);
+                c.pan = c.pan.clamp(-1.0, 1.0);
+                chains(&mut c.plugins);
+            }
+        }
+    }
+    chains(&mut s.plugins);
+}
+
+/// True for a path written by the Windows program (`C:\...`, `\\server\...`, any backslash):
+/// such a path names nothing on Unix.
+pub fn is_windows_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    p.contains('\\') || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+}
+
+/// The id a new strip gets: highest id in use + 1.
+pub fn next_id(strips: &[Strip]) -> u32 {
+    strips.iter().map(|s| s.id).max().unwrap_or(0) + 1
+}
+
+/// Checks the strip order a preset or session must have: tracks and groups, then returns,
+/// then exactly one master as the last strip.
+pub fn valid_layout(strips: &[Strip]) -> bool {
+    let Some(last) = strips.last() else { return false };
+    if last.kind != Kind::Master {
+        return false;
+    }
+    let first_fixed = strips
+        .iter()
+        .position(|s| matches!(s.kind, Kind::Return | Kind::Master))
+        .unwrap_or(strips.len() - 1);
+    strips[first_fixed..strips.len() - 1]
+        .iter()
+        .all(|s| s.kind == Kind::Return)
+}
+
+/// Lower-case hex, two digits per byte.
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const D: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push(D[(b >> 4) as usize] as char);
+        s.push(D[(b & 15) as usize] as char);
+    }
+    s
+}
+
+/// Accepts both cases. Stops at the first character that is not a hex digit and ignores an
+/// odd trailing digit.
+pub fn hex_decode(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let mut hi: Option<u8> = None;
+    for c in s.bytes() {
+        let Some(v) = (c as char).to_digit(16) else { break };
+        match hi.take() {
+            Some(h) => out.push((h << 4) | v as u8),
+            None => hi = Some(v as u8),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changelog_compares_numeric_components() {
+        assert!(version_newer(" 0.3.10 ", "0.3.9\n"));
+        assert!(version_newer("0.3.0", "0.3"));
+        assert!(version_newer("0.0", ""));
+        assert!(!version_newer("0", ""));
+        assert!(!version_newer("0.3", "0.3.0"));
+        assert!(!version_newer("0.3.10", "0.3.10"));
+        for invalid in [" ", "0..3", "0.3.4-beta", "v0.3", "4294967296"] {
+            assert!(!version_newer(invalid, "0"));
+            assert!(!version_newer("1", invalid));
+        }
+    }
+
+    #[test]
+    fn plugin_fields_are_optional_and_ordered() {
+        let old = r#"{"path":"builtin:utility","cid":"","name":"Utility","enabled":true,"state":""}"#;
+        let plugin: PluginDesc = serde_json::from_str(old).unwrap();
+        assert_eq!(plugin, PluginDesc::builtin(BUILTIN_UTILITY, "Utility"));
+        assert_eq!(serde_json::to_string(&plugin).unwrap(), old);
+
+        let mut rack = PluginDesc::rack();
+        assert_eq!(rack.sidechain, None);
+        assert!(!rack.folded);
+        rack.chains = Some(vec![]);
+        rack.sidechain = Some(0);
+        rack.folded = true;
+        assert_eq!(
+            serde_json::to_string(&rack).unwrap(),
+            concat!(
+                r#"{"path":"","cid":"","name":"Audio Effect Rack","enabled":true,"state":"","#,
+                r#""chains":[],"sidechain":0,"folded":true}"#
+            )
+        );
+    }
+
+    #[test]
+    fn themes_default_to_classic_dark_without_scanlines() {
+        assert_eq!(Theme::DEFAULT, Theme::CLASSIC_DARK);
+        assert_eq!(Theme::default(), Theme::CLASSIC_DARK);
+        assert_eq!(serde_json::from_str::<Theme>("{}").unwrap(), Theme::CLASSIC_DARK);
+        for theme in [
+            Theme::CLASSIC_DARK,
+            Theme::CLASSIC_LIGHT,
+            Theme::COOL_DARK,
+            Theme::WARM_DARK,
+        ] {
+            assert_eq!(theme.scanlines, 0);
+            assert!(serde_json::to_string(&theme).unwrap().ends_with(r#","scanlines":0}"#));
+        }
+    }
+
+    #[test]
+    fn hex_round_trip() {
+        assert_eq!(hex_encode(&[1, 0xab, 0]), "01ab00");
+        assert_eq!(hex_decode("01AB00"), vec![1, 0xab, 0]);
+        assert_eq!(hex_decode("01a"), vec![1]);
+    }
+
+    #[test]
+    fn default_session_layout() {
+        let mut s = Session::default();
+        assert!(valid_layout(&s.strips));
+        repair(&mut s.strips);
+        let ids: Vec<u32> = s.strips.iter().map(|x| x.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn repair_ids_parents_and_sends() {
+        // Duplicate id: renumbered 1..n, every parent cleared, short sends padded, long kept.
+        let mut g = Strip::new(Kind::Group, "G", 0, 2);
+        g.id = 7;
+        let mut t = Strip::new(Kind::Track, "T", 0, 0);
+        t.id = 7;
+        t.parent = 7;
+        t.sends = vec![-3.0];
+        let mut u = Strip::new(Kind::Track, "U", 0, 0);
+        u.id = 9;
+        u.sends = vec![-1.0, -2.0, -3.0];
+        let mut v = vec![
+            g,
+            t,
+            u,
+            Strip::new(Kind::Return, "R", 0, 0),
+            Strip::new(Kind::Return, "R", 0, 0),
+        ];
+        v.push(Strip::new(Kind::Master, "M", 0, 0));
+        v[3].id = 1;
+        v[4].id = 2;
+        v[5].id = 3;
+        repair(&mut v);
+        assert_eq!(v.iter().map(|s| s.id).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5, 6]);
+        assert!(v.iter().all(|s| s.parent == 0));
+        assert_eq!(v[1].sends, vec![-3.0, -70.0]);
+        assert_eq!(v[2].sends, vec![-1.0, -2.0, -3.0]);
+        assert!(v[3].sends.is_empty());
+        // Unique ids: nothing renumbered, links kept (even a link to a strip that is no group).
+        let mut w = v.clone();
+        w[2].parent = 1;
+        w[1].parent = 99;
+        repair(&mut w);
+        assert_eq!((w[1].parent, w[2].parent), (99, 1));
+    }
+
+    #[test]
+    fn repair_clamps_values_from_files() {
+        let mut s = Strip::new(Kind::Track, "T", 0, 2);
+        s.id = 1;
+        s.vol = 400.0;
+        s.pan = -3.0;
+        s.sends = vec![12.0, -200.0];
+        s.midi = Some(200);
+        let mut rack = PluginDesc::rack();
+        if let Some(c) = rack.chains.as_mut() {
+            c[0].vol = 50.0;
+            c[0].pan = 2.0;
+        }
+        s.plugins.push(rack);
+        let mut v = vec![
+            s,
+            Strip::new(Kind::Return, "R", 0, 0),
+            Strip::new(Kind::Return, "R", 0, 0),
+        ];
+        v.push(Strip::new(Kind::Master, "M", 0, 0));
+        repair(&mut v);
+        assert_eq!((v[0].vol, v[0].pan), (6.0, -1.0));
+        assert_eq!(v[0].sends, vec![0.0, -200.0]);
+        assert_eq!(v[0].midi, Some(0));
+        let c = &v[0].plugins[0].chains.as_ref().unwrap()[0];
+        assert_eq!((c.vol, c.pan), (6.0, 1.0));
+        // Values inside the ranges are left exactly as they are.
+        let mut d = Session::default().strips;
+        d[0].vol = -12.670585;
+        d[0].pan = 0.35999966;
+        d[0].midi = Some(16);
+        let before = d.clone();
+        repair(&mut d);
+        for (a, b) in d.iter().zip(&before) {
+            assert_eq!((a.vol, a.pan, &a.sends, a.midi), (b.vol, b.pan, &b.sends, b.midi));
+        }
+    }
+
+    #[test]
+    fn windows_paths() {
+        assert!(is_windows_path(r"C:\Program Files\Common Files\VST3"));
+        assert!(is_windows_path("d:/x.dll"));
+        assert!(is_windows_path(r"\\server\share\a.vst3"));
+        assert!(!is_windows_path("/usr/lib/vst3"));
+        assert!(!is_windows_path("builtin:limiter"));
+        assert!(!is_windows_path(""));
+    }
+
+    #[test]
+    fn enum_forms() {
+        assert_eq!(
+            serde_json::to_string(&Out::Ext(Input::Stereo(1))).unwrap(),
+            r#"{"Ext":{"Stereo":1}}"#
+        );
+        assert_eq!(serde_json::to_string(&Target::Send(3, 1)).unwrap(), r#"{"Send":[3,1]}"#);
+        assert_eq!(serde_json::to_string(&Input::None).unwrap(), r#""None""#);
+    }
+}

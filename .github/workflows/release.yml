@@ -1,0 +1,110 @@
+name: Release
+
+# Pushing a tag vX.Y.Z builds both archives and publishes a GitHub release with them.
+# "Run workflow" (manual) only builds both archives and keeps them as workflow artifacts.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  PIPEWIRE_REMOTE: bubbleton-ci-none
+  JACK_NO_START_SERVER: "1"
+
+jobs:
+  build:
+    name: Build Linux archive
+    runs-on: ubuntu-24.04
+    # An old userland on purpose: the program then runs on every distribution with
+    # glibc 2.35 or newer.
+    container: ubuntu:22.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config libjack-jackd2-dev
+      - uses: actions/checkout@v7
+      - name: Install the Rust toolchain (rust-toolchain.toml)
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" toolchain install
+      - name: Check the version
+        id: version
+        run: |
+          version=$(tools/version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ]; then tools/changelog.sh "$version" > /dev/null; fi
+      - name: Test
+        run: cargo test --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package
+        run: tools/package.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bubbleton-${{ steps.version.outputs.version }}-x86_64-linux
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+
+  macos:
+    name: Build universal macOS app
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust and both Mac targets
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Test
+        run: cargo test --locked
+      - name: Build and package
+        run: |
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
+          tools/package-macos.sh
+      - name: Check the extracted app
+        run: |
+          ditto -x -k dist/*.zip "$RUNNER_TEMP/extracted"
+          app="$RUNNER_TEMP/extracted/Bubbleton.app"
+          codesign --verify --strict "$app"
+          test "$("$app/Contents/MacOS/Bubbleton" --probe-vst3 /missing.vst3)" = '[]'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bubbleton-universal-macos
+          path: dist/*.zip*
+          if-no-files-found: error
+
+  publish:
+    name: Publish the release
+    if: github.ref_type == 'tag'
+    needs: [build, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: bubbleton-*
+          merge-multiple: true
+          path: dist
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          tools/changelog.sh "$VERSION" > notes.md
+          flags=""
+          case "$VERSION" in *-*) flags="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --title "Bubbleton $VERSION" --notes-file notes.md --verify-tag $flags

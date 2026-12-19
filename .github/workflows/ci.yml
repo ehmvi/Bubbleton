@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Tests never talk to an audio server.
+  PIPEWIRE_REMOTE: bubbleton-ci-none
+  JACK_NO_START_SERVER: "1"
+
+jobs:
+  check:
+    name: Format, lint, test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libjack-jackd2-dev
+      - name: Install the Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --check
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --locked
+
+  nix:
+    name: Nix package (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      # path: because Nix cannot open a git repository with SHA-256 object names.
+      - name: Build and test the flake's package
+        run: nix build -L "path:$PWD"
+      - name: Check the Mac bundle and launch its headless plugin probe
+        if: runner.os == 'macOS'
+        run: |
+          codesign --verify --strict result/Applications/Bubbleton.app
+          test "$(result/bin/bubbleton --probe-vst3 /missing.vst3)" = '[]'

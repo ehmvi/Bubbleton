@@ -1,0 +1,14 @@
+//! Plugin hosting. One plugin thread (`host_thread`) makes every non-realtime
+//! plugin call: loading, initialising, state, editors, timers, unloading. The audio thread
+//! only calls the plugins' process functions.
+#[cfg(target_os = "macos")]
+mod bundle;
+#[cfg_attr(target_os = "macos", path = "editor_macos.rs")]
+pub mod editor;
+#[cfg_attr(target_os = "macos", path = "host_thread_macos.rs")]
+pub mod host_thread;
+pub mod scan;
+pub mod vst2;
+pub mod vst2_abi;
+pub mod vst3;
+pub mod vst3_host;

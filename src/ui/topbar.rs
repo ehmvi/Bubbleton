@@ -1,0 +1,275 @@
+//! Top panel: menus File / Create / Edit / Options and the right-hand indicators.
+//! Spec: `ui-main` sections 2.4 and 2.5.
+use super::style::{col, theme};
+use super::{Action, App, Cmd};
+use crate::audio::Info;
+use eframe::egui;
+use egui::{Align, Align2, Color32, FontId, Layout, Sense, vec2};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+/// State owned by this module.
+#[derive(Default)]
+pub struct State {}
+
+/// Top panel height, exact.
+pub const TOP_H: f32 = 28.0;
+
+const CPU_TIP: &str = "Audio processing load (time spent / buffer duration)";
+const MIDI_TIP: &str = "MIDI Map Mode (Ctrl+M): click a control, then press a button on your controller";
+/// CPU text colour from 90 % up.
+const CPU_HOT: Color32 = Color32::from_rgb(240, 80, 60);
+/// How long the MIDI dot stays lit after a message.
+const MIDI_LIT: Duration = Duration::from_millis(200);
+
+/// One menu entry: label (padded with its shortcut, byte for byte as the original) or a
+/// separator (`None`), and its action.
+type Entry = Option<(&'static str, Action, i32)>;
+
+pub const CREATE_MENU: [Entry; 3] = [
+    Some(("Insert Audio Track          Ctrl+T", Action::InsertAudio, 0)),
+    Some(("Insert MIDI Track    Ctrl+Shift+T", Action::InsertMidi, 0)),
+    Some(("Insert Return Track    Ctrl+Alt+T", Action::InsertReturn, 0)),
+];
+
+pub const EDIT_MENU: [Entry; 14] = [
+    Some(("Duplicate                       Ctrl+D", Action::Duplicate, 0)),
+    Some(("Delete                          Del", Action::Delete, 0)),
+    Some(("Move Left                         ←", Action::Move, -1)),
+    Some(("Move Right                        →", Action::Move, 1)),
+    Some(("Rename                          Ctrl+R", Action::Rename, 0)),
+    Some(("Select All Tracks               Ctrl+A", Action::SelectAll, 0)),
+    None,
+    Some(("Group                           Ctrl+G", Action::Group, 0)),
+    Some(("Ungroup                   Ctrl+Shift+G", Action::Ungroup, 0)),
+    Some(("Fold/Unfold Group               U", Action::Fold, 0)),
+    None,
+    Some(("Solo Selected                   S", Action::SoloSelected, 0)),
+    Some(("(De)activate Selected           0", Action::ActiveSelected, 0)),
+    Some(("MIDI Map Mode                   Ctrl+M", Action::MapMode, 0)),
+];
+
+pub const SAVE_PRESET: &str = "Save Preset                   Ctrl+S";
+pub const SAVE_PRESET_AS: &str = "Save Preset As...       Ctrl+Shift+S";
+pub const LOAD_PRESET: &str = "Load Preset";
+pub const NO_PRESETS: &str = "No presets saved yet";
+pub const OPEN_PRESETS: &str = "Open Presets Folder";
+pub const FILE_HIDE: &str = if cfg!(target_os = "macos") {
+    "Minimize"
+} else {
+    "Hide to Tray                   X"
+};
+pub const QUIT: &str = "Quit Bubbleton";
+pub const PREFERENCES: &str = "Preferences...      Ctrl+,";
+pub const OPTIONS_HIDE: &str = if cfg!(target_os = "macos") {
+    "Minimize"
+} else {
+    "Hide to Tray"
+};
+
+/// Text of the audio status label (audio-devices 2.3 "Top-bar status"). `sr` and the latency
+/// use f64 formatting, so 48000.0 prints "48000".
+pub fn audio_text(info: Option<&Info>) -> String {
+    match info {
+        None => "No audio device".to_string(),
+        Some(i) => format!("{}  {} Hz  {} smp  {:.1} ms", i.out_name, i.sr, i.block, i.latency_ms),
+    }
+}
+
+/// CPU box text and whether it is drawn in the warning colour. `load` 1.0 = 100 %.
+pub fn cpu_text(load: f32) -> (String, bool) {
+    let pct = if load.is_finite() {
+        (load * 100.0).round() as i64
+    } else {
+        0
+    };
+    (format!("CPU {pct} %"), pct >= 90)
+}
+
+pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    let t = theme();
+    let frame = egui::Frame::new().fill(col(t.panel)).inner_margin(egui::Margin {
+        left: 6,
+        right: 6,
+        top: 4,
+        bottom: 4,
+    });
+    egui::Panel::top("top_bar")
+        .exact_size(TOP_H)
+        .resizable(false)
+        .show_separator_line(true)
+        .frame(frame)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.menu_button("File", |ui| file_menu(app, ui));
+                ui.menu_button("Create", |ui| entries(app, ui, &CREATE_MENU));
+                ui.menu_button("Edit", |ui| entries(app, ui, &EDIT_MENU));
+                ui.menu_button("Options", |ui| options_menu(app, ui));
+                if !app.sess.preset.is_empty() {
+                    ui.label(egui::RichText::new(format!("Preset: {}", app.sess.preset)).color(col(t.dim)));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| indicators(app, ui));
+            });
+        });
+}
+
+fn queue(app: &mut App, ui: &egui::Ui, a: Action, p: i32) {
+    app.queue(Cmd::Action(a, p));
+    ui.close();
+}
+
+fn entries(app: &mut App, ui: &mut egui::Ui, list: &[Entry]) {
+    for e in list {
+        match e {
+            Some((label, a, p)) => {
+                if ui.button(*label).clicked() {
+                    queue(app, ui, *a, *p);
+                }
+            }
+            None => {
+                ui.separator();
+            }
+        }
+    }
+}
+
+fn file_menu(app: &mut App, ui: &mut egui::Ui) {
+    if ui.button(SAVE_PRESET).clicked() {
+        queue(app, ui, Action::SavePreset, 0);
+    }
+    if ui.button(SAVE_PRESET_AS).clicked() {
+        queue(app, ui, Action::SavePresetAs, 0);
+    }
+    ui.menu_button(LOAD_PRESET, |ui| {
+        let names = crate::persist::list_presets();
+        if names.is_empty() {
+            ui.label(NO_PRESETS);
+        }
+        for n in names {
+            if ui.button(&n).clicked() {
+                app.queue(Cmd::LoadPreset(n));
+                ui.close();
+            }
+        }
+    });
+    if ui.button(OPEN_PRESETS).clicked() {
+        let dir = crate::paths::presets_dir();
+        // Choice: failures are silent, as the original's `explorer` call reports nothing.
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = open::that_detached(&dir);
+        ui.close();
+    }
+    ui.separator();
+    if ui.button(FILE_HIDE).clicked() {
+        hide(ui);
+    }
+    if ui.button(QUIT).clicked() {
+        crate::shell::request_quit();
+        ui.close();
+    }
+}
+
+fn options_menu(app: &mut App, ui: &mut egui::Ui) {
+    if ui.button(PREFERENCES).clicked() {
+        queue(app, ui, Action::Preferences, 0);
+    }
+    if ui.button(OPTIONS_HIDE).clicked() {
+        hide(ui);
+    }
+}
+
+fn hide(ui: &egui::Ui) {
+    crate::shell::HIDE.store(true, Ordering::SeqCst);
+    ui.ctx().request_repaint();
+    ui.close();
+}
+
+/// Right-hand indicators, drawn right to left: CPU box, MIDI dot, "MIDI" button, audio label.
+fn indicators(app: &mut App, ui: &mut egui::Ui) {
+    let t = theme();
+
+    let (rect, resp) = ui.allocate_exact_size(vec2(78.0, 18.0), Sense::hover());
+    let (text, hot) = cpu_text(app.engine.cpu.get());
+    ui.painter().rect_filled(rect, 2.0, col(t.field));
+    let c = if hot { CPU_HOT } else { col(t.text) };
+    ui.painter()
+        .text(rect.center(), Align2::CENTER_CENTER, text, FontId::monospace(11.5), c);
+    resp.on_hover_text(CPU_TIP);
+
+    let (rect, _) = ui.allocate_exact_size(vec2(8.0, 18.0), Sense::hover());
+    let lit = app.last_midi.is_some_and(|t0| t0.elapsed() < MIDI_LIT);
+    ui.painter()
+        .circle_filled(rect.center(), 3.0, col(if lit { t.text } else { t.field }));
+
+    let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 18.0), Sense::click());
+    let (fill, tc) = if app.map_mode {
+        (col(t.map), Color32::WHITE)
+    } else {
+        (col(t.field), col(t.text))
+    };
+    ui.painter().rect_filled(rect, 2.0, fill);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "MIDI",
+        FontId::monospace(11.5),
+        tc,
+    );
+    if resp.on_hover_text(MIDI_TIP).clicked() {
+        app.act(Action::MapMode);
+    }
+
+    let info = app.audio.as_ref().map(|b| b.info());
+    let label = egui::Label::new(
+        egui::RichText::new(audio_text(info))
+            .font(FontId::monospace(11.0))
+            .color(col(t.dim)),
+    )
+    .sense(Sense::click())
+    .selectable(false);
+    if ui.add(label).clicked() {
+        app.act(Action::Preferences);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_status_text() {
+        assert_eq!(audio_text(None), "No audio device");
+        let info = Info {
+            rates: vec![],
+            blocks: vec![],
+            sr: 48000.0,
+            block: 256,
+            in_ch: 2,
+            out_ch: 2,
+            latency_ms: 5.333,
+            out_name: "Built-in Audio".into(),
+        };
+        assert_eq!(audio_text(Some(&info)), "Built-in Audio  48000 Hz  256 smp  5.3 ms");
+    }
+
+    #[test]
+    fn cpu_box() {
+        assert_eq!(cpu_text(0.0), ("CPU 0 %".to_string(), false));
+        assert_eq!(cpu_text(0.894), ("CPU 89 %".to_string(), false));
+        assert_eq!(cpu_text(0.896), ("CPU 90 %".to_string(), true));
+        assert_eq!(cpu_text(f32::NAN).0, "CPU 0 %");
+    }
+
+    #[test]
+    fn menu_strings() {
+        let labels: Vec<&str> = EDIT_MENU.iter().flatten().map(|e| e.0).collect();
+        assert_eq!(labels.len(), 12);
+        assert_eq!(EDIT_MENU.iter().filter(|e| e.is_none()).count(), 2);
+        assert_eq!(labels[2], "Move Left                         ←");
+        assert_eq!(EDIT_MENU[2].map(|e| e.2), Some(-1));
+        assert_eq!(EDIT_MENU[3].map(|e| e.2), Some(1));
+        assert_eq!(SAVE_PRESET.len(), 36);
+        assert_eq!(SAVE_PRESET_AS.len(), 36);
+        assert_eq!(CREATE_MENU[1].map(|e| e.0), Some("Insert MIDI Track    Ctrl+Shift+T"));
+    }
+}

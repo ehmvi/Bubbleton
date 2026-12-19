@@ -1,0 +1,172 @@
+# Bubbleton: architecture
+
+Bubbleton is a small live mixer and plugin host for macOS and Linux. This file describes how the
+program is cut into modules, which decisions vary by platform, and which rules a change
+has to keep.
+
+## 1. Module map
+
+| Module | Role |
+| --- | --- |
+| `model` | serialised types, palette, theme, id repair, hex |
+| `paths`, `persist` | file locations; reading and writing session, presets, theme, scan cache |
+| `dsp::*` | gain/pan/fader laws, LUFS, limiter, utility, adaptive gate, strobe tuner, WAV, sinc resampler, convolver |
+| `device` | the `Device` shared by UI and engine; `Processor` trait; `Live`; loading a chain |
+| `builtin::*` | Limiter, Utility, Adaptive Gate, IR Loader, IR Capture, Strobe Tuner as devices |
+| `engine` | the mixer: routing, sidechain history rings, latency compensation, topological order, ramps, sends, solo, meters, racks, MIDI tracks |
+| `audio` | JACK on Linux, Core Audio and Core MIDI on macOS |
+| `midi` | message routing, mapping thread, mapping rules, texts |
+| `plugin::host_thread` | non-realtime plugin calls and timers on a dedicated Linux thread or the AppKit main thread |
+| `plugin::editor` | X11 or AppKit windows for plugin editors |
+| `plugin::vst2`, `vst2_abi` | VST2 hosting |
+| `plugin::vst3`, `vst3_host` | VST3 hosting |
+| `plugin::scan` | plugin scan and cache |
+| `shell::*` | single instance, `--tray`, tray icon, show/hide loop, autostart, icon |
+| `ui::*` | everything drawn, and the application state `ui::App` |
+
+Threads: main/UI thread (egui, `ui::App`), audio callback (engine), MIDI mapping thread,
+Linux plugin and tray threads, instance-socket thread, short-lived workers (plugin loader, scan).
+
+Shared state between threads:
+- `EngineHandle` = `Arc<parking_lot::Mutex<Engine>>` + CPU load cell. The audio callback holds
+  the lock for a whole callback. Others hold it only for `install`, `sync`, `apply_map`.
+- `Arc<Device>`: see the threading contract at the top of `src/device.rs`.
+- `Arc<Meter>` per strip: atomics.
+- `Arc<midi::Shared>`: mapping copy, Map Mode flag, UI queue.
+- `shell::{QUIT, SHOW, HIDE, STUCK}` flags.
+
+## 2. Platform decisions
+
+### macOS
+
+- The main Core Audio output stream clocks the engine. Each additional device has
+  an independent callback. Preallocated queues carry interleaved audio between
+  callbacks. The reader interpolates samples when rates differ and corrects for
+  clock drift. The engine receives planar channels. Core MIDI callbacks enqueue
+  short messages for the output callback to deliver to tracks and mappings.
+- VST2 and VST3 bundles are resolved through Core Foundation. VST3 receives a
+  CFBundle at entry and an NSView for its editor. AppKit owns plugin windows.
+  The main dispatch queue services calls from the loader. Never join a loader
+  that is still running from the UI thread. At shutdown the UI collects plugin
+  state and releases devices directly, so a hung plugin can delay quitting.
+- Closing quits the mixer. Minimizing keeps the audio callbacks running.
+  Login Items use SMAppService and require a bundle. Configuration and cache
+  go in the user's Library, unless explicitly redirected for isolation.
+- The minimum deployment target is macOS 14.2 because CPAL links Core Audio
+  process tap symbols. Keep the Cargo environment, Nix hook and Info.plist
+  minimum in sync. The mixer itself opens input devices only.
+
+### Linux and shared behavior
+
+1. **Linux audio** uses the JACK API on PipeWire. No "Driver Type" row, no ASIO, no "Hardware
+   Setup". `AudioCfg.wasapi_in` / `wasapi_out` hold the input / output device names; `asio`
+   and `asio_driver` are kept as read and ignored.
+2. **Linux per-strip devices** (`in_dev` / `out_dev`, "Audio From" / "Audio To"): other JACK
+   clients' ports, connected to extra ports of our client. No bridge ring and no resampler:
+   everything runs in one graph at one rate. The list heading "WINDOWS DEVICES" reads
+   "DEVICES".
+3. **Linux MIDI** arrives on a JACK MIDI port in the audio callback. MIDI-track events are handed to
+   the engine for the same callback (there is no global track queue, so the original's
+   "stale queue" bug cannot happen). `midi_in` holds JACK MIDI port names.
+4. **MIDI track switch-off**: the release list (sustain off + note-offs) is always sent once
+   when a MIDI track goes from active to inactive, even if its fader is already silent.
+5. **Linux plugins** include VST3 bundles (`Contents/x86_64-linux/*.so`) and Linux VST2 `.so` files.
+   The scan lists a `.so` as VST2 only if it exports a VST2 entry symbol (checked without
+   loading it). A VST3 class id stored by the Windows program is matched after swapping its
+   COM byte order. Default plugin folders: see `model::default_plugin_dirs`.
+6. **Linux plugin editors** are separate X11 windows (XWayland on Wayland), driven by the plugin
+   thread. VST3 gets an `IRunLoop`.
+7. **Hide to tray** closes the window; "Show" creates it again (`eframe::run_native` is
+   re-entered). The app state lives outside eframe and keeps ticking while hidden. The window
+   close button and "Hide to Tray" both hide; only "Quit Bubbleton" quits. Minimising is left
+   to the window manager (it does not hide).
+8. **No update check** and no "Update available" link (no network access at all).
+9. **Linux autostart** is an XDG autostart file; the Preferences text is "Start at login (in the
+   tray)". It is still switched on at the first run, as in the original.
+10. **Linux paths** include config `~/.config/Bubbleton/` (`session.json`, `theme.json`), cache
+    `~/.cache/Bubbleton/scan_cache.json`, presets `<Documents>/Bubbleton/Presets`, racks
+    `<Documents>/Bubbleton/Racks`, themes `<Documents>/Bubbleton/Themes`, impulse
+    responses `<Documents>/Bubbleton/Impulse Responses`. Folders and URLs are opened with the
+    `open` crate; file dialogs with `rfd`.
+11. **Naming**: all user-facing strings use Bubbleton and platform-appropriate terminology.
+12. **Input validation**: malformed WAV files, short `sends` lists, and out-of-range indices are
+    handled safely without panicking.
+13. **Icon**: rendered analytically in `shell::icon` (iridescent soap bubble with harmonic waveform).
+14. **Safety and robustness**:
+    - an unreadable or unparsable `session.json` is kept as `session.json.bad`; all files are
+      written through a temporary file, `sync_all` and a rename;
+    - the session is saved at quit even while plugins are loading (unloaded devices keep the
+      state from the file); built-in device states are copied on every save;
+    - `App::shutdown` installs an empty engine and drops every live device, so plugins get
+      their close sequence;
+    - MIDI map targets with an index (`DevOn`, `Send`) follow their device or Return; maps
+      are dropped when a file's strip ids had to be renumbered;
+    - `Engine::install` keeps ramps, held notes and loudness history of strips whose id and
+      kind did not change (the original restarts them);
+    - VST3 bundles are probed in a child process during a scan (`bubbleton --probe-vst3`);
+    - queued VST3 edits are flushed before a state is read when no audio runs;
+    - IR files: 20 s read limit, rates outside 1 kHz to 1 MHz refused, non-finite samples
+      read as 0; non-finite samples never reach an output;
+    - IR Capture gives up when its source disappears;
+    - audio restarts by itself when the server comes back or gets its first output device;
+      a missing named output falls back to the first playback device; rate and block size
+      are requested through the JACK client, never through the environment;
+    - without a tray host, hiding minimises; plugin editor windows are unmapped while the
+      main window is hidden; a panic in the UI thread still saves the session;
+    - `BUBBLETON_INSTANCE` names a second, separate single-instance socket;
+    - the top bar shows the output device name where the original shows "Windows Audio";
+    - output channel popups are empty when no audio runs.
+16. **Look**: Bubbleton defaults to `Classic Dark` with `scanlines: 0` (built-in presets draw no
+    CRT scanline overlay; imported theme files with `scanlines > 0` render them), and no donation
+    link in the top bar.
+17. **Version**: Bubbleton has its own version number (`Cargo.toml`), stored in
+    `Session::seen_version`. On startup with an existing session, the "What's new" window shows
+    only entries newer than `seen_version`.
+
+## 3. Rules for changes
+
+- **File stability.** Field names, field order and enum forms in `model` stay stable across
+  releases so existing sessions, presets, racks and themes keep loading cleanly.
+- **No panics on user data.** Out-of-range indices, missing files, bad JSON, absent devices
+  must never panic. No `unwrap()` on anything that comes from files, devices or plugins.
+- **Realtime code** (`Engine::process`, `Processor::process`/`midi`, audio callbacks,
+  `midi::Shared::from_audio`): no allocation, no blocking, no I/O, no logging.
+- **Plugin calls** that are not realtime go through `plugin::host_thread`, whatever thread
+  asks.
+- **Comments** say why, briefly. Doc comments on public items.
+- **Tests** sit next to the code (`#[cfg(test)]`); tests of the assembled program are in
+  `tests/`.
+
+## 4. Building and testing
+
+`nix develop path:.` gives cargo, clippy, rustfmt and the run-time libraries; without Nix see
+the README. Then:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+Why `path:.` (and `nix build path:.`): this repository stores its history with SHA-256
+object names, which Nix cannot read yet, so a plain `nix develop` in a clone fails with
+"unknown object format". `path:.` makes Nix take the folder as it is, without git. It copies
+the whole folder into the Nix store, so keep the build output out of it, for example with
+`export CARGO_TARGET_DIR=~/.cache/bubbleton-target`. For the same reason the flake is
+fetched from GitHub by archive URL (see the README), not as `github:ehmvi/Bubbleton`.
+
+`cargo test` needs no display and no audio server. The macOS integration test builds a small VST3
+factory using the platform C compiler and runs it through the real probe child.
+On a Mac desktop, `cargo run --example shell_probe` checks the window lifecycle
+with a dummy mixer. Three groups of Linux tests are optional:
+
+- Tests that load real plugins or files written by the original skip themselves unless the
+  data is under `fixtures/` (see `fixtures/README.md`).
+- Tests marked `#[ignore]` in the library need a display: run them under a private X server
+  (`Xvfb`), never on a desktop you are using.
+- `tests/audio_server.rs` (all `#[ignore]`) measures the signal path on a private PipeWire
+  server started by `tools/private-pipewire.sh`; the top of that file has the commands. The
+  tests refuse to run against any other server.
+
+`tools/run-isolated.sh` starts the built program on a private X server with a private home
+folder and no audio, and runs a script of mouse and keyboard actions against it.

@@ -1,0 +1,3 @@
+[env]
+# CPAL links the Core Audio process tap APIs introduced in macOS 14.2.
+MACOSX_DEPLOYMENT_TARGET = "14.2"

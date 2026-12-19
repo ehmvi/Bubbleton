@@ -1,0 +1,121 @@
+# Bubbleton in detail
+
+This page covers platform details, file locations, Nix setup, and known limits.
+
+## Platform notes
+
+- **macOS (14.2 or newer)** uses Core Audio and Core MIDI. Other applications can be routed
+  through a virtual audio device (such as BlackHole). Separate audio streams use bounded ring
+  buffers with rate conversion and gradual safety-margin recovery. Plugin editors use AppKit.
+  Closing the window quits; minimizing keeps audio running. Start at login is opt-in via Login
+  Items and requires the installed `Bubbleton.app` bundle.
+- **Linux** uses PipeWire through its JACK library for audio and MIDI. Other programs and devices
+  in that graph share a single sample rate with no extra resampling. Plugin editors open in X11
+  windows (through XWayland on Wayland). Closing the window hides Bubbleton to the system tray;
+  the XDG autostart entry starts `bubbleton --tray` and is enabled on first launch.
+- **Native plugins**: Bubbleton loads native VST3 bundles and VST2 plugins matching the running
+  CPU architecture (`.vst3`/`.vst` on macOS, `.vst3`/`.so` on Linux). Missing plugins stay in
+  their chains without losing their saved state until replaced or deleted.
+- **Offline by design**: Bubbleton makes no network requests and has no automatic update check.
+- **Themes**: Bubbleton ships with `Classic Dark` (default), `Classic Light`, `Cool Dark`, and
+  `Warm Dark`, all with `scanlines: 0`. Custom `.json` theme files can be dropped onto the window
+  or placed in `Documents/Bubbleton/Themes`.
+
+## Where files live
+
+On **macOS**:
+
+| What | Where |
+| --- | --- |
+| Session (strips, devices, settings) | `~/Library/Application Support/Bubbleton/session.json` |
+| Active theme | `~/Library/Application Support/Bubbleton/theme.json` |
+| Plugin scan cache | `~/Library/Caches/Bubbleton/scan_cache.json` |
+| Presets | `~/Documents/Bubbleton/Presets` |
+| Saved racks (`.bubbletonrack`) | `~/Documents/Bubbleton/Racks` |
+| Custom themes | `~/Documents/Bubbleton/Themes` |
+| Impulse responses | `~/Documents/Bubbleton/Impulse Responses` |
+
+Default macOS plugin folders: `~/Library/Audio/Plug-Ins/{VST3,VST}` and
+`/Library/Audio/Plug-Ins/{VST3,VST}`.
+
+On **Linux**:
+
+| What | Where |
+| --- | --- |
+| Session (strips, devices, settings) | `~/.config/Bubbleton/session.json` |
+| Active theme | `~/.config/Bubbleton/theme.json` |
+| Plugin scan cache | `~/.cache/Bubbleton/scan_cache.json` |
+| Presets | `~/Documents/Bubbleton/Presets` |
+| Saved racks (`.bubbletonrack`) | `~/Documents/Bubbleton/Racks` |
+| Custom themes | `~/Documents/Bubbleton/Themes` |
+| Impulse responses | `~/Documents/Bubbleton/Impulse Responses` |
+| Autostart entry | `~/.config/autostart/bubbleton.desktop` |
+
+`~/.config` and `~/.cache` follow `XDG_CONFIG_HOME` and `XDG_CACHE_HOME`; `Documents` follows the
+XDG user folder `DOCUMENTS` when set.
+
+Default Linux plugin folders: `~/.vst3`, `~/.vst`, `/usr/lib/vst3`, `/usr/lib/vst`,
+`/usr/local/lib/vst3`, `/usr/local/lib/vst`, `~/.nix-profile/lib/{vst3,vst}`,
+`/etc/profiles/per-user/$USER/lib/{vst3,vst}`, and `/run/current-system/sw/lib/{vst3,vst}`.
+
+## Command line & multiple instances
+
+- `bubbleton` starts the mixer. If another copy is already running, it brings that window forward.
+- `bubbleton --tray` starts hidden in the tray on Linux (or minimized if no tray host exists).
+- To run a second independent instance, give it a separate instance name and config/cache dirs:
+
+```sh
+BUBBLETON_INSTANCE=second XDG_CONFIG_HOME=~/.config/bubbleton-second XDG_CACHE_HOME=~/.cache/bubbleton-second bubbleton
+```
+
+## Adding Bubbleton to NixOS or nix-darwin
+
+Because this repository uses SHA-256 Git object names, reference it as an archive URL in your flake:
+
+```nix
+{
+  inputs.bubbleton.url = "https://github.com/ehmvi/Bubbleton/archive/refs/heads/main.tar.gz";
+  inputs.bubbleton.inputs.nixpkgs.follows = "nixpkgs";
+
+  outputs = { nixpkgs, bubbleton, ... }: {
+    nixosConfigurations.myhost = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        ./configuration.nix
+        { environment.systemPackages = [ bubbleton.packages.x86_64-linux.default ]; }
+      ];
+    };
+  };
+}
+```
+
+For a pinned release tag, use `https://github.com/ehmvi/Bubbleton/archive/refs/tags/v0.1.0.tar.gz`.
+Make sure PipeWire is enabled (`services.pipewire.enable = true;`).
+
+On Apple Silicon macOS with `nix-darwin` or Home Manager, use
+`bubbleton.packages.aarch64-darwin.default`, which provides both `Bubbleton.app` and the `bubbleton`
+CLI wrapper.
+
+On non-NixOS Linux distributions using Nix, launch through `nixGL bubbleton` so the system OpenGL
+driver is available, or install the standalone release archive.
+
+## Safety & reliability notes
+
+- An unreadable `session.json` is backed up to `session.json.bad` before falling back to defaults.
+  All config, preset, rack, theme, and scan-cache writes are atomic (write temp file, `sync_all`, rename).
+- Uncached VST3 bundles are probed in an isolated child process (`bubbleton --probe-vst3`) with a
+  10-second timeout so a buggy plugin cannot crash the mixer during scanning.
+- Strips whose ID and kind do not change keep their fader ramps, held MIDI notes, and loudness
+  history across mixer rebuilds.
+- MIDI mappings follow devices and returns when moved and are pruned when targets are deleted.
+- IR files are limited to 20 seconds and valid sample rates (1 kHz–1 MHz); non-finite samples are
+  never passed to audio outputs.
+
+## Known limits
+
+- On native Wayland, drag-and-drop onto the window works under XWayland/X11 and may be ignored on
+  native Wayland compositors depending on portal support.
+- VST2 plugins are listed by file name.
+- Limiter look-ahead (1.5 ms) is compensated on sidechain paths, not across unrelated parallel tracks.
+- The macOS universal build is ad-hoc signed and unnotarized; use **Open Anyway** in macOS Privacy
+  & Security on first launch.

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Bubbleton
+Comment=Mixer and plugin host
+Exec=bubbleton
+Icon=bubbleton
+Categories=AudioVideo;Audio;Mixer;
+StartupWMClass=bubbleton

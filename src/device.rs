@@ -1,0 +1,428 @@
+//! A hosted device: a built-in effect, a VST2 plugin or a VST3 plugin. One `Arc<Device>` is
+//! shared by the UI (panel, editor, state) and the engine (audio thread).
+//!
+//! Threading contract, the same for every implementation of [`Processor`]:
+//! - `process`, `process_with_sidechain` and `midi` are called on the audio thread only.
+//! - Everything else is called from non-realtime threads (UI thread, loader thread).
+//! - `prepare` is only called while the device is not being processed: before it is handed to
+//!   the engine, or while the caller holds the engine lock.
+//! - All methods take `&self`. State that the audio thread changes sits behind a
+//!   `parking_lot::Mutex` inside the implementation; the audio thread locks it (it is
+//!   uncontended except during `prepare` and short state reads), so there is no `unsafe`
+//!   sharing. Parameters are atomics.
+//! - Plugin implementations move their non-realtime calls to the plugin thread
+//!   (`plugin::host_thread`), so callers may call from any non-realtime thread.
+use crate::model::{ChainDesc, PluginDesc};
+use crate::util::AtomicF32;
+use std::any::Any;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// One parameter of a built-in device, in its own unit (dB, ms, %, -1..1, 0/1).
+pub struct Param {
+    pub name: &'static str,
+    /// "dB", "ms", "%", "s", "bal", "on", "fmt" or "rate". Decides the control and the text.
+    pub unit: &'static str,
+    pub min: f32,
+    pub max: f32,
+    pub default: f32,
+    pub value: AtomicF32,
+}
+
+impl Param {
+    pub const fn new(name: &'static str, unit: &'static str, min: f32, max: f32, default: f32) -> Param {
+        Param {
+            name,
+            unit,
+            min,
+            max,
+            default,
+            value: AtomicF32::new(default),
+        }
+    }
+    pub fn get(&self) -> f32 {
+        self.value.get()
+    }
+    /// Stores `v` clamped to `min..=max`. A NaN or infinite value (a damaged session or preset)
+    /// stores the default instead: NaN would pass through `clamp` and silence the whole mix.
+    pub fn set(&self, v: f32) {
+        let v = if v.is_finite() { v } else { self.default };
+        self.value.set(v.clamp(self.min, self.max))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevKind {
+    Limiter,
+    Utility,
+    Gate,
+    Tuner,
+    IrLoader,
+    IrCapture,
+    Vst2,
+    Vst3,
+}
+
+pub trait Processor: Send + Sync {
+    /// Sets the sample rate and the largest block `process` will be given, and resets the
+    /// audio state. See the module docs for when this may be called.
+    fn prepare(&self, sr: f64, max_block: usize);
+    /// Audio thread. Processes one block in place. `l.len() == r.len() <= max_block`.
+    fn process(&self, l: &mut [f32], r: &mut [f32]);
+    /// Audio thread. A resolved key has the same frame count as the main input.
+    fn process_with_sidechain(&self, l: &mut [f32], r: &mut [f32], _sc: Option<(&[f32], &[f32])>) {
+        self.process(l, r);
+    }
+    /// Whether this device accepts an external detector input.
+    fn has_sidechain(&self) -> bool {
+        false
+    }
+    /// Non-realtime. Activate or deactivate a plugin's auxiliary input bus.
+    fn set_sidechain_active(&self, _active: bool) {}
+    /// Delay added to the main input, for sidechain alignment at graph build time.
+    fn latency_samples(&self) -> usize {
+        0
+    }
+    /// Audio thread. MIDI for the block that the next `process` call handles. All events are
+    /// taken at sample offset 0. At most 256 events.
+    fn midi(&self, _events: &[[u8; 3]]) {}
+    /// Built-in parameters in panel order. Empty for plugins.
+    fn params(&self) -> &[Param] {
+        &[]
+    }
+    /// State bytes as stored (hex-encoded) in `PluginDesc::state`.
+    fn state(&self) -> Vec<u8>;
+    fn set_state(&self, bytes: &[u8]);
+    fn has_editor(&self) -> bool {
+        false
+    }
+    /// Opens the editor window, or raises it if it is already open.
+    fn open_editor(&self) {}
+    fn close_editor(&self) {}
+    fn editor_open(&self) -> bool {
+        false
+    }
+    /// For built-in panels that need access beyond the parameter list.
+    fn as_any(&self) -> &dyn Any;
+}
+
+/// Match a key to a plugin sub-block when the host splits oversized input.
+pub(crate) fn sidechain_block<'a>(
+    sc: Option<(&'a [f32], &'a [f32])>,
+    off: usize,
+    n: usize,
+) -> Option<(&'a [f32], &'a [f32])> {
+    let (l, r) = sc?;
+    Some((l.get(off..off + n)?, r.get(off..off + n)?))
+}
+
+pub struct Device {
+    pub path: String,
+    pub cid: String,
+    pub name: String,
+    pub kind: DevKind,
+    /// "Device on". When false the engine skips `midi` and `process` and passes audio through.
+    /// The UI keeps it equal to `PluginDesc::enabled`; the MIDI thread may toggle it directly.
+    pub enabled: AtomicBool,
+    pub imp: Box<dyn Processor>,
+}
+
+pub type DeviceRef = Arc<Device>;
+
+impl Device {
+    pub fn is_on(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+    pub fn set_on(&self, on: bool) {
+        self.enabled.store(on, Ordering::Relaxed)
+    }
+}
+
+/// The live side of one `PluginDesc` of a strip, at the same index as the description.
+pub enum Live {
+    /// The device could not be loaded. The description is kept and saved unchanged. The text
+    /// is the load error.
+    Missing(String),
+    /// Switched off. The description retains the state for the next load.
+    Unloaded,
+    Dev(DeviceRef),
+    /// One entry per chain, one entry per device of the chain (`None` = missing or unloaded).
+    /// A chain never holds a rack at runtime; a rack description inside a chain is `None`.
+    Rack(Vec<Vec<Option<DeviceRef>>>),
+}
+
+/// Result of a plugin module load, before it is wrapped in a [`Device`].
+pub struct Loaded {
+    /// Display name reported by the plugin (VST2 effect name, VST3 class name). May be empty;
+    /// the caller then keeps the name it has.
+    pub name: String,
+    /// VST3 class id (32 upper-case hex digits, as reported by the native plugin), else "".
+    pub cid: String,
+    pub imp: Box<dyn Processor>,
+}
+
+/// Creates the device a description names, restores its state and prepares it.
+///
+/// - `builtin:*` -> `builtin::create`.
+/// - a path ending in `.vst3` (ASCII case-insensitive) -> `plugin::vst3::load(path, cid)`.
+/// - anything else -> `plugin::vst2::load(path)`.
+///
+/// Order: load, `set_on(desc.enabled)`, `set_state(hex_decode(desc.state))` if the state is
+/// not empty, then `prepare(sr, max_block)`. The device name is `desc.name` unless that is
+/// empty, in which case it is the name the plugin reports. Must not be called for a rack.
+/// True when `path` ends in ".vst3" in any letter case. Compared as bytes: slicing the string
+/// five bytes from its end would panic inside a multi-byte character ("Größe.so").
+pub fn is_vst3_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 5 && b[b.len() - 5..].eq_ignore_ascii_case(b".vst3")
+}
+
+/// The error text is the one the specs list ("Could not load ...", "Not a VST3 plugin", ...).
+pub fn load(desc: &PluginDesc, sr: f64, max_block: usize) -> Result<DeviceRef, String> {
+    use crate::model::hex_decode;
+    let path = desc.path.as_str();
+    let (kind, loaded) = if path.starts_with("builtin:") {
+        let (kind, imp) = crate::builtin::create(path).ok_or_else(|| format!("Could not load {path}"))?;
+        (
+            kind,
+            Loaded {
+                name: String::new(),
+                cid: String::new(),
+                imp,
+            },
+        )
+    } else if is_vst3_path(path) {
+        (DevKind::Vst3, crate::plugin::vst3::load(path, &desc.cid)?)
+    } else {
+        (DevKind::Vst2, crate::plugin::vst2::load(path)?)
+    };
+    let dev = Device {
+        path: desc.path.clone(),
+        cid: if loaded.cid.is_empty() {
+            desc.cid.clone()
+        } else {
+            loaded.cid
+        },
+        name: if desc.name.is_empty() {
+            loaded.name
+        } else {
+            desc.name.clone()
+        },
+        kind,
+        enabled: AtomicBool::new(desc.enabled),
+        imp: loaded.imp,
+    };
+    if !desc.state.is_empty() {
+        dev.imp.set_state(&hex_decode(&desc.state));
+    }
+    dev.imp.prepare(sr, max_block);
+    Ok(Arc::new(dev))
+}
+
+/// Loads every device of a strip's chain, racks included. Never fails: a device that cannot be
+/// loaded becomes `Live::Missing` (or `None` inside a rack) and `"<name>: <error>"` is pushed
+/// to `errors`.
+pub fn load_chain(descs: &[PluginDesc], sr: f64, max_block: usize, errors: &mut Vec<String>) -> Vec<Live> {
+    load_slots(descs, None, sr, max_block, errors)
+}
+
+/// A disabled device or enclosing container needs no live instance.
+pub fn should_load(strip_active: bool, dev_enabled: bool, rack_enabled: bool, chain_active: bool) -> bool {
+    strip_active && dev_enabled && rack_enabled && chain_active
+}
+
+/// Load only active devices, preserving the indices of unloaded devices and rack chains.
+pub fn load_chain_active(
+    descs: &[PluginDesc],
+    strip_active: bool,
+    sr: f64,
+    max_block: usize,
+    errors: &mut Vec<String>,
+) -> Vec<Live> {
+    load_slots(descs, Some(strip_active), sr, max_block, errors)
+}
+
+/// Load a strip with its activation state.
+pub use load_chain_active as load_chain_for_strip;
+
+fn load_slots(
+    descs: &[PluginDesc],
+    strip_active: Option<bool>,
+    sr: f64,
+    max_block: usize,
+    errors: &mut Vec<String>,
+) -> Vec<Live> {
+    let wanted =
+        |d: &PluginDesc, rack, chain| strip_active.is_none_or(|active| should_load(active, d.enabled, rack, chain));
+    let one = |d: &PluginDesc, errors: &mut Vec<String>| match load(d, sr, max_block) {
+        Ok(dev) => Ok(dev),
+        Err(e) => {
+            errors.push(format!("{}: {}", d.name, e));
+            Err(e)
+        }
+    };
+    descs
+        .iter()
+        .map(|d| match &d.chains {
+            Some(chains) => Live::Rack(
+                chains
+                    .iter()
+                    .map(|c: &ChainDesc| {
+                        c.plugins
+                            .iter()
+                            .map(|p| {
+                                if p.is_rack() || !wanted(p, d.enabled, c.active) {
+                                    None
+                                } else {
+                                    one(p, errors).ok()
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect(),
+            ),
+            None if !wanted(d, true, true) => Live::Unloaded,
+            None => match one(d, errors) {
+                Ok(dev) => Live::Dev(dev),
+                Err(e) => Live::Missing(e),
+            },
+        })
+        .collect()
+}
+
+/// Copies the current state of every live device into its description (`state` as lower-case
+/// hex). `descs` and `live` are parallel. Missing and unloaded devices keep their stored state.
+pub fn sync_states(descs: &mut [PluginDesc], live: &[Live]) {
+    for (d, dev) in pairs(descs, live) {
+        d.state = crate::model::hex_encode(&dev.imp.state());
+    }
+}
+
+/// Every live device of a chain with the description it belongs to, devices inside racks
+/// included, in the order [`sync_states`] visits them.
+fn pairs<'a>(descs: &'a mut [PluginDesc], live: &'a [Live]) -> Vec<(&'a mut PluginDesc, &'a DeviceRef)> {
+    let mut v = Vec::new();
+    for (d, l) in descs.iter_mut().zip(live) {
+        match l {
+            Live::Missing(_) | Live::Unloaded => {}
+            Live::Dev(dev) => v.push((d, dev)),
+            Live::Rack(chains) => {
+                let Some(cd) = d.chains.as_mut() else { continue };
+                for (c, devs) in cd.iter_mut().zip(chains) {
+                    for (p, dev) in c.plugins.iter_mut().zip(devs) {
+                        if let Some(dev) = dev {
+                            v.push((p, dev));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v
+}
+
+/// [`sync_states`] for several chains, waiting at most `timeout` in all: the states are read
+/// on a helper thread (a plugin's state call goes through the plugin thread, which a plugin
+/// can keep busy for ever). Devices that have not answered in time keep their stored state;
+/// their names are returned. The helper thread is left behind if it is stuck.
+pub fn sync_states_until(chains: Vec<(&mut [PluginDesc], &[Live])>, timeout: std::time::Duration) -> Vec<String> {
+    use crate::model::hex_encode;
+    let mut slots: Vec<(&mut PluginDesc, &DeviceRef)> = chains.into_iter().flat_map(|(d, l)| pairs(d, l)).collect();
+    let devs: Vec<DeviceRef> = slots.iter().map(|(_, d)| Arc::clone(d)).collect();
+    let mut got = vec![false; slots.len()];
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let reader = std::thread::Builder::new().name("save states".into()).spawn(move || {
+        for (i, d) in devs.iter().enumerate() {
+            if tx.send((i, d.imp.state())).is_err() {
+                break;
+            }
+        }
+    });
+    if reader.is_ok() {
+        let deadline = std::time::Instant::now() + timeout;
+        // Ends when every state came (the sender is gone) or at the deadline.
+        while let Ok((i, s)) = rx.recv_deadline(deadline) {
+            slots[i].0.state = hex_encode(&s);
+            got[i] = true;
+        }
+    }
+    slots
+        .iter()
+        .zip(got)
+        .filter(|(_, g)| !g)
+        .map(|((_, d), _)| d.name.clone())
+        .collect()
+}
+
+/// Calls `f` for every live device of a chain, devices inside racks included.
+pub fn for_each(live: &[Live], f: &mut dyn FnMut(&DeviceRef)) {
+    for l in live {
+        match l {
+            Live::Missing(_) | Live::Unloaded => {}
+            Live::Dev(d) => f(d),
+            Live::Rack(chains) => chains.iter().flatten().flatten().for_each(&mut *f),
+        }
+    }
+}
+
+/// Closes every open editor of a chain.
+pub fn close_editors(live: &[Live]) {
+    for_each(live, &mut |d| d.imp.close_editor());
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+    use crate::model::BUILTIN_GATE;
+
+    #[test]
+    fn unloaded_slots_keep_state_and_never_report_load_errors() {
+        let mut off = PluginDesc::builtin("builtin:unknown", "Off");
+        off.enabled = false;
+        off.state = "abcd".into();
+        let on = PluginDesc::builtin(BUILTIN_GATE, "Gate");
+        let mut rack = PluginDesc::rack();
+        let chains = rack.chains.as_mut().unwrap();
+        chains[0].plugins = vec![off.clone(), on.clone()];
+        chains.push(chains[0].clone());
+        chains[1].active = false;
+        let mut descs = [off, on, rack];
+        for (strip, rack) in [(true, true), (true, false), (false, true)] {
+            descs[2].enabled = rack;
+            let mut errors = Vec::new();
+            let live = load_chain_for_strip(&descs, strip, 48000.0, 64, &mut errors);
+            assert!(errors.is_empty());
+            assert!(matches!(live[0], Live::Unloaded));
+            assert_eq!(matches!(live[1], Live::Dev(_)), strip);
+            let Live::Rack(cs) = &live[2] else { panic!() };
+            assert!(cs[0][0].is_none() && cs[1].iter().all(Option::is_none));
+            assert_eq!(cs[0][1].is_some(), strip && rack);
+            let mut count = 0;
+            for_each(&live, &mut |_| count += 1);
+            assert_eq!(count, usize::from(strip) + usize::from(strip && rack));
+            sync_states(&mut descs, &live);
+            assert_eq!(descs[0].state, "abcd");
+            assert_eq!(descs[2].chains.as_ref().unwrap()[0].plugins[0].state, "abcd");
+        }
+    }
+
+    #[test]
+    fn vst3_suffix_is_found_without_slicing_characters() {
+        assert!(is_vst3_path("/a/Comp.vst3"));
+        assert!(is_vst3_path("/a/Comp.VST3"));
+        assert!(!is_vst3_path("/a/Comp.so"));
+        assert!(!is_vst3_path("vst3"));
+        // Five bytes from the end falls inside a multi-byte character in each of these.
+        for p in ["/a/Größe.so", "/a/Reverb€.so", "/a/リバーブ.so", "€", ""] {
+            assert!(!is_vst3_path(p), "{p}");
+        }
+        assert!(is_vst3_path("/a/リバーブ.vst3"));
+    }
+
+    #[test]
+    fn odd_plugin_names_fail_to_load_without_a_panic() {
+        let mut d = crate::model::PluginDesc::builtin(crate::model::BUILTIN_UTILITY, "x");
+        d.path = "/no/such/Größe.so".into();
+        assert!(super::load(&d, 48000.0, 64).is_err());
+    }
+}

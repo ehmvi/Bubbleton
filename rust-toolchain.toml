@@ -1,0 +1,5 @@
+# The toolchain CI and release builds use; rustup installs it by itself.
+# Keep it at the version the Nix dev shell provides (`nix develop path:. -c rustc --version`).
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]

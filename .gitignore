@@ -1,0 +1,7 @@
+/target
+/result
+/result-*
+/dist
+# Optional test data (see fixtures/README.md)
+/fixtures/*
+!/fixtures/README.md

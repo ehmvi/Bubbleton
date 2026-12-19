@@ -1,0 +1,22 @@
+fn main() {
+    // Cover Cocoa calls made before AppKit starts its event loop, including plugin probes.
+    #[cfg(target_os = "macos")]
+    objc2::rc::autoreleasepool(|_| run());
+    #[cfg(target_os = "linux")]
+    run();
+}
+
+fn run() {
+    // A scan's probe child (see `plugin::scan`): handled before anything of the app starts.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == bubbleton::plugin::scan::PROBE_ARG) {
+        bubbleton::plugin::scan::probe_child_main(args.next());
+    }
+    // Keep the lowercase launcher while showing the app name in Linux process monitors.
+    #[cfg(target_os = "linux")]
+    // SAFETY: this is the current thread and the NUL-terminated name fits Linux's 16-byte limit.
+    unsafe {
+        libc::pthread_setname_np(libc::pthread_self(), c"Bubbleton".as_ptr());
+    }
+    bubbleton::shell::run();
+}

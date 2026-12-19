@@ -1,0 +1,1476 @@
+use super::*;
+use crate::model::{BUILTIN_LIMITER, BUILTIN_UTILITY, DB_OFF, Input, Map, Session, Target};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+fn st(kind: Kind, name: &str, id: u32, parent: u32) -> Strip {
+    let mut s = Strip::new(kind, name, id as usize, 0);
+    s.id = id;
+    s.parent = parent;
+    s
+}
+
+fn mk(strips: Vec<Strip>) -> App {
+    App::blank(Session {
+        strips,
+        ..Session::default()
+    })
+}
+
+/// Tracks A, B, C, two returns, master. Ids 1..=6.
+fn abc() -> App {
+    mk(vec![
+        st(Kind::Track, "A", 1, 0),
+        st(Kind::Track, "B", 2, 0),
+        st(Kind::Track, "C", 3, 0),
+        st(Kind::Return, "R1", 4, 0),
+        st(Kind::Return, "R2", 5, 0),
+        st(Kind::Master, "M", 6, 0),
+    ])
+}
+
+/// G(1) { N(2) { x(3) }, y(4) }, T(5), R(6), M(7).
+fn nested() -> App {
+    mk(vec![
+        st(Kind::Group, "G", 1, 0),
+        st(Kind::Group, "N", 2, 1),
+        st(Kind::Track, "x", 3, 2),
+        st(Kind::Track, "y", 4, 1),
+        st(Kind::Track, "T", 5, 0),
+        st(Kind::Return, "R", 6, 0),
+        st(Kind::Master, "M", 7, 0),
+    ])
+}
+
+fn names(app: &App) -> Vec<&str> {
+    app.chans.iter().map(|c| c.s.name.as_str()).collect()
+}
+
+fn ids(app: &App) -> Vec<u32> {
+    app.chans.iter().map(|c| c.s.id).collect()
+}
+
+fn parents(app: &App) -> Vec<u32> {
+    app.chans.iter().map(|c| c.s.parent).collect()
+}
+
+fn act(app: &mut App, a: Action) {
+    exec(app, Cmd::Action(a, 0));
+}
+
+fn clean(app: &mut App) {
+    app.need_rebuild = false;
+    app.need_sync = false;
+    app.dirty = false;
+}
+
+// ---- insert ----------------------------------------------------------------------------------
+
+#[test]
+fn insert_audio_default_session() {
+    let mut app = App::blank(Session::default());
+    act(&mut app, Action::InsertAudio);
+    assert_eq!(
+        names(&app),
+        ["1 Audio", "3 Audio", "2 Audio", "Return", "Return", "Main"]
+    );
+    let s = &app.chans[1].s;
+    assert_eq!(s.id, 6);
+    assert_eq!(s.color, (2 * 5 + 2 * 3) % 14);
+    assert_eq!(s.sends, vec![DB_OFF, DB_OFF]);
+    assert_eq!(s.input, Input::Stereo(0));
+    assert_eq!(s.parent, 0);
+    assert_eq!(s.midi, None);
+    assert_eq!((app.sel.clone(), app.cur, app.devsel), (vec![1], 1, None));
+    assert!(app.need_rebuild && app.dirty);
+    assert_eq!(app.chans.len(), 6);
+}
+
+#[test]
+fn insert_midi_track() {
+    let mut app = App::blank(Session::default());
+    act(&mut app, Action::InsertMidi);
+    let s = &app.chans[1].s;
+    assert_eq!(s.name, "3 MIDI");
+    assert_eq!(s.midi, Some(0));
+    assert_eq!(s.input, Input::None);
+    assert_eq!(s.kind, Kind::Track);
+}
+
+#[test]
+fn insert_counts_tracks_not_groups_and_colour_uses_all() {
+    let mut app = nested();
+    app.cur = 4;
+    act(&mut app, Action::InsertAudio);
+    // 3 tracks (x, y, T) -> "4 Audio"; k = 5, 1 return -> colour (5 + 15) % 14 = 6.
+    assert_eq!(app.chans[5].s.name, "4 Audio");
+    assert_eq!(app.chans[5].s.color, 6);
+    assert_eq!(app.chans[5].s.id, 8);
+}
+
+#[test]
+fn insert_with_return_current_goes_to_end_of_tracks() {
+    let mut app = abc();
+    app.cur = 4;
+    act(&mut app, Action::InsertAudio);
+    assert_eq!(names(&app), ["A", "B", "C", "4 Audio", "R1", "R2", "M"]);
+    assert_eq!(app.cur, 3);
+    assert_eq!(app.chans[3].s.parent, 0);
+}
+
+#[test]
+fn insert_inside_group_after_block() {
+    let mut app = nested();
+    app.cur = 1; // N: after its block (N, x), in G.
+    act(&mut app, Action::InsertAudio);
+    assert_eq!(names(&app)[..5], ["G", "N", "x", "4 Audio", "y"]);
+    assert_eq!(app.chans[3].s.parent, 1);
+    let mut app = nested();
+    app.cur = 2; // x: right after x, inside N.
+    act(&mut app, Action::InsertAudio);
+    assert_eq!(app.chans[3].s.parent, 2);
+    let mut app = nested();
+    app.cur = 0; // G: after the whole group, top level.
+    act(&mut app, Action::InsertAudio);
+    assert_eq!(names(&app)[..6], ["G", "N", "x", "y", "4 Audio", "T"]);
+    assert_eq!(app.chans[4].s.parent, 0);
+}
+
+#[test]
+fn insert_return_appends_send_to_tracks_and_groups() {
+    let mut app = nested();
+    app.chans[4].s.sends = vec![-3.0];
+    act(&mut app, Action::InsertReturn);
+    assert_eq!(names(&app)[5..], ["R", "Return", "M"]);
+    let r = &app.chans[6].s;
+    assert_eq!(r.kind, Kind::Return);
+    assert!(r.sends.is_empty());
+    assert_eq!(r.id, 8);
+    assert_eq!(r.color, (5 + 5 * 3) % 14);
+    assert_eq!(app.chans[4].s.sends, vec![-3.0, DB_OFF]);
+    assert_eq!(app.chans[0].s.sends, vec![DB_OFF, DB_OFF]);
+    assert!(app.chans[5].s.sends.is_empty() && app.chans[7].s.sends.is_empty());
+    assert_eq!((app.sel.clone(), app.cur), (vec![6], 6));
+}
+
+#[test]
+fn insert_clears_device_selection() {
+    let mut app = abc();
+    app.chans[0]
+        .s
+        .plugins
+        .push(PluginDesc::builtin(BUILTIN_UTILITY, "Utility"));
+    app.devsel = Some(DevLoc {
+        strip: 0,
+        dev: 0,
+        chain: None,
+    });
+    act(&mut app, Action::InsertReturn);
+    assert_eq!(app.devsel, None);
+}
+
+// ---- delete ----------------------------------------------------------------------------------
+
+#[test]
+fn delete_track_selection_afterwards() {
+    let mut app = abc();
+    app.sel = vec![1];
+    app.cur = 1;
+    act(&mut app, Action::Delete);
+    assert_eq!(names(&app), ["A", "C", "R1", "R2", "M"]);
+    assert_eq!((app.sel.clone(), app.cur), (vec![1], 1));
+    assert!(app.need_rebuild);
+}
+
+#[test]
+fn delete_cur_after_deleted_shifts() {
+    let mut app = abc();
+    app.cur = 2;
+    delete_strip(&mut app, 0);
+    assert_eq!(app.cur, 1);
+    assert_eq!(app.chans[1].s.name, "C");
+}
+
+#[test]
+fn delete_group_takes_members() {
+    let mut app = nested();
+    act(&mut app, Action::Delete); // sel [0] = G
+    assert_eq!(names(&app), ["T", "R", "M"]);
+    assert_eq!((app.sel.clone(), app.cur), (vec![0], 0));
+}
+
+#[test]
+fn delete_nested_group_only_its_block() {
+    let mut app = nested();
+    app.sel = vec![1];
+    app.cur = 1;
+    act(&mut app, Action::Delete);
+    assert_eq!(names(&app), ["G", "y", "T", "R", "M"]);
+}
+
+#[test]
+fn delete_return_removes_send_slot() {
+    let mut app = abc();
+    app.chans[0].s.sends = vec![-1.0, -2.0];
+    app.chans[1].s.sends = vec![-3.0]; // short list: must not panic
+    app.sel = vec![3];
+    app.cur = 3;
+    act(&mut app, Action::Delete);
+    assert_eq!(names(&app), ["A", "B", "C", "R2", "M"]);
+    assert_eq!(app.chans[0].s.sends, vec![-2.0]);
+    assert_eq!(app.chans[1].s.sends, Vec::<f32>::new());
+    assert_eq!(app.chans[2].s.sends, vec![DB_OFF]);
+}
+
+#[test]
+fn delete_master_refused() {
+    let mut app = abc();
+    app.sel = vec![5];
+    app.cur = 5;
+    clean(&mut app);
+    act(&mut app, Action::Delete);
+    assert_eq!(app.chans.len(), 6);
+    assert_eq!((app.sel.clone(), app.cur), (vec![5], 5));
+    assert!(!app.need_rebuild);
+}
+
+#[test]
+fn delete_multi_selection_highest_first() {
+    let mut app = abc();
+    app.sel = vec![2, 0, 5];
+    app.cur = 2;
+    act(&mut app, Action::Delete);
+    assert_eq!(names(&app), ["B", "R1", "R2", "M"]);
+    assert_eq!((app.sel.clone(), app.cur), (vec![1], 1));
+}
+
+#[test]
+fn delete_last_track_allowed() {
+    let mut app = mk(vec![
+        st(Kind::Track, "A", 1, 0),
+        st(Kind::Return, "R", 2, 0),
+        st(Kind::Master, "M", 3, 0),
+    ]);
+    act(&mut app, Action::Delete);
+    assert_eq!(names(&app), ["R", "M"]);
+    assert_eq!(app.cur, 0);
+}
+
+#[test]
+fn context_delete_only_that_strip() {
+    let mut app = abc();
+    app.sel = vec![0, 1];
+    exec(&mut app, Cmd::DeleteStrip(2));
+    assert_eq!(names(&app), ["A", "B", "R1", "R2", "M"]);
+    assert_eq!(app.sel, vec![0]);
+}
+
+#[test]
+fn map_mode_delete_removes_armed_maps_only() {
+    let mut app = abc();
+    let m = |t| Map {
+        msg: [0xB0, 7],
+        target: t,
+        min: 0.0,
+        max: 1.0,
+    };
+    app.sess.maps = vec![
+        m(Target::Send(1, 0)),
+        m(Target::Send(1, 1)),
+        m(Target::Vol(1)),
+        m(Target::Send(1, 0)),
+        m(Target::Send(2, 0)),
+    ];
+    exec(&mut app, Cmd::Action(Action::MapMode, 0));
+    app.armed = Some(Target::Send(1, 0));
+    act(&mut app, Action::Delete);
+    assert_eq!(app.chans.len(), 6);
+    let left: Vec<Target> = app.sess.maps.iter().map(|m| m.target).collect();
+    assert_eq!(left, vec![Target::Send(1, 1), Target::Vol(1), Target::Send(2, 0)]);
+    assert!(app.dirty);
+    // Map Mode on but nothing armed: strips are deleted.
+    app.armed = None;
+    act(&mut app, Action::Delete);
+    assert_eq!(app.chans.len(), 5);
+}
+
+// ---- duplicate -------------------------------------------------------------------------------
+
+#[test]
+fn duplicate_track() {
+    let mut app = abc();
+    app.chans[0].s.sends = vec![-5.0, -6.0];
+    act(&mut app, Action::Duplicate);
+    assert_eq!(names(&app), ["A", "A", "B", "C", "R1", "R2", "M"]);
+    assert_eq!(app.chans[1].s.id, 7);
+    assert_eq!(app.chans[1].s.sends, vec![-5.0, -6.0]);
+    assert_eq!((app.sel.clone(), app.cur), (vec![1], 1));
+    assert!(app.need_rebuild);
+}
+
+#[test]
+fn duplicate_nested_group_ids_and_parents() {
+    let mut app = nested();
+    act(&mut app, Action::Duplicate);
+    assert_eq!(names(&app), ["G", "N", "x", "y", "G", "N", "x", "y", "T", "R", "M"]);
+    assert_eq!(ids(&app), [1, 2, 3, 4, 8, 9, 10, 11, 5, 6, 7]);
+    assert_eq!(parents(&app), [0, 1, 2, 1, 0, 8, 9, 8, 0, 0, 0]);
+    assert_eq!((app.sel.clone(), app.cur), (vec![4], 4));
+}
+
+#[test]
+fn duplicate_member_stays_in_its_group() {
+    let mut app = nested();
+    app.sel = vec![2];
+    act(&mut app, Action::Duplicate);
+    assert_eq!(names(&app)[..5], ["G", "N", "x", "x", "y"]);
+    assert_eq!(app.chans[3].s.parent, 2);
+    assert_eq!(app.chans[3].s.id, 8);
+}
+
+#[test]
+fn duplicate_several_roots_ignores_selected_descendants() {
+    let mut app = nested();
+    app.sel = vec![4, 1, 0, 2, 5];
+    act(&mut app, Action::Duplicate);
+    // Roots G and T; T done first (id 8), then G (ids 9..12).
+    assert_eq!(
+        names(&app),
+        ["G", "N", "x", "y", "G", "N", "x", "y", "T", "T", "R", "M"]
+    );
+    assert_eq!(app.chans[9].s.id, 8);
+    assert_eq!(ids(&app)[4..8], [9, 10, 11, 12]);
+    assert_eq!((app.sel.clone(), app.cur), (vec![4], 4));
+}
+
+#[test]
+fn duplicate_only_returns_does_nothing() {
+    let mut app = abc();
+    app.sel = vec![3, 4, 5];
+    clean(&mut app);
+    act(&mut app, Action::Duplicate);
+    assert_eq!(app.chans.len(), 6);
+    assert!(!app.need_rebuild);
+    assert_eq!(app.sel, vec![3, 4, 5]);
+}
+
+#[test]
+fn duplicate_recreates_plugins_and_reports_failures() {
+    let mut app = abc();
+    let mut rack = PluginDesc::rack();
+    rack.chains.as_mut().unwrap()[0]
+        .plugins
+        .push(PluginDesc::builtin("builtin:nope", "Inner"));
+    app.chans[0].s.plugins = vec![
+        PluginDesc::builtin(BUILTIN_UTILITY, "Utility"),
+        PluginDesc::builtin("builtin:nope", "Bad"),
+        rack,
+    ];
+    act(&mut app, Action::Duplicate);
+    let c = &app.chans[1];
+    assert_eq!(c.live.len(), 3);
+    assert!(matches!(c.live[0], Live::Dev(_)));
+    assert!(matches!(c.live[1], Live::Missing(_)));
+    assert!(matches!(&c.live[2], Live::Rack(ch) if ch.len() == 1 && ch[0].len() == 1 && ch[0][0].is_none()));
+    assert_eq!(app.status, "Could not load: Bad, Inner");
+}
+
+// ---- move ------------------------------------------------------------------------------------
+
+#[test]
+fn move_right_and_ends() {
+    let mut app = abc();
+    exec(&mut app, Cmd::Action(Action::Move, 1));
+    assert_eq!(names(&app)[..3], ["B", "A", "C"]);
+    assert_eq!((app.sel.clone(), app.cur), (vec![1], 1));
+    app.rename = Some((0, "x".into()));
+    exec(&mut app, Cmd::Action(Action::Move, 1));
+    assert_eq!(names(&app)[..3], ["B", "C", "A"]);
+    assert_eq!(app.rename, None);
+    clean(&mut app);
+    exec(&mut app, Cmd::Action(Action::Move, 1));
+    assert_eq!(names(&app)[..3], ["B", "C", "A"]);
+    assert!(!app.need_rebuild);
+    app.cur = 0;
+    app.sel = vec![0, 2];
+    exec(&mut app, Cmd::Action(Action::Move, -1));
+    assert_eq!(app.sel, vec![0, 2]);
+}
+
+#[test]
+fn move_group_block_and_member_limits() {
+    let mut app = nested();
+    app.cur = 4;
+    exec(&mut app, Cmd::Action(Action::Move, -1));
+    assert_eq!(names(&app), ["T", "G", "N", "x", "y", "R", "M"]);
+    assert_eq!(app.cur, 0);
+    // y is the last child of G: moving right does nothing; left swaps it with N's block.
+    let mut app = nested();
+    app.cur = 3;
+    exec(&mut app, Cmd::Action(Action::Move, 1));
+    assert_eq!(names(&app)[..5], ["G", "N", "x", "y", "T"]);
+    exec(&mut app, Cmd::Action(Action::Move, -1));
+    assert_eq!(names(&app)[..5], ["G", "y", "N", "x", "T"]);
+    assert_eq!(parents(&app)[..5], [0, 1, 1, 2, 0]);
+    assert_eq!(app.cur, 1);
+}
+
+#[test]
+fn move_master_does_nothing() {
+    let mut app = abc();
+    app.cur = 5;
+    clean(&mut app);
+    exec(&mut app, Cmd::Action(Action::Move, -1));
+    assert_eq!(names(&app)[5], "M");
+    assert!(!app.need_rebuild);
+}
+
+#[test]
+fn move_return_reorders_sends() {
+    let mut app = abc();
+    app.chans[0].s.sends = vec![-1.0, -2.0];
+    app.chans[1].s.sends = vec![-3.0]; // other length: untouched
+    app.cur = 3;
+    exec(&mut app, Cmd::Action(Action::Move, 1));
+    assert_eq!(names(&app)[3..], ["R2", "R1", "M"]);
+    assert_eq!(app.chans[0].s.sends, vec![-2.0, -1.0]);
+    assert_eq!(app.chans[1].s.sends, vec![-3.0]);
+    assert_eq!(app.cur, 4);
+}
+
+#[test]
+fn move_keeps_channels_whole() {
+    let mut app = abc();
+    let meter = app.chans[0].meter.clone();
+    exec(&mut app, Cmd::Action(Action::Move, 1));
+    assert!(Arc::ptr_eq(&app.chans[1].meter, &meter));
+}
+
+#[test]
+fn drag_drop_rules() {
+    let mut app = abc();
+    exec(&mut app, Cmd::DragDrop(0, 2.7));
+    assert_eq!(names(&app)[..3], ["B", "C", "A"]);
+    // Dropping a member onto a non-sibling sends it to the first or last place.
+    let mut app = nested();
+    drag_drop(&mut app, 3, 0);
+    assert_eq!(names(&app)[..4], ["G", "y", "N", "x"]);
+    let mut app = nested();
+    drag_drop(&mut app, 1, 4);
+    assert_eq!(names(&app)[..5], ["G", "y", "N", "x", "T"]);
+    // Return dropped on the master slot goes last.
+    let mut app = abc();
+    drag_drop(&mut app, 3, 5);
+    assert_eq!(names(&app)[3..], ["R2", "R1", "M"]);
+}
+
+#[test]
+fn mixer_slot_skips_folded_members() {
+    let mut app = nested();
+    app.chans[1].s.folded = true; // hides x
+    assert_eq!(visible_tracks(&app), vec![0, 1, 3, 4]);
+    assert_eq!(mixer_slot(&app, 4, 10.0 + 2.0 * 75.0 + 3.0, 10.0, 500.0), 3);
+    assert_eq!(mixer_slot(&app, 4, -100.0, 10.0, 500.0), 0);
+    assert_eq!(mixer_slot(&app, 4, 9999.0, 10.0, 500.0), 4);
+    assert_eq!(mixer_slot(&app, 5, 9999.0, 10.0, 500.0), 5);
+    app.chans[0].s.folded = true;
+    assert_eq!(visible_tracks(&app), vec![0, 4]);
+}
+
+// ---- group / ungroup -------------------------------------------------------------------------
+
+#[test]
+fn group_selected_strips() {
+    let mut app = abc();
+    app.chans[0].s.color = 9;
+    app.sel = vec![2, 0, 4];
+    act(&mut app, Action::Group);
+    assert_eq!(names(&app), ["Group", "A", "C", "B", "R1", "R2", "M"]);
+    let g = &app.chans[0].s;
+    assert_eq!(
+        (g.kind, g.id, g.color, g.parent, g.folded),
+        (Kind::Group, 7, 9, 0, false)
+    );
+    assert_eq!(g.sends, vec![DB_OFF, DB_OFF]);
+    assert_eq!(g.input, Input::None);
+    assert_eq!(parents(&app), [0, 7, 7, 0, 0, 0, 0]);
+    assert_eq!((app.sel.clone(), app.cur, app.devsel), (vec![0], 0, None));
+}
+
+#[test]
+fn group_inside_group_nests() {
+    let mut app = nested();
+    app.sel = vec![3, 1];
+    act(&mut app, Action::Group);
+    assert_eq!(names(&app), ["G", "Group", "N", "x", "y", "T", "R", "M"]);
+    assert_eq!(parents(&app), [0, 1, 8, 2, 8, 0, 0, 0]);
+    assert_eq!(app.chans[1].s.color, app.chans[2].s.color);
+    assert_eq!(app.cur, 1);
+}
+
+#[test]
+fn group_with_selected_ancestor_and_nothing() {
+    let mut app = nested();
+    app.sel = vec![0, 2];
+    act(&mut app, Action::Group);
+    assert_eq!(names(&app)[..6], ["Group", "G", "N", "x", "y", "T"]);
+    assert_eq!(parents(&app)[..5], [0, 8, 1, 2, 1]);
+    let mut app = abc();
+    app.sel = vec![3, 5];
+    clean(&mut app);
+    act(&mut app, Action::Group);
+    assert_eq!(app.chans.len(), 6);
+    assert!(!app.need_rebuild);
+}
+
+#[test]
+fn ungroup_lifts_direct_children() {
+    let mut app = nested();
+    app.chans[0]
+        .s
+        .plugins
+        .push(PluginDesc::builtin(BUILTIN_UTILITY, "Utility"));
+    act(&mut app, Action::Ungroup); // cur 0
+    assert_eq!(names(&app), ["N", "x", "y", "T", "R", "M"]);
+    assert_eq!(parents(&app), [0, 2, 0, 0, 0, 0]);
+    assert_eq!((app.sel.clone(), app.cur), (vec![0], 0));
+    // A track: nothing.
+    clean(&mut app);
+    exec(&mut app, Cmd::UngroupStrip(3));
+    assert_eq!(app.chans.len(), 6);
+    assert!(!app.need_rebuild);
+}
+
+#[test]
+fn ungroup_nested_keeps_grandparent() {
+    let mut app = nested();
+    exec(&mut app, Cmd::UngroupStrip(1));
+    assert_eq!(names(&app), ["G", "x", "y", "T", "R", "M"]);
+    assert_eq!(parents(&app), [0, 1, 1, 0, 0, 0]);
+    assert_eq!(app.cur, 1);
+}
+
+// ---- selection and flags ---------------------------------------------------------------------
+
+#[test]
+fn select_rules() {
+    let mut app = abc();
+    app.chans[1]
+        .s
+        .plugins
+        .push(PluginDesc::builtin(BUILTIN_UTILITY, "Utility"));
+    app.devsel = Some(DevLoc {
+        strip: 1,
+        dev: 0,
+        chain: None,
+    });
+    app.cur = 3;
+    select(&mut app, 1, true, false);
+    assert_eq!((app.sel.clone(), app.cur, app.devsel), (vec![1, 2, 3], 3, None));
+    select(&mut app, 4, true, true); // Shift wins over Ctrl
+    assert_eq!(app.sel, vec![3, 4]);
+    select(&mut app, 0, false, true);
+    assert_eq!((app.sel.clone(), app.cur), (vec![3, 4, 0], 0));
+    select(&mut app, 3, false, true);
+    assert_eq!((app.sel.clone(), app.cur), (vec![4, 0], 3));
+    exec(&mut app, Cmd::Select(2));
+    assert_eq!((app.sel.clone(), app.cur), (vec![2], 2));
+    exec(&mut app, Cmd::Select(99));
+    assert_eq!(app.sel, vec![2]);
+}
+
+#[test]
+fn select_all_tracks_and_groups_only() {
+    let mut app = nested();
+    app.cur = 5;
+    act(&mut app, Action::SelectAll);
+    assert_eq!(app.sel, vec![0, 1, 2, 3, 4]);
+    assert_eq!(app.cur, 5);
+    let mut app = mk(vec![st(Kind::Return, "R", 1, 0), st(Kind::Master, "M", 2, 0)]);
+    act(&mut app, Action::SelectAll);
+    assert!(app.sel.is_empty());
+}
+
+#[test]
+fn solo_and_active_decided_by_cur() {
+    let mut app = abc();
+    app.chans[2].s.solo = true;
+    app.sel = vec![0, 1, 3, 5];
+    app.cur = 2; // not selected (after a Shift click): still decides
+    act(&mut app, Action::SoloSelected);
+    let solo: Vec<bool> = app.chans.iter().map(|c| c.s.solo).collect();
+    assert_eq!(solo, [false, false, true, false, false, false]);
+    app.cur = 0;
+    act(&mut app, Action::SoloSelected);
+    let solo: Vec<bool> = app.chans.iter().map(|c| c.s.solo).collect();
+    assert_eq!(solo, [true, true, true, true, false, false]);
+    assert!(app.need_sync && !app.need_rebuild);
+    act(&mut app, Action::ActiveSelected);
+    let on: Vec<bool> = app.chans.iter().map(|c| c.s.active).collect();
+    assert_eq!(on, [false, false, true, false, true, true]);
+    assert_eq!((app.sel.clone(), app.cur), (vec![0, 1, 3, 5], 0));
+}
+
+#[test]
+fn f_keys_toggle_track_area_only() {
+    let mut app = abc();
+    exec(&mut app, Cmd::Action(Action::ToggleActive, 1));
+    assert!(!app.chans[1].s.active);
+    assert!(app.need_sync);
+    clean(&mut app);
+    exec(&mut app, Cmd::Action(Action::ToggleActive, 3));
+    exec(&mut app, Cmd::Action(Action::ToggleActive, -1));
+    exec(&mut app, Cmd::Action(Action::ToggleActive, 7));
+    assert!(app.chans.iter().skip(2).all(|c| c.s.active));
+    assert!(!app.need_sync);
+}
+
+#[test]
+fn fold_selected_groups_and_triangle() {
+    let mut app = nested();
+    app.sel = vec![0, 2, 1];
+    act(&mut app, Action::Fold);
+    assert!(app.chans[0].s.folded && app.chans[1].s.folded && !app.chans[2].s.folded);
+    assert!(app.dirty && !app.need_rebuild);
+    exec(&mut app, Cmd::ToggleFold(0));
+    assert!(!app.chans[0].s.folded);
+}
+
+#[test]
+fn rename_and_commit() {
+    let mut app = abc();
+    app.cur = 5;
+    act(&mut app, Action::Rename);
+    assert_eq!(app.rename, Some((5, "M".to_string())));
+    app.rename = Some((5, "  Out  ".into()));
+    exec(&mut app, Cmd::CommitRename(5));
+    assert_eq!(app.chans[5].s.name, "Out");
+    assert_eq!(app.rename, None);
+    app.rename = Some((0, "   ".into()));
+    exec(&mut app, Cmd::CommitRename(0));
+    assert_eq!(app.chans[0].s.name, "A");
+    assert_eq!(app.rename, None);
+}
+
+#[test]
+fn colour_command() {
+    let mut app = abc();
+    exec(&mut app, Cmd::SetColour(1, 11));
+    assert_eq!(app.chans[1].s.color, 11);
+    exec(&mut app, Cmd::SetColour(50, 11));
+}
+
+#[test]
+fn map_mode_escape_preferences() {
+    let mut app = abc();
+    app.armed = Some(Target::Vol(1));
+    act(&mut app, Action::MapMode);
+    assert!(app.map_mode && app.midi.map_mode.load(Ordering::Relaxed));
+    assert_eq!(app.armed, None);
+    app.armed = Some(Target::Vol(1));
+    act(&mut app, Action::Preferences);
+    assert!(app.show_prefs);
+    exec(&mut app, Cmd::OpenBrowser(BrowserTarget { strip: 0, chain: None }));
+    assert!(app.browser.is_some());
+    app.chans[0]
+        .s
+        .plugins
+        .push(PluginDesc::builtin(BUILTIN_UTILITY, "Utility"));
+    app.devsel = Some(DevLoc {
+        strip: 0,
+        dev: 0,
+        chain: None,
+    });
+    app.sel = vec![0, 1];
+    act(&mut app, Action::Escape);
+    assert!(!app.map_mode && !app.midi.map_mode.load(Ordering::Relaxed));
+    assert_eq!((app.armed, app.show_prefs, app.browser), (None, false, None));
+    assert_eq!(app.sel, vec![0, 1]);
+    assert!(app.devsel.is_some());
+    act(&mut app, Action::MapMode);
+    act(&mut app, Action::MapMode);
+    assert!(!app.map_mode);
+}
+
+#[test]
+fn cur_clamped_before_actions() {
+    let mut app = abc();
+    app.cur = 40;
+    act(&mut app, Action::Rename);
+    assert_eq!(app.rename, Some((5, "M".to_string())));
+}
+
+#[test]
+fn ids_are_max_plus_one_never_reused() {
+    let mut app = abc();
+    app.sel = vec![2];
+    app.cur = 2;
+    act(&mut app, Action::InsertAudio); // id 7
+    act(&mut app, Action::Delete); // deletes it
+    act(&mut app, Action::InsertAudio);
+    assert_eq!(app.chans[3].s.id, 7);
+    app.chans[0].s.id = 40;
+    act(&mut app, Action::InsertAudio);
+    assert_eq!(app.chans[4].s.id, 41);
+}
+
+// ---- devices ---------------------------------------------------------------------------------
+
+/// Strip 0 holds Utility, Limiter, each loaded.
+fn with_devices() -> App {
+    let mut app = abc();
+    let descs = vec![
+        PluginDesc::builtin(BUILTIN_UTILITY, "Utility"),
+        PluginDesc::builtin(BUILTIN_LIMITER, "Limiter"),
+    ];
+    let mut errs = Vec::new();
+    app.chans[0].live = device::load_chain(&descs, 48000.0, 128, &mut errs);
+    assert!(errs.is_empty());
+    app.chans[0].s.plugins = descs;
+    app
+}
+
+fn top(strip: usize, dev: usize) -> DevLoc {
+    DevLoc {
+        strip,
+        dev,
+        chain: None,
+    }
+}
+
+fn dev_of(app: &App, i: usize) -> DeviceRef {
+    match &app.chans[0].live[i] {
+        Live::Dev(d) => d.clone(),
+        _ => panic!("not a device"),
+    }
+}
+
+fn dev_names(app: &App) -> Vec<&str> {
+    app.chans[0].s.plugins.iter().map(|p| p.name.as_str()).collect()
+}
+
+fn inside(dev: usize, chain: usize, index: usize) -> DevLoc {
+    DevLoc {
+        strip: 0,
+        dev,
+        chain: Some((chain, index)),
+    }
+}
+
+#[test]
+fn fold_sidechain_and_save_rack_commands() {
+    let mut app = with_devices();
+    exec(&mut app, Cmd::OpenSaveRack(0, 0));
+    assert!(app.dialog_ui.save_rack.is_none());
+    exec(&mut app, Cmd::GroupIntoRack(top(0, 0)));
+    exec(&mut app, Cmd::OpenSaveRack(0, 0));
+    let dialog = app.dialog_ui.save_rack.as_ref().unwrap();
+    assert_eq!(
+        (dialog.strip, dialog.dev, dialog.name.as_str()),
+        (0, 0, model::RACK_NAME)
+    );
+    for loc in [top(0, 0), inside(0, 0, 0), top(0, 1)] {
+        clean(&mut app);
+        exec(&mut app, Cmd::ToggleDevFold(loc));
+        assert!(desc_at(&app, loc).unwrap().folded);
+        assert!(app.dirty && !app.need_sync && !app.need_rebuild);
+        exec(&mut app, Cmd::ToggleDevFold(loc));
+        assert!(!desc_at(&app, loc).unwrap().folded);
+        exec(&mut app, Cmd::SetSidechain(loc, Some(2)));
+        assert_eq!(desc_at(&app, loc).unwrap().sidechain, Some(2));
+        assert!(app.dirty && app.need_rebuild);
+    }
+    clean(&mut app);
+    exec(&mut app, Cmd::ToggleDevFold(inside(0, 1, 0)));
+    exec(&mut app, Cmd::SetSidechain(top(100, 1), None));
+    assert!(!app.dirty);
+}
+
+#[test]
+fn drag_across_lists_preserves_instances_and_top_level_maps() {
+    let mut app = with_devices();
+    let utility = dev_of(&app, 0);
+    let limiter = dev_of(&app, 1);
+    exec(
+        &mut app,
+        Cmd::InsertDev(BrowserTarget { strip: 0, chain: None }, PluginDesc::rack()),
+    );
+    exec(&mut app, Cmd::AddChain(0, 2));
+    app.sess.maps = (0..3).map(|i| map_to(Target::DevOn(1, i), i as u8)).collect();
+    app.armed = Some(Target::DevOn(1, 1));
+    let drag = |app: &mut App, from, to, end| {
+        clean(app);
+        exec(app, Cmd::MoveDevTo { from, to });
+        assert!(app.need_rebuild && app.dirty);
+        assert_eq!(app.devsel, Some(end));
+        assert!(Arc::ptr_eq(&utility, &live_dev(app, end).unwrap()));
+    };
+    drag(&mut app, top(0, 0), inside(2, 0, 0), inside(1, 0, 0));
+    assert_eq!(maps_of(&app), [(1, Target::DevOn(1, 0)), (2, Target::DevOn(1, 1))]);
+    drag(&mut app, inside(1, 0, 0), inside(1, 1, 0), inside(1, 1, 0));
+    drag(&mut app, inside(1, 1, 0), top(0, 2), top(0, 1));
+    assert_eq!(dev_names(&app), ["Limiter", "Utility"]);
+    assert_eq!(maps_of(&app), [(1, Target::DevOn(1, 0))]);
+    assert!(Arc::ptr_eq(&limiter, &dev_of(&app, 0)));
+    drag(&mut app, top(0, 1), top(0, 0), top(0, 0));
+    assert_eq!(maps_of(&app), [(1, Target::DevOn(1, 1))]);
+    assert_eq!(app.armed, Some(Target::DevOn(1, 1)));
+    drag(&mut app, top(0, 0), top(0, 2), top(0, 1));
+    assert_eq!(maps_of(&app), [(1, Target::DevOn(1, 0))]);
+}
+
+#[test]
+fn drag_between_racks_and_out_before_the_source() {
+    let mut app = with_devices();
+    let utility = dev_of(&app, 0);
+    exec(&mut app, Cmd::GroupIntoRack(top(0, 0)));
+    exec(&mut app, Cmd::GroupIntoRack(top(0, 1)));
+    app.sess.maps = vec![map_to(Target::DevOn(1, 1), 7)];
+    clean(&mut app);
+    for (from, to) in [
+        (top(0, 0), inside(1, 0, 0)),
+        (inside(0, 0, 0), top(1, 0)),
+        (inside(0, 0, 0), inside(1, 0, 2)),
+        (inside(0, 0, 0), inside(10, 0, 0)),
+        (inside(0, 0, 1), top(0, 0)),
+    ] {
+        exec(&mut app, Cmd::MoveDevTo { from, to });
+        assert!(!app.dirty);
+    }
+    let drag = |from, to| Cmd::MoveDevTo { from, to };
+    exec(&mut app, drag(inside(0, 0, 0), inside(1, 0, 0)));
+    assert_eq!(app.devsel, Some(inside(0, 0, 0)));
+    assert_eq!(maps_of(&app), [(7, Target::DevOn(1, 0))]);
+    exec(&mut app, drag(inside(0, 0, 0), inside(0, 0, 2)));
+    assert_eq!(app.devsel, Some(inside(0, 0, 1)));
+    assert!(Arc::ptr_eq(&utility, &live_dev(&app, inside(0, 0, 1)).unwrap()));
+    exec(&mut app, drag(inside(0, 0, 1), top(0, 0)));
+    assert_eq!(maps_of(&app), [(7, Target::DevOn(1, 1))]);
+    exec(&mut app, drag(inside(1, 0, 0), top(0, 0)));
+    assert_eq!(app.devsel, Some(top(0, 0)));
+    assert_eq!(dev_names(&app), ["Limiter", "Utility"]);
+    assert!(app.sess.maps.is_empty());
+    assert!(Arc::ptr_eq(&utility, &dev_of(&app, 1)));
+}
+
+#[test]
+fn inserted_gate_defaults_to_track_input_only_on_audio_tracks() {
+    let mut app = abc();
+    app.chans[1].s.midi = Some(0);
+    for (strip, source, expected) in [
+        (0, None, Some(0)),
+        (1, None, None),
+        (2, Some(1), Some(1)),
+        (3, None, None),
+        (5, None, None),
+    ] {
+        let mut gate = PluginDesc::builtin(model::BUILTIN_GATE, "Gate");
+        gate.sidechain = source;
+        exec(&mut app, Cmd::InsertDev(BrowserTarget { strip, chain: None }, gate));
+        assert_eq!(app.chans[strip].s.plugins[0].sidechain, expected);
+    }
+}
+
+#[test]
+fn device_select_toggle() {
+    let mut app = with_devices();
+    exec(&mut app, Cmd::SelectDev(top(0, 1)));
+    assert_eq!(app.devsel, Some(top(0, 1)));
+    exec(&mut app, Cmd::SelectDev(top(0, 7)));
+    assert_eq!(app.devsel, Some(top(0, 1)));
+    exec(&mut app, Cmd::ToggleDev(top(0, 0)));
+    assert!(!app.chans[0].s.plugins[0].enabled);
+    assert!(!dev_of(&app, 0).is_on());
+    assert!(app.need_sync);
+    exec(&mut app, Cmd::ToggleDev(top(0, 0)));
+    assert!(dev_of(&app, 0).is_on());
+    exec(&mut app, Cmd::Select(1));
+    assert_eq!(app.devsel, None);
+}
+
+#[test]
+fn device_delete_via_key_and_command() {
+    let mut app = with_devices();
+    let lim = dev_of(&app, 1);
+    app.devsel = Some(top(0, 0));
+    act(&mut app, Action::Delete);
+    assert_eq!(app.chans.len(), 6);
+    assert_eq!(dev_names(&app), ["Limiter"]);
+    assert!(Arc::ptr_eq(&dev_of(&app, 0), &lim));
+    assert_eq!(app.devsel, None);
+    assert!(app.need_rebuild);
+    // Selection follows a device that moved down.
+    let mut app = with_devices();
+    app.devsel = Some(top(0, 1));
+    exec(&mut app, Cmd::DeleteDev(top(0, 0)));
+    assert_eq!(app.devsel, Some(top(0, 0)));
+    exec(&mut app, Cmd::DeleteDev(top(0, 5)));
+    exec(&mut app, Cmd::DeleteDev(top(9, 0)));
+    assert_eq!(app.chans[0].s.plugins.len(), 1);
+}
+
+#[test]
+fn device_move_clamped_and_selection_follows() {
+    let mut app = with_devices();
+    let util = dev_of(&app, 0);
+    app.devsel = Some(top(0, 0));
+    exec(&mut app, Cmd::Action(Action::Move, 1));
+    assert_eq!(dev_names(&app), ["Limiter", "Utility"]);
+    assert!(Arc::ptr_eq(&dev_of(&app, 1), &util));
+    assert_eq!(app.devsel, Some(top(0, 1)));
+    assert_eq!(names(&app)[..2], ["A", "B"]);
+    clean(&mut app);
+    exec(&mut app, Cmd::MoveDev(top(0, 1), 5));
+    assert!(!app.need_rebuild);
+    exec(&mut app, Cmd::MoveDev(top(0, 1), -9));
+    assert_eq!(dev_names(&app), ["Utility", "Limiter"]);
+    assert_eq!(app.devsel, Some(top(0, 0)));
+}
+
+#[test]
+fn device_duplicate_inserts_after() {
+    let mut app = with_devices();
+    if let Live::Dev(d) = &app.chans[0].live[0] {
+        d.imp.params()[0].set(-6.0);
+    }
+    app.devsel = Some(top(0, 0));
+    act(&mut app, Action::Duplicate);
+    assert_eq!(dev_names(&app), ["Utility", "Utility", "Limiter"]);
+    assert_eq!(app.chans[0].live.len(), 3);
+    assert!(!Arc::ptr_eq(&dev_of(&app, 0), &dev_of(&app, 1)));
+    // The copy got the synced state.
+    assert_eq!(dev_of(&app, 1).imp.params()[0].get(), -6.0);
+    assert_eq!(app.chans[0].s.plugins[0].state, app.chans[0].s.plugins[1].state);
+    assert_eq!(app.devsel, Some(top(0, 0)));
+    assert_eq!(app.chans.len(), 6);
+}
+
+#[test]
+fn group_into_rack_in_place() {
+    let mut app = with_devices();
+    let lim = dev_of(&app, 1);
+    app.devsel = Some(top(0, 1));
+    act(&mut app, Action::Group);
+    assert_eq!(app.chans.len(), 6);
+    let r = &app.chans[0].s.plugins[1];
+    assert!(r.is_rack());
+    assert_eq!(r.name, model::RACK_NAME);
+    let ch = &r.chains.as_ref().unwrap()[0];
+    assert_eq!(ch.name, "Chain 1");
+    assert_eq!(ch.plugins[0].name, "Limiter");
+    match &app.chans[0].live[1] {
+        Live::Rack(lc) => assert!(Arc::ptr_eq(lc[0][0].as_ref().unwrap(), &lim)),
+        _ => panic!("not a rack"),
+    }
+    assert_eq!(
+        app.devsel,
+        Some(DevLoc {
+            strip: 0,
+            dev: 1,
+            chain: Some((0, 0))
+        })
+    );
+    // A rack, or a device inside a chain, is not grouped again; Ctrl+G with a chain device
+    // selected groups strips.
+    exec(&mut app, Cmd::GroupIntoRack(top(0, 1)));
+    exec(
+        &mut app,
+        Cmd::GroupIntoRack(DevLoc {
+            strip: 0,
+            dev: 1,
+            chain: Some((0, 0)),
+        }),
+    );
+    assert_eq!(
+        app.chans[0].s.plugins[1].chains.as_ref().unwrap()[0].plugins[0].name,
+        "Limiter"
+    );
+    act(&mut app, Action::Group);
+    assert_eq!(app.chans[0].s.kind, Kind::Group);
+}
+
+#[test]
+fn chains_add_delete_and_inside_rack_ops() {
+    let mut app = with_devices();
+    exec(&mut app, Cmd::GroupIntoRack(top(0, 0)));
+    exec(&mut app, Cmd::AddChain(0, 0));
+    exec(&mut app, Cmd::AddChain(0, 0));
+    let names_of = |app: &App| -> Vec<String> {
+        app.chans[0].s.plugins[0]
+            .chains
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|c| c.name.clone())
+            .collect()
+    };
+    assert_eq!(names_of(&app), ["Chain 1", "Chain 2", "Chain 3"]);
+    let c2 = &app.chans[0].s.plugins[0].chains.as_ref().unwrap()[1];
+    assert!(c2.active && c2.vol == 0.0 && c2.pan == 0.0 && c2.plugins.is_empty());
+    exec(&mut app, Cmd::AddChain(0, 1)); // Limiter is not a rack
+    assert!(app.chans[0].s.plugins[1].chains.is_none());
+
+    // Inside chain 0: Utility. Duplicate, move, delete there.
+    let inside = |j| DevLoc {
+        strip: 0,
+        dev: 0,
+        chain: Some((0, j)),
+    };
+    exec(&mut app, Cmd::DuplicateDev(inside(0)));
+    let rack_live_len = |app: &App, c: usize| match &app.chans[0].live[0] {
+        Live::Rack(lc) => lc[c].len(),
+        _ => 99,
+    };
+    assert_eq!(rack_live_len(&app, 0), 2);
+    app.devsel = Some(inside(1));
+    exec(&mut app, Cmd::Action(Action::Move, -1));
+    assert_eq!(app.devsel, Some(inside(0)));
+    act(&mut app, Action::Delete);
+    assert_eq!(rack_live_len(&app, 0), 1);
+    assert_eq!(app.chans[0].s.plugins[0].chains.as_ref().unwrap()[0].plugins.len(), 1);
+    assert_eq!(app.devsel, None);
+
+    // Delete chain 1 with the selection in chain 2: it moves to chain 1.
+    app.chans[0].s.plugins[0].chains.as_mut().unwrap()[2]
+        .plugins
+        .push(PluginDesc::builtin(BUILTIN_UTILITY, "U"));
+    if let Live::Rack(lc) = &mut app.chans[0].live[0] {
+        lc[2].push(None);
+    }
+    app.devsel = Some(DevLoc {
+        strip: 0,
+        dev: 0,
+        chain: Some((2, 0)),
+    });
+    exec(&mut app, Cmd::DeleteChain(0, 0, 1));
+    assert_eq!(names_of(&app), ["Chain 1", "Chain 3"]);
+    assert_eq!(
+        app.devsel,
+        Some(DevLoc {
+            strip: 0,
+            dev: 0,
+            chain: Some((1, 0))
+        })
+    );
+    exec(&mut app, Cmd::DeleteChain(0, 0, 1));
+    assert_eq!(app.devsel, None);
+    exec(&mut app, Cmd::DeleteChain(0, 0, 9));
+    assert_eq!(names_of(&app), ["Chain 1"]);
+    assert!(matches!(&app.chans[0].live[0], Live::Rack(lc) if lc.len() == 1));
+}
+
+#[test]
+fn insert_rack_selects_it_and_closes_browser() {
+    let mut app = with_devices();
+    app.browser = Some(BrowserTarget { strip: 0, chain: None });
+    exec(
+        &mut app,
+        Cmd::InsertDev(BrowserTarget { strip: 0, chain: None }, PluginDesc::rack()),
+    );
+    assert_eq!(dev_names(&app), ["Utility", "Limiter", model::RACK_NAME]);
+    assert!(matches!(&app.chans[0].live[2], Live::Rack(lc) if lc.len() == 1 && lc[0].is_empty()));
+    assert_eq!(app.devsel, Some(top(0, 2)));
+    assert_eq!(app.browser, None);
+    assert!(app.need_rebuild);
+    // A rack into a chain is refused; a bad target does nothing.
+    exec(
+        &mut app,
+        Cmd::InsertDev(
+            BrowserTarget {
+                strip: 0,
+                chain: Some((2, 0)),
+            },
+            PluginDesc::rack(),
+        ),
+    );
+    exec(
+        &mut app,
+        Cmd::InsertDev(
+            BrowserTarget {
+                strip: 0,
+                chain: Some((0, 0)),
+            },
+            PluginDesc::rack(),
+        ),
+    );
+    exec(
+        &mut app,
+        Cmd::InsertDev(BrowserTarget { strip: 30, chain: None }, PluginDesc::rack()),
+    );
+    assert_eq!(app.chans[0].s.plugins.len(), 3);
+    assert!(app.chans[0].s.plugins[2].chains.as_ref().unwrap()[0].plugins.is_empty());
+}
+
+#[test]
+fn device_ops_without_loaded_devices_edit_descriptions() {
+    let mut app = abc();
+    app.chans[1].s.plugins = vec![
+        PluginDesc::builtin(BUILTIN_UTILITY, "U1"),
+        PluginDesc::builtin(BUILTIN_UTILITY, "U2"),
+    ];
+    exec(&mut app, Cmd::MoveDev(top(1, 0), 1));
+    exec(&mut app, Cmd::GroupIntoRack(top(1, 0)));
+    exec(&mut app, Cmd::ToggleDev(top(1, 1)));
+    exec(&mut app, Cmd::DeleteDev(top(1, 1)));
+    assert!(app.chans[1].live.is_empty());
+    assert_eq!(app.chans[1].s.plugins.len(), 1);
+    assert_eq!(
+        app.chans[1].s.plugins[0].chains.as_ref().unwrap()[0].plugins[0].name,
+        "U2"
+    );
+}
+
+#[test]
+fn delete_strip_with_device_selected_elsewhere_is_device_delete() {
+    // Del with a device selected never deletes strips (strip-ops 2.1).
+    let mut app = with_devices();
+    app.devsel = Some(top(0, 1));
+    app.sel = vec![1];
+    act(&mut app, Action::Delete);
+    assert_eq!(app.chans.len(), 6);
+    assert_eq!(dev_names(&app), ["Utility"]);
+}
+
+// ---- MIDI maps follow indexed targets --------------------------------------------------------
+
+fn map_to(t: Target, d1: u8) -> Map {
+    Map {
+        msg: [0xB0, d1],
+        target: t,
+        min: 0.0,
+        max: 1.0,
+    }
+}
+
+/// (d1, target) of every map, in order.
+fn maps_of(app: &App) -> Vec<(u8, Target)> {
+    app.sess.maps.iter().map(|m| (m.msg[1], m.target)).collect()
+}
+
+#[test]
+fn maps_follow_device_delete() {
+    let mut app = with_devices();
+    app.sess.maps = vec![
+        map_to(Target::DevOn(1, 0), 10),
+        map_to(Target::DevOn(1, 1), 11),
+        map_to(Target::DevOn(2, 1), 12),
+        map_to(Target::Vol(1), 13),
+    ];
+    app.armed = Some(Target::DevOn(1, 1));
+    clean(&mut app);
+    exec(&mut app, Cmd::DeleteDev(top(0, 0)));
+    assert_eq!(
+        maps_of(&app),
+        [
+            (11, Target::DevOn(1, 0)),
+            (12, Target::DevOn(2, 1)),
+            (13, Target::Vol(1))
+        ]
+    );
+    assert_eq!(app.armed, Some(Target::DevOn(1, 0)));
+    assert!(app.dirty);
+    // Deleting the armed device disarms.
+    exec(&mut app, Cmd::DeleteDev(top(0, 0)));
+    assert_eq!(maps_of(&app), [(12, Target::DevOn(2, 1)), (13, Target::Vol(1))]);
+    assert_eq!(app.armed, None);
+}
+
+#[test]
+fn maps_swap_when_devices_swap() {
+    let mut app = with_devices();
+    app.sess.maps = vec![map_to(Target::DevOn(1, 0), 10), map_to(Target::DevOn(1, 1), 11)];
+    exec(&mut app, Cmd::MoveDev(top(0, 0), 1));
+    assert_eq!(dev_names(&app), ["Limiter", "Utility"]);
+    assert_eq!(maps_of(&app), [(10, Target::DevOn(1, 1)), (11, Target::DevOn(1, 0))]);
+    // A move that does nothing (clamped at the end) leaves them alone.
+    exec(&mut app, Cmd::MoveDev(top(0, 1), 1));
+    assert_eq!(maps_of(&app), [(10, Target::DevOn(1, 1)), (11, Target::DevOn(1, 0))]);
+}
+
+#[test]
+fn maps_follow_device_duplicate() {
+    let mut app = with_devices();
+    app.sess.maps = vec![map_to(Target::DevOn(1, 0), 10), map_to(Target::DevOn(1, 1), 11)];
+    exec(&mut app, Cmd::DuplicateDev(top(0, 0)));
+    assert_eq!(dev_names(&app), ["Utility", "Utility", "Limiter"]);
+    // The copy has no map; the device after it keeps its own.
+    assert_eq!(maps_of(&app), [(10, Target::DevOn(1, 0)), (11, Target::DevOn(1, 2))]);
+}
+
+#[test]
+fn maps_of_a_device_grouped_into_a_rack_are_dropped() {
+    let mut app = with_devices();
+    app.sess.maps = vec![map_to(Target::DevOn(1, 0), 10), map_to(Target::DevOn(1, 1), 11)];
+    exec(&mut app, Cmd::GroupIntoRack(top(0, 1)));
+    // Chain devices cannot be DevOn targets; the rack in its place starts unmapped.
+    assert_eq!(maps_of(&app), [(10, Target::DevOn(1, 0))]);
+    // Edits inside the rack's chain do not touch top-level maps.
+    app.sess.maps.push(map_to(Target::DevOn(1, 1), 12));
+    exec(
+        &mut app,
+        Cmd::DeleteDev(DevLoc {
+            strip: 0,
+            dev: 1,
+            chain: Some((0, 0)),
+        }),
+    );
+    assert_eq!(maps_of(&app), [(10, Target::DevOn(1, 0)), (12, Target::DevOn(1, 1))]);
+}
+
+#[test]
+fn maps_follow_return_delete() {
+    let mut app = abc();
+    for c in &mut app.chans[..3] {
+        c.s.sends = vec![-1.0, -2.0];
+    }
+    app.sess.maps = vec![
+        map_to(Target::Send(1, 0), 10),
+        map_to(Target::Send(2, 1), 11),
+        map_to(Target::Active(4), 12),
+    ];
+    app.armed = Some(Target::Send(3, 0));
+    exec(&mut app, Cmd::DeleteStrip(3));
+    assert_eq!(names(&app), ["A", "B", "C", "R2", "M"]);
+    assert_eq!(app.chans[0].s.sends, vec![-2.0]);
+    // Maps of R1's send are gone; R2's send is now slot 0. The R1 strip map goes with the
+    // strip at the next engine rebuild (it names a strip id).
+    assert_eq!(maps_of(&app), [(11, Target::Send(2, 0)), (12, Target::Active(4))]);
+    assert_eq!(app.armed, None);
+}
+
+#[test]
+fn maps_swap_when_returns_swap() {
+    let mut app = abc();
+    for c in &mut app.chans[..3] {
+        c.s.sends = vec![-1.0, -2.0];
+    }
+    app.sess.maps = vec![map_to(Target::Send(1, 0), 10), map_to(Target::Send(1, 1), 11)];
+    app.cur = 3;
+    exec(&mut app, Cmd::Action(Action::Move, 1));
+    assert_eq!(names(&app)[3..], ["R2", "R1", "M"]);
+    assert_eq!(app.chans[0].s.sends, vec![-2.0, -1.0]);
+    assert_eq!(maps_of(&app), [(10, Target::Send(1, 1)), (11, Target::Send(1, 0))]);
+    // Back again by drag and drop onto the first return slot.
+    exec(&mut app, Cmd::DragDrop(4, 3.0));
+    assert_eq!(names(&app)[3..], ["R1", "R2", "M"]);
+    assert_eq!(maps_of(&app), [(10, Target::Send(1, 0)), (11, Target::Send(1, 1))]);
+}
+
+#[test]
+fn maps_unchanged_by_return_insert_and_track_moves() {
+    let mut app = abc();
+    for c in &mut app.chans[..3] {
+        c.s.sends = vec![-1.0, -2.0];
+    }
+    let maps = vec![map_to(Target::Send(1, 1), 10), map_to(Target::DevOn(2, 0), 11)];
+    app.sess.maps = maps.clone();
+    app.cur = 0;
+    act(&mut app, Action::InsertReturn);
+    exec(&mut app, Cmd::Action(Action::Move, 1));
+    assert_eq!(app.sess.maps, maps);
+}
+
+#[test]
+fn index_helpers() {
+    assert_eq!((0..4).map(|j| moved_index(j, 0, 2)).collect::<Vec<_>>(), [2, 0, 1, 3]);
+    assert_eq!((0..4).map(|j| moved_index(j, 3, 1)).collect::<Vec<_>>(), [0, 2, 3, 1]);
+    assert_eq!(
+        (0..3).map(|j| removed_index(j, 1)).collect::<Vec<_>>(),
+        [Some(0), None, Some(1)]
+    );
+}
+
+// ---- references kept across structural edits (review 2) -------------------------------------
+
+/// Strip A holds [U, rack 1, rack 2, rack 3]; each rack has one chain with one Utility.
+fn racks() -> App {
+    let mut app = abc();
+    let mut list = vec![PluginDesc::builtin(BUILTIN_UTILITY, "U")];
+    for n in 1..=3 {
+        let mut r = PluginDesc::rack();
+        r.chains.as_mut().unwrap()[0]
+            .plugins
+            .push(PluginDesc::builtin(BUILTIN_UTILITY, &format!("in{n}")));
+        list.push(r);
+    }
+    app.chans[0].s.plugins = list;
+    app
+}
+
+#[test]
+fn browser_closes_when_its_strip_index_may_change() {
+    let mut app = abc();
+    exec(&mut app, Cmd::OpenBrowser(BrowserTarget { strip: 2, chain: None }));
+    // A selection change keeps it open.
+    exec(&mut app, Cmd::Select(0));
+    assert!(app.browser.is_some());
+    exec(&mut app, Cmd::DeleteStrip(1));
+    assert!(app.browser.is_none(), "index 2 now names a Return");
+    exec(&mut app, Cmd::OpenBrowser(BrowserTarget { strip: 1, chain: None }));
+    act(&mut app, Action::InsertAudio);
+    assert!(app.browser.is_none());
+}
+
+#[test]
+fn browser_on_a_rack_chain_closes_after_top_level_edits() {
+    let mut app = racks();
+    let open = |app: &mut App| {
+        exec(
+            app,
+            Cmd::OpenBrowser(BrowserTarget {
+                strip: 0,
+                chain: Some((2, 0)),
+            }),
+        )
+    };
+    open(&mut app);
+    // Edits inside a chain and on other strips keep it open.
+    exec(
+        &mut app,
+        Cmd::MoveDev(
+            DevLoc {
+                strip: 0,
+                dev: 1,
+                chain: Some((0, 0)),
+            },
+            1,
+        ),
+    );
+    exec(&mut app, Cmd::AddChain(0, 2));
+    exec(&mut app, Cmd::DeleteChain(0, 2, 1));
+    exec(
+        &mut app,
+        Cmd::DeleteDev(DevLoc {
+            strip: 1,
+            dev: 0,
+            chain: None,
+        }),
+    );
+    assert!(app.browser.is_some());
+    exec(
+        &mut app,
+        Cmd::DeleteDev(DevLoc {
+            strip: 0,
+            dev: 0,
+            chain: None,
+        }),
+    );
+    assert!(app.browser.is_none(), "rack 2 moved to index 1");
+    open(&mut app);
+    exec(
+        &mut app,
+        Cmd::MoveDev(
+            DevLoc {
+                strip: 0,
+                dev: 0,
+                chain: None,
+            },
+            1,
+        ),
+    );
+    assert!(app.browser.is_none());
+    open(&mut app);
+    exec(&mut app, Cmd::DeleteChain(0, 2, 0));
+    assert!(app.browser.is_none(), "its chain is gone");
+}
+
+#[test]
+fn selection_inside_a_rack_follows_top_level_edits() {
+    let sel = |dev| DevLoc {
+        strip: 0,
+        dev,
+        chain: Some((0, 0)),
+    };
+    let name = |app: &App| desc_at(app, app.devsel.unwrap()).unwrap().name.clone();
+    let mut app = racks();
+    app.devsel = Some(sel(2));
+    exec(
+        &mut app,
+        Cmd::DeleteDev(DevLoc {
+            strip: 0,
+            dev: 0,
+            chain: None,
+        }),
+    );
+    assert_eq!(app.devsel, Some(sel(1)));
+    assert_eq!(name(&app), "in2");
+    exec(
+        &mut app,
+        Cmd::MoveDev(
+            DevLoc {
+                strip: 0,
+                dev: 0,
+                chain: None,
+            },
+            1,
+        ),
+    );
+    assert_eq!(app.devsel, Some(sel(0)));
+    assert_eq!(name(&app), "in2");
+    exec(
+        &mut app,
+        Cmd::DuplicateDev(DevLoc {
+            strip: 0,
+            dev: 1,
+            chain: None,
+        }),
+    );
+    assert_eq!(name(&app), "in2");
+    // A copy of the rack goes after it; the selection stays on the original.
+    exec(
+        &mut app,
+        Cmd::DuplicateDev(DevLoc {
+            strip: 0,
+            dev: 0,
+            chain: None,
+        }),
+    );
+    assert_eq!(app.devsel, Some(sel(0)));
+    exec(
+        &mut app,
+        Cmd::DuplicateDev(DevLoc {
+            strip: 0,
+            dev: 2,
+            chain: None,
+        }),
+    );
+    assert_eq!(app.devsel, Some(sel(0)));
+    // Deleting the rack itself drops the selection.
+    exec(
+        &mut app,
+        Cmd::DeleteDev(DevLoc {
+            strip: 0,
+            dev: 0,
+            chain: None,
+        }),
+    );
+    assert_eq!(app.devsel, None);
+}
+
+#[test]
+fn armed_control_of_a_deleted_strip_is_dropped() {
+    let mut app = abc();
+    app.map_mode = true;
+    app.armed = Some(Target::Vol(3));
+    let r = eframe::egui::Rect::NOTHING;
+    app.map_ctrls = vec![(r, Target::Vol(3)), (r, Target::Vol(1))];
+    exec(&mut app, Cmd::DeleteStrip(2));
+    assert_eq!(app.armed, None);
+    assert_eq!(app.map_ctrls.len(), 1);
+    // Another strip's arm survives.
+    app.armed = Some(Target::Vol(1));
+    exec(&mut app, Cmd::DeleteStrip(1));
+    assert_eq!(app.armed, Some(Target::Vol(1)));
+}
+
+#[test]
+fn repair_reports_renumbered_ids() {
+    let mut s = vec![
+        st(Kind::Track, "A", 1, 0),
+        st(Kind::Track, "B", 1, 0),
+        st(Kind::Master, "M", 3, 0),
+    ];
+    assert!(crate::model::repair(&mut s));
+    assert_eq!(s.iter().map(|s| s.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+    assert!(!crate::model::repair(&mut s));
+}
