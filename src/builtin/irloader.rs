@@ -170,6 +170,13 @@ fn prepare_ir(channels: &[Vec<f32>], fs: f64, fe: f64) -> (Vec<Vec<f32>>, f32) {
         .take(2)
         .map(|c| resample::resample_max(c, fs, fe, max_len))
         .collect();
+    // Resampling an IR near f32::MAX can overflow: such a sample reads as 0, as a non-finite
+    // sample in the file does.
+    for v in chs.iter_mut().flatten() {
+        if !v.is_finite() {
+            *v = 0.0;
+        }
+    }
     let len = trimmed_len(&chs);
     for c in &mut chs {
         c.truncate(len);
@@ -181,7 +188,12 @@ fn prepare_ir(channels: &[Vec<f32>], fs: f64, fe: f64) -> (Vec<Vec<f32>>, f32) {
 /// Length after the -100 dB tail trim (spec 2.3 step 3).
 fn trimmed_len(chs: &[Vec<f32>]) -> usize {
     let n = chs.iter().map(|c| c.len()).max().unwrap_or(0);
-    let e = |i: usize| -> f64 { chs.iter().map(|c| c.get(i).map_or(0.0, |v| (v * v) as f64)).sum() };
+    // Square in f64: an f32 square overflows above 1.8e19.
+    let e = |i: usize| -> f64 {
+        chs.iter()
+            .map(|c| c.get(i).map_or(0.0, |&v| f64::from(v).powi(2)))
+            .sum()
+    };
     let total: f64 = (0..n).map(e).sum();
     if total == 0.0 {
         return n;
@@ -197,12 +209,18 @@ fn trimmed_len(chs: &[Vec<f32>]) -> usize {
     n
 }
 
-/// `1 / sqrt(E / C)`, the gain that gives the IR unit energy averaged over its channels.
+/// `1 / sqrt(E / C)`, the gain that gives the IR unit energy averaged over its channels, or 1 when
+/// that energy is below 1e-12 (silence, or an IR too quiet to be worth boosting by over 120 dB).
+///
+/// The energy is summed in f64: in f32 a single sample above 1.8e19 overflows it and the gain
+/// became 0 (or NaN). In f64 the sum of every finite f32 squared, over any IR length that fits in
+/// memory, stays finite, and the gain lies in `[1/sqrt(E/C), 1e6]`, positive and finite as an
+/// f32 too.
 fn norm_gain(chs: &[Vec<f32>]) -> f32 {
-    let c = chs.len().max(1) as f32;
-    let e: f32 = chs.iter().flat_map(|ch| ch.iter()).map(|v| v * v).sum();
+    let c = chs.len().max(1) as f64;
+    let e: f64 = chs.iter().flat_map(|ch| ch.iter()).map(|&v| f64::from(v).powi(2)).sum();
     let per = e / c;
-    if per > 1e-12 { 1.0 / per.sqrt() } else { 1.0 }
+    if per > 1e-12 { (1.0 / per.sqrt()) as f32 } else { 1.0 }
 }
 
 impl Processor for IrLoader {
@@ -486,5 +504,38 @@ mod tests {
         assert_eq!(d.status_text(), format!("{file}  (0.00 s, mono)"));
         let _ = std::fs::remove_file(&p1);
         let _ = std::fs::remove_file(&p2);
+    }
+
+    #[test]
+    fn normalize_survives_a_loud_finite_ir() {
+        assert!((norm_gain(&[vec![2e19f32]]) * 2e19 - 1.0).abs() < 1e-6);
+        let p = tmp("loud");
+        wav::write(&p, 48000, &[&[2e19f32]], wav::Format::Float32).unwrap();
+        let d = IrLoader::new();
+        d.prepare(48000.0, 256);
+        d.load_ir(&p);
+        let (l, r) = impulse_response(&d, 4);
+        let _ = std::fs::remove_file(&p);
+        assert!((l[0] - 1.0).abs() < 1e-5 && (r[0] - 1.0).abs() < 1e-5, "{l:?}");
+    }
+
+    #[test]
+    fn norm_gain_is_finite_for_every_finite_ir() {
+        for ch in [
+            vec![f32::MAX],
+            vec![f32::MAX; 1000],
+            vec![-f32::MAX, f32::MAX],
+            vec![f32::MIN_POSITIVE],
+            vec![1e-45],
+            vec![],
+        ] {
+            let g = norm_gain(&[ch.clone(), ch.clone()]);
+            assert!(g.is_finite() && g > 0.0, "{g} for {:?}", &ch[..ch.len().min(2)]);
+        }
+        let g = norm_gain(&[vec![f32::MAX]]);
+        assert!((f64::from(g) * f64::from(f32::MAX) - 1.0).abs() < 1e-6, "{g}");
+        // The tail trim squares in f64 too: a loud first sample keeps the quiet tail it outweighs.
+        assert_eq!(trimmed_len(&[vec![1e30, 0.0, 1e20, 0.0]]), 1);
+        assert_eq!(trimmed_len(&[vec![1e30, 0.0, 1e26, 0.0]]), 3);
     }
 }
