@@ -510,7 +510,8 @@ fn odd_but_readable_sessions() {
         let (s, _, d) = load_value(tag, &v);
         assert_eq!(s.strips.len(), 5, "{tag}");
         assert!(model::valid_layout(&s.strips), "{tag}");
-        assert_eq!(s.maps.len(), base["maps"].as_array().unwrap().len(), "{tag}");
+        assert!(!base["maps"].as_array().unwrap().is_empty());
+        assert!(s.maps.is_empty(), "{tag}: the maps would drive the default strips");
         assert_eq!(
             std::fs::read(d.join("session.json.bad")).unwrap(),
             serde_json::to_vec(&v).unwrap(),
@@ -691,4 +692,26 @@ fn map_ranges_from_files_are_clamped() {
         (p.maps[0].min, p.maps[0].max, p.maps[1].min, p.maps[1].max),
         (0.0, 1.0, 0.0, 1.0)
     );
+}
+
+#[test]
+fn maps_are_dropped_with_replaced_strips() {
+    let mut master = Strip::new(Kind::Master, "Main", 3, 0);
+    master.id = 1;
+    let mut track = Strip::new(Kind::Track, "Vocals", 1, 0);
+    track.id = 2;
+    let s = Session {
+        strips: vec![master, track],
+        maps: vec![Map {
+            msg: [0xB0, 7],
+            target: Target::Vol(1),
+            min: 0.0,
+            max: 1.0,
+        }],
+        ..Session::default()
+    };
+    let (l, _, d) = load_value("replaced-strips", &serde_json::to_value(&s).unwrap());
+    let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(l.strips[0].name, "1 Audio");
+    assert!(l.maps.is_empty(), "{:?}", l.maps);
 }

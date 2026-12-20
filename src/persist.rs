@@ -38,14 +38,16 @@ pub fn load_session_from(path: &Path) -> (Session, bool) {
     };
     from_windows(&mut s);
     // Choice: a session whose strip order is broken (the preset check fails) gets the default
-    // strips, so the mixer always has its Master last; everything else in the file is kept.
+    // strips, so the mixer always has its Master last; everything else in the file but the
+    // maps is kept.
     let own_strips = model::valid_layout(&s.strips);
     if !own_strips {
         s.strips = Session::default().strips;
     }
-    // Maps name strip ids: when the file's own ids had to be renumbered, they would follow
-    // whichever strip now has each id, so they are dropped.
-    if model::repair(&mut s.strips) && own_strips {
+    // Maps name strip ids: when the file's strips were replaced, or their ids had to be
+    // renumbered, the maps would drive whichever strip now has each id, so they are dropped.
+    let renumbered = model::repair(&mut s.strips);
+    if !own_strips || renumbered {
         s.maps.clear();
     }
     model::clamp_maps(&mut s.maps);

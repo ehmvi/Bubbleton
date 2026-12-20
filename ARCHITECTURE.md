@@ -100,7 +100,8 @@ Shared state between threads:
     - `App::shutdown` installs an empty engine and drops every live device, so plugins get
       their close sequence;
     - MIDI map targets with an index (`DevOn`, `Send`) follow their device or Return; maps
-      are dropped when a file's strip ids had to be renumbered;
+      are dropped when a file's strip ids had to be renumbered or its strips were replaced by
+      the defaults;
     - `Engine::install` keeps ramps, held notes and loudness history of strips whose id and
       kind did not change (the original restarts them);
     - VST3 bundles are probed in a child process during a scan (`bubbleton --probe-vst3`);
