@@ -10,6 +10,7 @@ use parking_lot::Mutex;
 use std::any::Any;
 use std::ffi::{CStr, c_void};
 use std::ptr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 /// Set when a plugin reports a parameter change (`audioMasterAutomate`). The app polls it to
@@ -62,8 +63,9 @@ unsafe fn user_slot<'a>(eff: *mut AEffect) -> &'a AtomicPtr<c_void> {
 const _: () = assert!(align_of::<AtomicPtr<c_void>>() == align_of::<*mut c_void>());
 
 /// Host callback. May be called from any thread, also during the entry point while `effect`
-/// is still NULL, so it uses no per-instance data except `effect.user` (the editor, owned by
-/// the host). Lock-free and allocation-free: the audio thread may call it.
+/// is still NULL, so it uses no per-instance data except `effect.user` (the instance's
+/// [`Shared`], owned by the host). Off the plugin thread it takes no lock and allocates
+/// nothing: the audio thread may call it.
 unsafe extern "C" fn host_callback(
     effect: *mut AEffect,
     opcode: i32,
@@ -83,19 +85,20 @@ unsafe extern "C" fn host_callback(
                 return 0;
             }
             // SAFETY: a non-NULL effect passed back to us is the plugin's own live AEffect.
-            let user = unsafe { user_slot(effect) }.load(Ordering::Acquire);
-            if user.is_null() {
+            let shared = unsafe { user_slot(effect) }.load(Ordering::Acquire) as *const Shared;
+            if shared.is_null() {
                 return 1;
             }
-            // `user` holds the editor's window id (set before effEditOpen). No lock is taken:
-            // this arrives on the plugin thread from inside effEditOpen / effEditIdle.
-            let win = user as usize as editor::WinId;
-            let (w, h) = (index.clamp(1, 32767) as u32, value.clamp(1, 32767) as u32);
+            // SAFETY: a non-NULL `user` is the instance's `Shared` (`Vst2::new`), which lives
+            // as long as the effect.
+            let shared = unsafe { &*shared };
+            let (w, h) = (index.clamp(1, 32767) as u64, value.clamp(1, 32767) as u64);
+            // Any thread may ask, the audio thread too (from inside processReplacing): only
+            // record the size, with one atomic store. The plugin thread resizes the window,
+            // now if this is it, else at the editor's next idle tick (20 ms).
+            shared.resize.store(w << 32 | h, Ordering::Release);
             if host_thread::is_plugin_thread() {
-                editor::resize(win, w, h);
-            } else {
-                // From a plugin's own thread: never wait on the plugin thread.
-                host_thread::post(move || editor::resize(win, w, h));
+                shared.apply_resize();
             }
             1
         }
@@ -183,11 +186,37 @@ pub struct Vst2 {
     editor: Mutex<Option<EditorState>>,
     /// Mirrors `editor.is_some()` for cheap reads from the UI thread.
     editor_open: AtomicBool,
+    /// What the host callback may touch; `AEffect::user` points at it.
+    shared: Arc<Shared>,
 }
 
 struct EditorState {
     win: editor::WinId,
     timer: host_thread::Token,
+}
+
+/// Host-owned state of one instance that `host_callback` reaches through `AEffect::user`.
+/// `Vst2::new` points `user` at it; it is freed with the `Vst2`, after effClose.
+#[derive(Default)]
+struct Shared {
+    /// The open editor's window, from before effEditOpen to after effEditClose. Only locked on
+    /// the plugin thread.
+    win: Mutex<Option<editor::WinId>>,
+    /// The latest audioMasterSizeWindow request as `w << 32 | h`, 0 when none is pending.
+    /// Stored from any thread; applied on the plugin thread.
+    resize: AtomicU64,
+}
+
+impl Shared {
+    /// Plugin thread. Resizes the open editor to the pending request, if both exist.
+    fn apply_resize(&self) {
+        let win = *self.win.lock();
+        let Some(win) = win else { return };
+        let r = self.resize.swap(0, Ordering::Acquire);
+        if r != 0 {
+            editor::resize(win, (r >> 32) as u32, r as u32);
+        }
+    }
 }
 
 /// Window events of one VST2 editor. Lives no longer than the editor, which is closed before
@@ -220,6 +249,9 @@ unsafe impl Send for EffPtr {}
 impl Vst2 {
     /// Wraps an effect whose entry point has run; dispatches nothing.
     fn new(eff: *mut AEffect, flags: i32, lib: Option<libloading::Library>) -> Vst2 {
+        let shared = Arc::new(Shared::default());
+        // SAFETY: the effect is live; `shared` outlives it (see `Shared`).
+        unsafe { user_slot(eff) }.store(Arc::as_ptr(&shared) as *mut c_void, Ordering::Release);
         Vst2 {
             eff,
             flags,
@@ -240,6 +272,7 @@ impl Vst2 {
             name: String::new(),
             editor: Mutex::new(None),
             editor_open: AtomicBool::new(false),
+            shared,
         }
     }
 
@@ -383,19 +416,23 @@ impl Vst2 {
         let Ok(win) = editor::create(&self.name, w, h, false, client) else {
             return;
         };
-        // audioMasterSizeWindow reads the window id from the host-owned `user` field.
-        // SAFETY: the effect is live.
-        unsafe { user_slot(self.eff) }.store(win as usize as *mut c_void, Ordering::Release);
+        // audioMasterSizeWindow resizes this window from now on; a request made while no
+        // editor was open is stale.
+        self.shared.resize.store(0, Ordering::Relaxed);
+        *self.shared.win.lock() = Some(win);
         self.dispatch(EFF_EDIT_OPEN, 0, 0, editor::parent(win), 0.0);
         let (w, h) = self.editor_rect();
         editor::resize(win, w, h);
         let eff = EffPtr(self.eff);
+        let shared = self.shared.clone();
         let timer = host_thread::add_timer(
             20,
             Box::new(move || {
                 let e = eff;
                 // SAFETY: the timer is removed before effEditClose and before unload.
                 unsafe { dispatch(e.0, EFF_EDIT_IDLE, 0, 0, ptr::null_mut(), 0.0) };
+                // Size requests from the plugin's other threads.
+                shared.apply_resize();
             }),
         );
         editor::show(win);
@@ -409,8 +446,7 @@ impl Vst2 {
         self.editor_open.store(false, Ordering::Relaxed);
         host_thread::remove(st.timer);
         self.dispatch(EFF_EDIT_CLOSE, 0, 0, ptr::null_mut(), 0.0);
-        // SAFETY: the effect is live.
-        unsafe { user_slot(self.eff) }.store(ptr::null_mut(), Ordering::Release);
+        *self.shared.win.lock() = None;
         editor::destroy(st.win);
     }
 
@@ -1066,6 +1102,37 @@ mod tests {
         assert_eq!(d.audio.lock().outs.len(), MAX_CHANNELS);
         d.process(&mut lr.0, &mut lr.1);
         assert_eq!(calls(), 1);
+        drop(d);
+    }
+
+    /// sizeWindow off the plugin thread (the audio thread, say, from inside processReplacing)
+    /// only stores the request; it used to post a boxed job under the queue lock. The plugin
+    /// thread applies it once an editor window is open, as the editor's idle timer does.
+    #[test]
+    fn vst2_size_window_off_the_plugin_thread_is_only_recorded() {
+        let f = FakeBox::new(0);
+        let d = f.vst2();
+        // SAFETY: the effect is live; `Vst2::new` wrote `user` and nothing writes it now.
+        assert_eq!(unsafe { (*f.eff()).user } as *const Shared, Arc::as_ptr(&d.shared));
+        let size_window = |w, h| unsafe { host_callback(f.eff(), AM_SIZE_WINDOW, w, h, ptr::null_mut(), 0.0) };
+        let pending = || d.shared.resize.load(Ordering::SeqCst);
+        assert!(!host_thread::is_plugin_thread());
+        assert_eq!(size_window(300, 200), 1);
+        assert_eq!(pending(), 300 << 32 | 200);
+        assert_eq!(size_window(-5, 1 << 40), 1);
+        assert_eq!(pending(), 1 << 32 | 32767);
+        // No editor: nothing to resize, the request waits.
+        let s = d.shared.clone();
+        host_thread::call(move || s.apply_resize());
+        assert_eq!(pending(), 1 << 32 | 32767);
+        // An open editor (a window id the window system does not know) takes it.
+        let s = d.shared.clone();
+        host_thread::call(move || {
+            *s.win.lock() = Some(u64::MAX);
+            s.apply_resize();
+            *s.win.lock() = None;
+        });
+        assert_eq!(pending(), 0);
         drop(d);
     }
 
