@@ -140,10 +140,34 @@ fn is_mine(peer: Option<libc::uid_t>, me: libc::uid_t) -> bool {
     peer == Some(me)
 }
 
+/// Pause after a failed `accept`. Interrupted or aborted connections retry at once.
+/// Any other error (out of file descriptors, ...) usually persists: wait longer the
+/// more often it repeats, so the listener stays alive without spinning a core.
+fn accept_backoff(error: &std::io::Error, failures: u32) -> Duration {
+    match error.kind() {
+        ErrorKind::Interrupted | ErrorKind::ConnectionAborted => Duration::ZERO,
+        _ => (Duration::from_millis(10) * 2u32.pow(failures.min(7))).min(Duration::from_secs(1)),
+    }
+}
+
 fn listen(listener: UnixListener, on_show: fn()) {
     let uid = my_uid();
+    let mut failures = 0;
     for conn in listener.incoming() {
-        let Ok(stream) = conn else { continue };
+        let stream = match conn {
+            Ok(stream) => {
+                failures = 0;
+                stream
+            }
+            Err(e) => {
+                let pause = accept_backoff(&e, failures);
+                if !pause.is_zero() {
+                    failures = failures.saturating_add(1);
+                    std::thread::sleep(pause);
+                }
+                continue;
+            }
+        };
         // An abstract socket has no file permissions: ignore other users' processes.
         if !is_mine(peer_uid(&stream), uid) {
             continue;
@@ -250,6 +274,20 @@ mod tests {
         assert_eq!(show_count(b"show"), 0);
         assert_eq!(show_count(b"show\nsho"), 1);
         assert_eq!(show_count(b""), 0);
+    }
+
+    #[test]
+    fn persistent_accept_errors_back_off_up_to_a_cap() {
+        let fds = std::io::Error::from_raw_os_error(libc::EMFILE);
+        let delays: Vec<_> = (0..12).map(|k| accept_backoff(&fds, k)).collect();
+        assert_eq!(delays[0], Duration::from_millis(10));
+        assert!(delays.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(delays[11], Duration::from_secs(1));
+        assert_eq!(accept_backoff(&fds, u32::MAX), Duration::from_secs(1));
+        for transient in [libc::EINTR, libc::ECONNABORTED] {
+            let e = std::io::Error::from_raw_os_error(transient);
+            assert_eq!(accept_backoff(&e, 5), Duration::ZERO);
+        }
     }
 
     #[test]
