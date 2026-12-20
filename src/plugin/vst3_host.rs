@@ -478,7 +478,11 @@ impl IComponentHandlerTrait for ComponentHandler {
 // ---------------------------------------------------------------------------------------------
 // IBStream
 
-/// A growable memory stream.
+/// Largest size a [`MemStream`] grows to through `write`: far above any real plugin state,
+/// small enough to allocate, and within the `u32` length prefix of the saved state.
+pub const MAX_STREAM: usize = 256 << 20;
+
+/// A growable memory stream, at most [`MAX_STREAM`] bytes once written to.
 pub struct MemStream {
     inner: Mutex<(Vec<u8>, i64)>,
 }
@@ -532,20 +536,30 @@ impl IBStreamTrait for MemStream {
         let mut g = self.inner.lock();
         let (data, pos) = &mut *g;
         let count = if n <= 0 || buffer.is_null() { 0 } else { n as usize };
-        if count > 0 {
-            let start = (*pos).max(0) as usize;
-            if data.len() < start + count {
-                data.resize(start + count, 0);
+        // The position is wherever the plugin seeked: a write that would end past the cap is
+        // refused whole, so the stream never grows beyond `MAX_STREAM`.
+        let end = (*pos)
+            .max(0)
+            .checked_add(count as i64)
+            .filter(|&e| e <= MAX_STREAM as i64);
+        let written = match end {
+            Some(end) if count > 0 => {
+                let (start, end) = (end as usize - count, end as usize);
+                if data.len() < end {
+                    data.resize(end, 0);
+                }
+                // SAFETY: the plugin gives `n` readable bytes.
+                unsafe { std::ptr::copy_nonoverlapping(buffer as *const u8, data.as_mut_ptr().add(start), count) };
+                *pos = end as i64;
+                count
             }
-            // SAFETY: the plugin gives `n` readable bytes.
-            unsafe { std::ptr::copy_nonoverlapping(buffer as *const u8, data.as_mut_ptr().add(start), count) };
-            *pos = (start + count) as i64;
-        }
+            _ => 0,
+        };
         if !done.is_null() {
             // SAFETY: valid out pointer or null.
-            unsafe { *done = count as int32 };
+            unsafe { *done = written as int32 };
         }
-        kResultOk
+        if written < count { kResultFalse } else { kResultOk }
     }
 
     unsafe fn seek(&self, offset: int64, mode: int32, result: *mut int64) -> tresult {
@@ -1311,5 +1325,45 @@ mod tests {
         unsafe { assert_eq!(fp.resizeView(std::ptr::null_mut(), &mut r), kResultOk) };
         assert_eq!(f.take_pending(), Some((300, 200)));
         assert_eq!(f.take_pending(), None);
+    }
+
+    /// Positions and sizes a plugin can pass never panic or grow the stream past MAX_STREAM.
+    #[test]
+    fn vst3_host_stream_write_far_past_the_end() {
+        let s = MemStream::new();
+        let m: &MemStream = &s;
+        unsafe {
+            let mut r = 0;
+            assert_eq!(m.seek(i64::MAX, kIBSeekSet as i32, &mut r), kResultOk);
+            let mut byte = 7u8;
+            let mut done = -1;
+            let _ = m.write((&mut byte as *mut u8).cast(), 1, &mut done);
+            assert_eq!(done, 0);
+        }
+        assert!(s.bytes().is_empty());
+        unsafe {
+            let (mut r, mut got, mut done) = (0, -1, -1);
+            let mut buf = [0u8; 4];
+            // Reading far past the end gives nothing and keeps the position.
+            assert_eq!(m.read(buf.as_mut_ptr().cast(), 4, &mut got), kResultOk);
+            assert_eq!(got, 0);
+            m.tell(&mut r);
+            assert_eq!(r, i64::MAX);
+            // Relative seeks saturate instead of overflowing, both ways.
+            assert_eq!(m.seek(i64::MAX, kIBSeekCur as i32, &mut r), kResultOk);
+            assert_eq!(r, i64::MAX);
+            assert_eq!(m.seek(i64::MIN, kIBSeekEnd as i32, &mut r), kResultOk);
+            assert_eq!(r, 0);
+            // A write ending exactly at the cap is taken, one byte beyond is refused whole.
+            m.seek(MAX_STREAM as i64 - 1, kIBSeekSet as i32, &mut r);
+            assert_eq!(m.write(buf.as_mut_ptr().cast(), 2, &mut done), kResultFalse);
+            assert_eq!(done, 0);
+            assert!(s.bytes().is_empty());
+            assert_eq!(m.write(buf.as_mut_ptr().cast(), 1, &mut done), kResultOk);
+            assert_eq!(done, 1);
+            assert_eq!(s.bytes().len(), MAX_STREAM);
+            assert_eq!(m.write(buf.as_mut_ptr().cast(), i32::MAX, &mut done), kResultFalse);
+            assert_eq!(done, 0);
+        }
     }
 }
