@@ -347,8 +347,13 @@ struct RtStrip {
     /// Current fader gains L/R (ramp state).
     cur: [f32; 2],
     lufs: crate::dsp::lufs::Lufs,
-    /// Held notes, one bit per note, per MIDI channel.
+    /// Notes the chain received a note-on for and no note-off yet, one bit per note, per MIDI
+    /// channel.
     held: [u128; 16],
+    /// Note-offs owed to the chain (switch-off, channel change), same layout as `held`.
+    release: [u128; 16],
+    /// Channels owed a sustain-off, one bit per channel.
+    pedal_off: u16,
     /// `active` as of the previous sub-block, to find the MIDI switch-off edge.
     was_active: bool,
 }
@@ -435,6 +440,8 @@ impl RtStrip {
             cur: [0.0; 2],
             lufs: crate::dsp::lufs::Lufs::new(sr),
             held: [0; 16],
+            release: [0; 16],
+            pedal_off: 0,
             was_active: c.active,
         }
     }
@@ -503,6 +510,8 @@ impl RtStrip {
             self.meter.lufs.set(f32::NEG_INFINITY);
         }
         self.held = o.held;
+        self.release = o.release;
+        self.pedal_off = o.pedal_off;
         self.was_active = o.was_active;
         for (a, b) in self.slots.iter_mut().zip(&o.slots) {
             if let (RtSlot::Rack { chains: x, .. }, RtSlot::Rack { chains: y, .. }) = (a, b) {
@@ -725,48 +734,83 @@ impl RtStrip {
         }
     }
 
-    /// MIDI-track input stage: delivers events (or the release list) to the chain.
-    /// Returns true on the active -> inactive edge, when the release list was delivered.
-    fn midi_input(&mut self, ch: u8, events: &[[u8; 3]]) -> bool {
-        let edge = self.was_active && !self.active;
+    /// MIDI input stage. Delivers, in one list of at most `MAX_EVENTS`, the releases still owed
+    /// (sustain-offs first, then note-offs) and, while the track is active, the `events` its
+    /// channel filter lets through. Releases that do not fit wait for the next sub-block.
+    /// Returns true when releases were delivered to an inactive track, so its chain runs on them.
+    fn midi_input(&mut self, events: &[[u8; 3]]) -> bool {
+        let pass = channel_mask(self.midi);
+        if self.was_active && !self.active {
+            // Linux choice (ARCHITECTURE.md 2.4): the release list is sent once on the edge,
+            // whatever the fader state.
+            self.owe_release(u16::MAX);
+            self.pedal_off |= pass;
+        }
+        let mut list = [[0u8; 3]; MAX_EVENTS];
+        let mut n = 0;
+        for c in 0..16u8 {
+            if n < MAX_EVENTS && self.pedal_off & (1 << c) != 0 {
+                list[n] = [0xB0 | c, 64, 0];
+                n += 1;
+                self.pedal_off &= !(1 << c);
+            }
+        }
+        for c in 0..16u8 {
+            let bits = &mut self.release[c as usize];
+            while n < MAX_EVENTS && *bits != 0 {
+                let note = bits.trailing_zeros() as u8;
+                list[n] = [0x80 | c, note, 0];
+                n += 1;
+                *bits &= !(1u128 << note);
+            }
+        }
+        let released = n > 0;
         if self.active {
             for e in events {
-                let (c, note) = ((e[0] & 0x0F) as usize, e[1] & 0x7F);
+                if n == MAX_EVENTS {
+                    break;
+                }
+                let c = (e[0] & 0x0F) as usize;
+                if pass & (1 << c) == 0 {
+                    continue;
+                }
+                // Only what the chain receives is held, so that only that is released.
+                let note = e[1] & 0x7F;
                 match e[0] & 0xF0 {
                     0x80 => self.held[c] &= !(1u128 << note),
                     0x90 if e[2] == 0 => self.held[c] &= !(1u128 << note),
                     0x90 => self.held[c] |= 1u128 << note,
                     _ => {}
                 }
-            }
-            if !events.is_empty() {
-                deliver(&self.slots, ch, events);
-            }
-        } else if edge {
-            // Linux choice (ARCHITECTURE.md 2.4): the release list is sent once on the edge,
-            // whatever the fader state.
-            let mut list = [[0u8; 3]; MAX_EVENTS];
-            let mut n = 0;
-            for c in 0..16u8 {
-                list[n] = [0xB0 | c, 64, 0];
+                list[n] = *e;
                 n += 1;
             }
-            'outer: for c in 0..16u8 {
-                let bits = self.held[c as usize];
-                for note in 0..128u8 {
-                    if bits & (1u128 << note) != 0 {
-                        if n == MAX_EVENTS {
-                            break 'outer;
-                        }
-                        list[n] = [0x80 | c, note, 0];
-                        n += 1;
-                    }
-                }
-            }
-            self.held = [0; 16];
-            deliver(&self.slots, ch, &list[..n]);
         }
-        edge
+        if n > 0 {
+            deliver(&self.slots, &list[..n]);
+        }
+        released && !self.active
+    }
+
+    /// Moves the held notes of the channels in `channels` (bit c = MIDI channel c) to the
+    /// release list.
+    fn owe_release(&mut self, channels: u16) {
+        for (c, (held, release)) in self.held.iter_mut().zip(&mut self.release).enumerate() {
+            if channels & (1 << c) != 0 {
+                *release |= *held;
+                *held = 0;
+            }
+        }
+    }
+}
+
+/// The MIDI channels (bit c = status low nibble c) a track's filter lets through: all for
+/// channel 0, one for 1..=16, none for an audio track.
+fn channel_mask(midi: Option<u8>) -> u16 {
+    match midi {
+        None => 0,
+        Some(0) => u16::MAX,
+        Some(ch) => 1u16.checked_shl(u32::from(ch) - 1).unwrap_or(0),
     }
 }
 
@@ -1062,24 +1106,9 @@ fn has_active_slots(slots: &[RtSlot]) -> bool {
     false
 }
 
-/// Channel filter (0 = all, n = status low nibble n - 1), at most 256 events, then delivery to
-/// every enabled device of the chain, devices in rack chains included.
-fn deliver(slots: &[RtSlot], ch: u8, events: &[[u8; 3]]) {
-    let mut list = [[0u8; 3]; MAX_EVENTS];
-    let mut n = 0;
-    for e in events {
-        if n == MAX_EVENTS {
-            break;
-        }
-        if ch == 0 || (e[0] & 0x0F) == ch.wrapping_sub(1) {
-            list[n] = *e;
-            n += 1;
-        }
-    }
-    if n == 0 {
-        return;
-    }
-    let list = &list[..n];
+/// Delivers `list` (already filtered and capped by [`RtStrip::midi_input`]) to every enabled
+/// device of the chain, devices in rack chains included.
+fn deliver(slots: &[RtSlot], list: &[[u8; 3]]) {
     for s in slots {
         match s {
             RtSlot::Dev(d) => {
@@ -1433,16 +1462,14 @@ impl Engine {
             let s = &mut rest[0];
             let mut alive = s.alive();
             if s.kind == Kind::Track {
-                match s.midi {
-                    // A chain that just got its release list runs once so it can act on it.
-                    Some(ch) => {
-                        alive |= s.midi_input(ch, events);
-                        s.has_signal = false;
-                    }
-                    None => {
-                        s.has_signal = if alive { s.read_input(ins, off, m) } else { false };
-                    }
-                }
+                // A chain that gets releases while inactive runs so it can act on them. An
+                // audio track only gets the releases it still owed as a MIDI track.
+                alive |= s.midi_input(events);
+                s.has_signal = match s.midi {
+                    Some(_) => false,
+                    None if alive => s.read_input(ins, off, m),
+                    None => false,
+                };
             }
             s.was_active = s.active;
             s.process_devices(i, taps, m, alive);
@@ -2791,5 +2818,54 @@ mod tests {
         }
         e.install(Engine::build(mk(inf, nan, inf), SR, 64));
         assert!(finite(&e));
+    }
+
+    #[test]
+    fn release_list_reaches_the_track_channel_despite_notes_held_on_others() {
+        let (c, a, _, _) = midi_setup(16);
+        let mut e = engine(copies(&c), 64);
+        let mut ev: Vec<[u8; 3]> = (0..128u8).map(|n| [0x90, n, 100]).collect();
+        ev.extend((0..112u8).map(|n| [0x91, n, 100]));
+        ev.push([0x9F, 60, 100]);
+        run(&mut e, &[0.0, 0.0], 2, 64, &ev);
+        assert_eq!(rec(&a), vec![vec![[0x9F, 60, 100]]]);
+        let mut off = copies(&c);
+        off[0].active = false;
+        assert!(e.sync(&off));
+        run(&mut e, &[0.0, 0.0], 2, 64, &[]);
+        let r = rec(&a);
+        assert_eq!(r.len(), 2);
+        assert!(
+            r[1].contains(&[0x8F, 60, 0]),
+            "note 60 on channel 16 never released: {:?}",
+            r[1]
+        );
+    }
+    #[test]
+    fn release_list_longer_than_one_block_is_delivered_over_several() {
+        let (c, a, _, _) = midi_setup(0);
+        let mut e = engine(copies(&c), 64);
+        // 384 held notes on channels 1 to 3, in two blocks under the cap.
+        let notes = |ch: u8| (0..128u8).map(move |n| [0x90 | ch, n, 100]);
+        run(
+            &mut e,
+            &[0.0, 0.0],
+            2,
+            64,
+            &notes(0).chain(notes(1)).collect::<Vec<_>>(),
+        );
+        run(&mut e, &[0.0, 0.0], 2, 64, &notes(2).collect::<Vec<_>>());
+        let mut off = copies(&c);
+        off[0].active = false;
+        assert!(e.sync(&off));
+        for _ in 0..4 {
+            run(&mut e, &[0.0, 0.0], 2, 64, &[]);
+        }
+        let r = rec(&a);
+        assert!(r.iter().all(|l| l.len() <= MAX_EVENTS));
+        let got: Vec<[u8; 3]> = r[2..].concat();
+        let mut want: Vec<[u8; 3]> = (0..16u8).map(|c| [0xB0 | c, 64, 0]).collect();
+        want.extend((0..3u8).flat_map(|c| (0..128u8).map(move |n| [0x80 | c, n, 0])));
+        assert_eq!(got, want, "every held note released, each once");
     }
 }
