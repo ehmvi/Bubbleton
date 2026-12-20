@@ -916,9 +916,11 @@ fn delete_dev(app: &mut App, loc: DevLoc) {
     }
     close_browser_after_dev_edit(app, loc.strip, chain, None);
     // A choice (spec silent): the selection is dropped if its device is gone, and follows
-    // its device if that moved down.
+    // its device if that moved down. A selection inside a rack of this strip has already
+    // followed its rack (or gone with it) in `shift_rack_devsel` above: its `dev` is a new
+    // index by now, so it must not be compared with `i` again.
     if let Some(d) = app.devsel {
-        if d == loc || (chain.is_none() && d.strip == loc.strip && d.dev == i) {
+        if d == loc {
             app.devsel = None;
         } else if let Some(j) = devsel_in(app, loc.strip, chain)
             && j > i

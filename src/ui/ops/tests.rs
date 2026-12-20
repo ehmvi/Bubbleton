@@ -1716,3 +1716,15 @@ fn inline_rename_ends_when_any_strip_op_shifts_its_strip() {
     exec(&mut app, Cmd::CommitRename(0));
     assert_eq!(app.chans[0].s.name, "Renamed");
 }
+
+#[test]
+fn selection_inside_the_rack_right_after_a_deleted_device_follows_it() {
+    let mut app = racks();
+    app.devsel = Some(inside(1, 0, 0));
+    exec(&mut app, Cmd::DeleteDev(top(0, 0)));
+    assert_eq!(app.devsel, Some(inside(0, 0, 0)));
+    assert_eq!(desc_at(&app, inside(0, 0, 0)).unwrap().name, "in1");
+    // A selection inside the deleted rack itself goes with it.
+    exec(&mut app, Cmd::DeleteDev(top(0, 0)));
+    assert_eq!(app.devsel, None);
+}
