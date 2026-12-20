@@ -246,20 +246,36 @@ pub fn encode(rate: u32, channels: &[&[f32]], fmt: Format) -> std::io::Result<Ve
         Format::Pcm24 => (1, 3),
         Format::Float32 => (3, 4),
     };
-    let data_bytes = frames * nch * bytes;
+    // At most 2 channels of 4 bytes: the block align fits in u16 and u32 whatever the input.
+    let block = (bytes * nch) as u32;
+    // Every 32-bit header field must hold its value: a wrapped byte rate or length would write a
+    // file that reads back wrong, so refuse instead (callers pass engine rates and at most 20 s).
+    let too_big = |what: &str| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{what} too large for a WAV header"),
+        )
+    };
+    let byte_rate = block.checked_mul(rate).ok_or_else(|| too_big("sample rate"))?;
+    let data_len = frames
+        .checked_mul(block as usize)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| n.checked_add(36).is_some())
+        .ok_or_else(|| too_big("audio"))?;
+    let data_bytes = data_len as usize;
     let mut v = Vec::with_capacity(44 + data_bytes);
     v.extend_from_slice(b"RIFF");
-    v.extend_from_slice(&(36 + data_bytes as u32).to_le_bytes());
+    v.extend_from_slice(&(36 + data_len).to_le_bytes());
     v.extend_from_slice(b"WAVEfmt ");
     v.extend_from_slice(&16u32.to_le_bytes());
     v.extend_from_slice(&tag.to_le_bytes());
     v.extend_from_slice(&(nch as u16).to_le_bytes());
     v.extend_from_slice(&rate.to_le_bytes());
-    v.extend_from_slice(&((bytes * nch) as u32 * rate).to_le_bytes());
-    v.extend_from_slice(&((bytes * nch) as u16).to_le_bytes());
+    v.extend_from_slice(&byte_rate.to_le_bytes());
+    v.extend_from_slice(&(block as u16).to_le_bytes());
     v.extend_from_slice(&((bytes * 8) as u16).to_le_bytes());
     v.extend_from_slice(b"data");
-    v.extend_from_slice(&(data_bytes as u32).to_le_bytes());
+    v.extend_from_slice(&data_len.to_le_bytes());
     v.resize(44 + data_bytes, 0);
     let body = &mut v[44..];
     #[inline]
@@ -546,5 +562,23 @@ mod tests {
         assert_eq!(w.frames(), 0);
         let missing = read(Path::new("/nonexistent/bubbleton/x.wav"));
         assert!(matches!(missing, Err(e) if e.contains("No such file")));
+    }
+
+    #[test]
+    fn encode_does_not_panic_on_huge_rate() {
+        let _ = encode(600_000_000, &[&[0.0], &[0.0]], Format::Float32);
+    }
+
+    #[test]
+    fn encode_refuses_a_rate_whose_byte_rate_overflows() {
+        // Stereo float: 8 bytes a frame, so the byte rate fits up to u32::MAX / 8.
+        let ok = encode(u32::MAX / 8, &[&[0.5], &[0.5]], Format::Float32).unwrap();
+        assert_eq!(u32_at(&ok, 28), u32::MAX / 8 * 8);
+        let err = encode(u32::MAX / 8 + 1, &[&[0.5], &[0.5]], Format::Float32).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        // Mono 24-bit: 3 bytes a frame.
+        assert!(encode(u32::MAX / 3, &[&[0.5]], Format::Pcm24).is_ok());
+        assert!(encode(u32::MAX / 3 + 1, &[&[0.5]], Format::Pcm24).is_err());
+        assert!(encode(u32::MAX, &[&[0.5]], Format::Float32).is_err());
     }
 }
