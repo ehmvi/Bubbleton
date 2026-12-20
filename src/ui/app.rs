@@ -378,7 +378,6 @@ impl App {
         }
         self.poll_scan();
         self.midi_tick();
-        self.sync_unloaded_devices();
         if !self.need_rebuild {
             self.sync_sidechains();
         }
@@ -484,7 +483,12 @@ impl App {
     /// Brings the engine up to date: a rebuild if `need_rebuild`, else a parameter sync if
     /// `need_sync` (a sync that reports a mismatch falls back to a rebuild); clears both flags.
     /// Called by `tick` and at the end of every frame, so a control change is heard at once.
+    ///
+    /// Devices are loaded and unloaded first, to match what the strips, racks, chains and
+    /// devices now switch on: the engine never gets a strip switched on with the devices it
+    /// needs still unloaded, which would play it dry for a frame.
     pub fn flush_engine(&mut self) {
+        self.sync_unloaded_devices();
         if self.need_rebuild {
             self.rebuild_engine();
         } else if self.need_sync {
@@ -935,6 +939,9 @@ impl App {
     /// Status text and engine/audio start after a load.
     fn finish_load(&mut self, failed: Vec<String>, why: LoadWhy) {
         self.loading = self.core.pending.is_some();
+        // The loader followed the on/off states of when it started: devices switched on since
+        // are loaded before the engine is built from the list.
+        self.sync_unloaded_devices();
         let list = failed.join(", ");
         match why {
             LoadWhy::Start => {
@@ -2027,5 +2034,35 @@ mod tests {
         assert!(existed);
         assert_eq!(s.strips[0].name, "Voice");
         assert_eq!(s.maps.len(), 1);
+    }
+
+    #[test]
+    fn reactivated_strip_is_not_synced_without_its_devices() {
+        let mut app = default_app();
+        let _dev = loaded_limiter(&mut app, 0);
+        app.rebuild_engine();
+        app.chans[0].s.active = false;
+        app.touch();
+        app.flush_engine();
+        app.tick();
+        assert!(matches!(app.chans[0].live[0], Live::Unloaded));
+        app.chans[0].s.active = true;
+        app.touch();
+        app.flush_engine();
+        assert!(
+            matches!(app.chans[0].live[0], Live::Dev(_)),
+            "engine synced: strip on, limiter not loaded"
+        );
+    }
+
+    #[test]
+    fn devices_switched_on_during_a_load_are_loaded_before_the_engine_build() {
+        let mut app = default_app();
+        app.chans[0].s.plugins = vec![PluginDesc::builtin(model::BUILTIN_LIMITER, "Limiter")];
+        // As the loader leaves a strip that was off when it started.
+        app.chans[0].live = vec![Live::Unloaded];
+        app.loading = true;
+        app.finish_load(Vec::new(), LoadWhy::Preset("P".into()));
+        assert!(matches!(app.chans[0].live[0], Live::Dev(_)));
     }
 }
