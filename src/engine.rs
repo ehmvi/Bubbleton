@@ -74,7 +74,7 @@ impl RackSlot {
 
 #[derive(Clone)]
 pub struct Chain {
-    /// dB; the engine converts with `dsp::gain::db_to_lin`.
+    /// dB; the engine converts with `dsp::gain::db_to_lin`, capped at `model::VOL_MAX`.
     pub vol: f32,
     pub pan: f32,
     pub active: bool,
@@ -188,7 +188,7 @@ struct RtChain {
     vol: f32,
     pan: f32,
     active: bool,
-    /// Precomputed linear `[left, right]` gain when active (`pan_gains(pan) * db_to_lin(vol)`).
+    /// Precomputed linear `[left, right]` gain when active (`stereo_gain(vol, pan)`).
     gain_lin: [f32; 2],
     devs: Vec<RtDevice>,
     l: Vec<f32>,
@@ -322,7 +322,7 @@ struct RtStrip {
     /// dB.
     vol: f32,
     pan: f32,
-    /// Precomputed linear `[left, right]` fader gain (`pan_gains(pan) * db_to_lin(vol)`).
+    /// Precomputed linear `[left, right]` fader gain (`stereo_gain(vol, pan)`).
     fader_lin: [f32; 2],
     /// dB, one per return.
     sends: Vec<f32>,
@@ -353,10 +353,26 @@ struct RtStrip {
     was_active: bool,
 }
 
+/// Linear gain of a level of `db`, capped at the control's top `max`. Levels reach the
+/// engine from files, MIDI maps and the UI unchecked, and a huge or non-finite one must not
+/// become an infinite or NaN gain: NaN reads as off.
+#[inline]
+fn level_gain(db: f32, max: f32) -> f32 {
+    if db.is_nan() { 0.0 } else { db_to_lin(db.min(max)) }
+}
+
+/// Linear send gain of a send level in dB (see [`level_gain`]).
+#[inline]
+fn send_gain(db: f32) -> f32 {
+    level_gain(db, SEND_MAX)
+}
+
+/// Linear `[left, right]` gain of a fader or rack chain (see [`level_gain`]); a NaN pan
+/// reads as centre.
 #[inline]
 fn stereo_gain(vol: f32, pan: f32) -> [f32; 2] {
-    let v = db_to_lin(vol);
-    let (gl, gr) = pan_gains(pan);
+    let v = level_gain(vol, VOL_MAX);
+    let (gl, gr) = pan_gains(if pan.is_nan() { 0.0 } else { pan });
     [gl * v, gr * v]
 }
 
@@ -389,7 +405,7 @@ impl RtStrip {
             })
             .collect();
         let fader_lin = stereo_gain(c.vol, c.pan);
-        let send_lin = c.sends.iter().map(|&db| db_to_lin(db)).collect();
+        let send_lin = c.sends.iter().map(|&db| send_gain(db)).collect();
         RtStrip {
             id: c.id,
             kind: c.kind,
@@ -543,7 +559,7 @@ impl RtStrip {
         for ((dst, lin), &src) in self.sends.iter_mut().zip(&mut self.send_lin).zip(&c.sends) {
             if *dst != src {
                 *dst = src;
-                *lin = db_to_lin(src);
+                *lin = send_gain(src);
             }
         }
         self.active = c.active;
@@ -1536,7 +1552,7 @@ impl Engine {
                         fader_db(FADER_UNITY * x).min(SEND_MAX)
                     };
                     if let Some(lin) = s.send_lin.get_mut(i as usize) {
-                        *lin = db_to_lin(*v);
+                        *lin = send_gain(*v);
                     }
                 }
             }
@@ -2741,5 +2757,39 @@ mod tests {
             "{:?}",
             e.b.strips[0].fader_lin
         );
+    }
+
+    #[test]
+    fn non_finite_levels_give_finite_gains() {
+        let (nan, inf) = (f32::NAN, f32::INFINITY);
+        let g = gain(1.0);
+        let mk = |vol: f32, pan: f32, send: f32| {
+            let mut c = chain(vec![g.clone()]);
+            (c.vol, c.pan) = (vol, pan);
+            let mut t = rack(vec![c]);
+            (t.vol, t.pan, t.sends) = (vol, pan, vec![send]);
+            vec![t, cfg(2, Kind::Return), master(3)]
+        };
+        let finite = |e: &Engine| {
+            let s = &e.b.strips[0];
+            let RtSlot::Rack { chains, .. } = &s.slots[0] else {
+                unreachable!()
+            };
+            s.fader_lin
+                .iter()
+                .chain(&s.send_lin)
+                .chain(&chains[0].gain_lin)
+                .all(|g| g.is_finite() && *g <= db_to_lin(VOL_MAX))
+        };
+        let mut e = engine(mk(nan, nan, inf), 64);
+        assert!(finite(&e));
+        for (vol, pan, send) in [(inf, inf, nan), (-inf, -inf, -inf), (1e9, 0.0, 1e9)] {
+            assert!(e.sync(&mk(vol, pan, send)));
+            assert!(finite(&e), "{vol} {pan} {send}");
+            let o = steady(&mut e, &[0.5, 0.5], 2);
+            assert!(o.iter().all(|v| v.is_finite()), "{o:?}");
+        }
+        e.install(Engine::build(mk(inf, nan, inf), SR, 64));
+        assert!(finite(&e));
     }
 }
