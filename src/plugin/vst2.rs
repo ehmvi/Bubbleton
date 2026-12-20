@@ -874,6 +874,17 @@ mod tests {
         missing
     }
 
+    /// True, with a note, where a test cannot reach the plugin thread: on macOS that is the
+    /// process's main thread, which the test harness keeps for itself, so a job sent to it
+    /// from a test would never run.
+    fn no_plugin_thread() -> bool {
+        let missing = cfg!(target_os = "macos");
+        if missing {
+            eprintln!("skipped: the test harness holds the plugin thread");
+        }
+        missing
+    }
+
     /// A FIFO named like a plugin is refused at once instead of blocking in dlopen.
     #[test]
     fn vst2_fifo_is_refused() {
@@ -1015,6 +1026,9 @@ mod tests {
     /// a large length read past the plugin's buffer.
     #[test]
     fn vst2_bad_chunk_length_falls_back_to_parameters() {
+        if no_plugin_thread() {
+            return;
+        }
         static DATA: [u8; 4] = *b"abcd";
         let f = FakeBox::new(FLAG_PROGRAM_CHUNKS);
         let d = f.vst2();
@@ -1043,6 +1057,9 @@ mod tests {
     /// `numParams` sizes the parameter state: a huge count is capped, a negative one is 0.
     #[test]
     fn vst2_parameter_count_is_bounded() {
+        if no_plugin_thread() {
+            return;
+        }
         let f = FakeBox::new(0);
         let d = f.vst2();
         // SAFETY: no other thread touches the effect between the calls.
@@ -1057,6 +1074,9 @@ mod tests {
     /// A restored chunk reaches the plugin only when it holds data.
     #[test]
     fn vst2_empty_chunk_is_not_restored() {
+        if no_plugin_thread() {
+            return;
+        }
         let f = FakeBox::new(FLAG_PROGRAM_CHUNKS);
         let d = f.vst2();
         d.set_state(b"C");
@@ -1070,6 +1090,9 @@ mod tests {
     /// outputs in effMainsChanged(1) used to write past the pointer array.
     #[test]
     fn vst2_buffers_follow_the_resumed_channel_counts() {
+        if no_plugin_thread() {
+            return;
+        }
         let f = FakeBox::new(0);
         f.fake().outs_on_resume.store(4, Ordering::SeqCst);
         let d = f.vst2();
@@ -1088,6 +1111,9 @@ mod tests {
     /// bypass the plugin instead of handing it short pointer arrays.
     #[test]
     fn vst2_channel_counts_past_the_buffers_bypass() {
+        if no_plugin_thread() {
+            return;
+        }
         let f = FakeBox::new(0);
         let d = f.vst2();
         d.prepare(48000.0, 16);
@@ -1118,6 +1144,9 @@ mod tests {
     /// thread applies it once an editor window is open, as the editor's idle timer does.
     #[test]
     fn vst2_size_window_off_the_plugin_thread_is_only_recorded() {
+        if no_plugin_thread() {
+            return;
+        }
         let f = FakeBox::new(0);
         let d = f.vst2();
         // SAFETY: the effect is live; `Vst2::new` wrote `user` and nothing writes it now.
