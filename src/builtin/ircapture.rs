@@ -273,7 +273,11 @@ struct Rendered {
 
 /// Spec 2.10 steps 1 to 5. The error is the status text.
 fn render(mut l: Vec<f32>, mut r: Vec<f32>, cap_rate: f64, save_rate: f64) -> Result<Rendered, String> {
-    l.iter_mut().chain(r.iter_mut()).for_each(|x| *x *= 2.0);
+    // A non-finite sample from the captured plugin reads as silence: `max` would skip it in the
+    // peak, and the resampler would smear it over its neighbours into the saved file.
+    l.iter_mut()
+        .chain(r.iter_mut())
+        .for_each(|x| *x = if x.is_finite() { *x * 2.0 } else { 0.0 });
     let peak = l.iter().chain(&r).fold(0.0f32, |m, x| m.max(x.abs()));
     if peak < 1e-6 {
         return Err(TXT_NOTHING.to_string());
@@ -842,5 +846,26 @@ mod tests {
         assert_eq!(STATE.load(Ordering::Acquire), ARMED);
         assert_eq!(REC.lock().l.len(), 48000);
         reset();
+    }
+
+    #[test]
+    fn non_finite_captured_samples_render_as_silence() {
+        let mut l = vec![0.0f32; 4800];
+        l[0] = 0.5;
+        l[50] = f32::NAN;
+        l[60] = f32::INFINITY;
+        let mut r = l.clone();
+        r[70] = f32::NEG_INFINITY;
+        // Resampled, so a NaN would spread over the sinc's width around it.
+        let ir = render(l, r, 48000.0, RATES[4].1).unwrap_or_else(|e| panic!("{e}"));
+        assert!(ir.l.iter().chain(&ir.r).all(|v| v.is_finite()));
+        assert!(ir.mono, "the non-finite samples differ, their silence does not");
+        let clean = render(
+            [vec![0.5], vec![0.0; 4799]].concat(),
+            [vec![0.5], vec![0.0; 4799]].concat(),
+            48000.0,
+            RATES[4].1,
+        );
+        assert_eq!(ir.l, clean.unwrap_or_else(|e| panic!("{e}")).l);
     }
 }
