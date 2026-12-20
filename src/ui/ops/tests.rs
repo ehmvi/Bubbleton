@@ -212,13 +212,13 @@ fn delete_nested_group_only_its_block() {
 fn delete_return_removes_send_slot() {
     let mut app = abc();
     app.chans[0].s.sends = vec![-1.0, -2.0];
-    app.chans[1].s.sends = vec![-3.0]; // short list: must not panic
+    app.chans[1].s.sends = vec![-3.0]; // short list: padded, then its slot goes
     app.sel = vec![3];
     app.cur = 3;
     act(&mut app, Action::Delete);
     assert_eq!(names(&app), ["A", "B", "C", "R2", "M"]);
     assert_eq!(app.chans[0].s.sends, vec![-2.0]);
-    assert_eq!(app.chans[1].s.sends, Vec::<f32>::new());
+    assert_eq!(app.chans[1].s.sends, vec![DB_OFF]);
     assert_eq!(app.chans[2].s.sends, vec![DB_OFF]);
 }
 
@@ -429,12 +429,12 @@ fn move_master_does_nothing() {
 fn move_return_reorders_sends() {
     let mut app = abc();
     app.chans[0].s.sends = vec![-1.0, -2.0];
-    app.chans[1].s.sends = vec![-3.0]; // other length: untouched
+    app.chans[1].s.sends = vec![-3.0]; // short list: padded, and its level follows R1
     app.cur = 3;
     exec(&mut app, Cmd::Action(Action::Move, 1));
     assert_eq!(names(&app)[3..], ["R2", "R1", "M"]);
     assert_eq!(app.chans[0].s.sends, vec![-2.0, -1.0]);
-    assert_eq!(app.chans[1].s.sends, vec![-3.0]);
+    assert_eq!(app.chans[1].s.sends, vec![DB_OFF, -3.0]);
     assert_eq!(app.cur, 4);
 }
 
@@ -1535,4 +1535,33 @@ fn return_move_after_duplicating_a_group_that_holds_a_return_does_not_panic() {
     app.cur = names(&app).iter().position(|&n| n == "R2").unwrap();
     exec(&mut app, Cmd::Action(Action::Move, 1));
     assert_eq!(names(&app)[5..], ["R1", "R3", "R2", "R4", "M"]);
+}
+
+#[test]
+fn new_return_gets_nothing_from_a_long_sends_list() {
+    let mut app = abc();
+    app.chans[0].s.sends = vec![-1.0, -2.0, -6.0];
+    act(&mut app, Action::InsertReturn);
+    assert_eq!(names(&app)[3..], ["R1", "R2", "Return", "M"]);
+    assert_eq!(app.chans[0].s.sends[2], DB_OFF, "{:?}", app.chans[0].s.sends);
+    assert_eq!(app.chans[0].s.sends.len(), 3);
+}
+
+#[test]
+fn long_sends_lists_reorder_with_returns() {
+    let mut app = abc();
+    app.chans[0].s.sends = vec![-1.0, -2.0, -6.0];
+    app.cur = 3;
+    exec(&mut app, Cmd::Action(Action::Move, 1));
+    assert_eq!(names(&app)[3..], ["R2", "R1", "M"]);
+    assert_eq!(app.chans[0].s.sends, [-2.0, -1.0]);
+}
+
+#[test]
+fn deleting_a_return_trims_a_long_sends_list() {
+    let mut app = abc();
+    app.chans[0].s.sends = vec![-1.0, -2.0, -6.0];
+    exec(&mut app, Cmd::DeleteStrip(3));
+    assert_eq!(names(&app)[3..], ["R2", "M"]);
+    assert_eq!(app.chans[0].s.sends, [-2.0]);
 }

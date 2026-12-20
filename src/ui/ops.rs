@@ -395,6 +395,7 @@ fn insert_strip(app: &mut App, kind: Kind, midi: bool) {
     if kind == Kind::Return {
         s = Strip::new(Kind::Return, "Return", colour, 0);
         pos = len.saturating_sub(1);
+        fit_sends(app);
         for ch in &mut app.chans[..k] {
             ch.s.sends.push(model::DB_OFF);
         }
@@ -425,6 +426,17 @@ fn insert_strip(app: &mut App, kind: Kind, midi: bool) {
     app.touch_structure();
 }
 
+/// Gives every track and group exactly one send level per Return, before an edit of the
+/// Return list. A list from a file may be longer (`model::repair` pads only short ones): its
+/// extra levels belong to no Return, so a new Return must not pick one up and a reorder must
+/// not skip the list.
+fn fit_sends(app: &mut App) {
+    let (k, n) = (app.n_tracks(), app.n_returns());
+    for ch in &mut app.chans[..k] {
+        ch.s.sends.resize(n, model::DB_OFF);
+    }
+}
+
 fn max_id(app: &App) -> u32 {
     app.chans.iter().map(|c| c.s.id).max().unwrap_or(0)
 }
@@ -453,6 +465,7 @@ pub fn delete_strip(app: &mut App, i: usize) {
         Kind::Master => return,
         Kind::Return => {
             let j = i - k;
+            fit_sends(app);
             for ch in &mut app.chans[..k] {
                 if j < ch.s.sends.len() {
                     ch.s.sends.remove(j);
@@ -577,18 +590,25 @@ fn reorder(app: &mut App, c: usize, target: usize) {
     if !permute(app, &order) {
         return;
     }
-    if is_return {
-        for ch in &mut app.chans {
-            if ch.s.sends.len() == n_ret && n_ret > 0 {
-                let old = ch.s.sends.clone();
-                for j in 0..n_ret {
-                    ch.s.sends[j] = old[order[k + j] - k];
-                }
-            }
+    // The Returns are `order[k..k + n_ret]`: slot `j` now holds the Return of old slot
+    // `from[j] - k`.
+    if is_return && let Some(from) = order.get(k..k + n_ret) {
+        fit_sends(app);
+        for ch in &mut app.chans[..k] {
+            let old = std::mem::take(&mut ch.s.sends);
+            ch.s.sends = from
+                .iter()
+                .map(|&o| {
+                    o.checked_sub(k)
+                        .and_then(|o| old.get(o))
+                        .copied()
+                        .unwrap_or(model::DB_OFF)
+                })
+                .collect();
         }
         // Send slot `o` before the move is slot `new_slot[o]` after it.
         let mut new_slot = vec![0; n_ret];
-        for (j, &o) in order[k..k + n_ret].iter().enumerate() {
+        for (j, &o) in from.iter().enumerate() {
             if let Some(slot) = o.checked_sub(k).and_then(|x| new_slot.get_mut(x)) {
                 *slot = j;
             }
