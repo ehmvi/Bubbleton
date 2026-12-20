@@ -197,6 +197,23 @@ struct RtChain {
     prev: [f32; 2],
 }
 
+impl RtChain {
+    /// The gains the chain ramps to.
+    fn target(&self) -> [f32; 2] {
+        if self.active { self.gain_lin } else { [0.0; 2] }
+    }
+
+    /// Whether both chains hold the same device object somewhere.
+    fn shares_device(&self, o: &RtChain) -> bool {
+        self.devs.iter().filter_map(|d| d.slot.dev.as_ref()).any(|a| {
+            o.devs
+                .iter()
+                .filter_map(|d| d.slot.dev.as_ref())
+                .any(|b| Arc::ptr_eq(a, b))
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SidechainRef {
     src: usize,
@@ -517,11 +534,23 @@ impl RtStrip {
         let midi = self.midi;
         self.midi = o.midi;
         self.set_midi(midi);
-        for (a, b) in self.slots.iter_mut().zip(&o.slots) {
-            if let (RtSlot::Rack { chains: x, .. }, RtSlot::Rack { chains: y, .. }) = (a, b) {
-                for (c, p) in x.iter_mut().zip(y) {
-                    c.prev = p.prev;
+        // Slot indices shift when devices are added or moved, so a rack's ramp state goes to
+        // the rack that shares a device with it, and a chain's to the chain of that rack
+        // that shares one. A rack or chain without such a match is new (or holds no device)
+        // and starts at its own target rather than ramping from another one's gains.
+        for slot in self.slots.iter_mut() {
+            let RtSlot::Rack { chains, .. } = slot else { continue };
+            let old = o.slots.iter().find_map(|b| match b {
+                RtSlot::Rack { chains: y, .. } if chains.iter().any(|c| y.iter().any(|p| c.shares_device(p))) => {
+                    Some(y)
                 }
+                _ => None,
+            });
+            for c in chains.iter_mut() {
+                c.prev = match old.and_then(|y| y.iter().find(|p| c.shares_device(p))) {
+                    Some(p) => p.prev,
+                    None => c.target(),
+                };
             }
         }
     }
@@ -1173,6 +1202,7 @@ fn run_slots(slots: &mut [RtSlot], l: &mut [f32], r: &mut [f32], taps: &[Taps]) 
                     continue;
                 }
                 for c in chains.iter_mut() {
+                    let t = c.target();
                     let (cl, cr) = (&mut c.l[..m], &mut c.r[..m]);
                     cl.copy_from_slice(l);
                     cr.copy_from_slice(r);
@@ -1182,7 +1212,6 @@ fn run_slots(slots: &mut [RtSlot], l: &mut [f32], r: &mut [f32], taps: &[Taps]) 
                     }
                     zero_nonfinite(cl);
                     zero_nonfinite(cr);
-                    let t = if c.active { c.gain_lin } else { [0.0; 2] };
                     ramp(cl, c.prev[0], t[0]);
                     ramp(cr, c.prev[1], t[1]);
                     c.prev = t;
@@ -2914,5 +2943,48 @@ mod tests {
         let mut want: Vec<[u8; 3]> = (0..16u8).map(|c| [0xB0 | c, 64, 0]).collect();
         want.extend((0..3u8).flat_map(|c| (0..128u8).map(move |n| [0x80 | c, n, 0])));
         assert_eq!(got, want, "every held note released, each once");
+    }
+
+    #[test]
+    fn rack_ramp_state_follows_the_rack_not_its_slot_index() {
+        let r1 = Slot::Rack {
+            enabled: true,
+            chains: vec![chain(vec![gain(1.0)])],
+        };
+        let mut t = track(1);
+        t.slots = vec![r1.clone()];
+        let mut e = engine(vec![t, master(2)], 4);
+        run(&mut e, &[0.5, 0.5], 2, 4, &[]);
+        run(&mut e, &[0.5, 0.5], 2, 4, &[]);
+        let mut muted = chain(vec![gain(1.0)]);
+        muted.active = false;
+        let mut t = track(1);
+        t.slots = vec![
+            Slot::Rack {
+                enabled: true,
+                chains: vec![muted],
+            },
+            r1.clone(),
+        ];
+        e.install(Engine::build(vec![t, master(2)], SR, 4));
+        let o = run(&mut e, &[0.5, 0.5], 2, 4, &[]);
+        assert_eq!(
+            o[0],
+            vec![0.0; 4],
+            "a new rack whose only chain is off must stay silent"
+        );
+        // The moved rack keeps its own ramp state, and a new playing rack starts at its
+        // gains: no dip.
+        let mut t = track(1);
+        t.slots = vec![
+            Slot::Rack {
+                enabled: true,
+                chains: vec![chain(vec![gain(1.0)])],
+            },
+            r1,
+        ];
+        e.install(Engine::build(vec![t, master(2)], SR, 4));
+        let o = run(&mut e, &[0.5, 0.5], 2, 4, &[]);
+        assert_eq!(o[0], vec![0.5; 4]);
     }
 }
