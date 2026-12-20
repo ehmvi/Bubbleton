@@ -465,7 +465,7 @@ fn odd_but_readable_sessions() {
     let (s, _, d) = load_value("sends", &v);
     assert_eq!(s.strips[0].sends.len(), n_ret);
     assert_eq!(s.strips[0].sends[1..], vec![-70.0; n_ret - 1][..]);
-    assert_eq!(s.strips[2].sends.len(), 7);
+    assert_eq!(s.strips[2].sends, vec![0.0; n_ret]);
     assert!(!d.join("session.json.bad").exists());
     let _ = std::fs::remove_dir_all(&d);
 

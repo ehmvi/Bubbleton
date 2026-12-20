@@ -531,9 +531,11 @@ pub const SEND_MAX: f32 = 0.0;
 
 /// Repairs strip ids after a session or preset load (spec: `strip-ops`). If any id
 /// is 0 or two strips share an id, every strip gets the id `index + 1` and every group link
-/// (`parent`) is cleared. Otherwise nothing changes. Also pads short `sends` lists of tracks
-/// and groups with -70 dB up to the number of returns, and brings values from the file into
-/// the ranges the controls offer (see [`clamp_ranges`]).
+/// (`parent`) is cleared. Otherwise nothing changes. Also gives tracks and groups exactly one
+/// send per return (short lists are padded with -70 dB, the surplus of long ones is dropped:
+/// the UI keeps one send per return, and a stale surplus level would be inherited by the next
+/// return inserted), empties the `sends` of returns and the master, and brings values from
+/// the file into the ranges the controls offer (see [`clamp_ranges`]).
 ///
 /// Returns true when the ids were renumbered: MIDI maps stored with these strips name strip
 /// ids, so the caller drops them (they would point at whichever strip now has each id).
@@ -551,9 +553,12 @@ pub fn repair(strips: &mut [Strip]) -> bool {
     }
     let returns = strips.iter().filter(|s| s.kind == Kind::Return).count();
     for s in strips.iter_mut() {
-        if matches!(s.kind, Kind::Track | Kind::Group) && s.sends.len() < returns {
-            s.sends.resize(returns, DB_OFF);
-        }
+        let n = if matches!(s.kind, Kind::Track | Kind::Group) {
+            returns
+        } else {
+            0
+        };
+        s.sends.resize(n, DB_OFF);
     }
     renumber
 }
@@ -759,7 +764,7 @@ mod tests {
 
     #[test]
     fn repair_ids_parents_and_sends() {
-        // Duplicate id: renumbered 1..n, every parent cleared, short sends padded, long kept.
+        // Duplicate id: renumbered 1..n, every parent cleared, short sends padded, long trimmed.
         let mut g = Strip::new(Kind::Group, "G", 0, 2);
         g.id = 7;
         let mut t = Strip::new(Kind::Track, "T", 0, 0);
@@ -784,7 +789,7 @@ mod tests {
         assert_eq!(v.iter().map(|s| s.id).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5, 6]);
         assert!(v.iter().all(|s| s.parent == 0));
         assert_eq!(v[1].sends, vec![-3.0, -70.0]);
-        assert_eq!(v[2].sends, vec![-1.0, -2.0, -3.0]);
+        assert_eq!(v[2].sends, vec![-1.0, -2.0]);
         assert!(v[3].sends.is_empty());
         // Unique ids: nothing renumbered, links kept (even a link to a strip that is no group).
         let mut w = v.clone();
@@ -792,6 +797,25 @@ mod tests {
         w[1].parent = 99;
         repair(&mut w);
         assert_eq!((w[1].parent, w[2].parent), (99, 1));
+    }
+
+    #[test]
+    fn repair_leaves_one_send_per_return() {
+        let mut v = Session::default().strips;
+        repair(&mut v);
+        let valid = v.clone();
+        v[0].sends = vec![-1.0, -2.0, -6.0, 0.0];
+        v[2].sends = vec![-6.0];
+        v[4].sends = vec![-6.0, -6.0];
+        assert!(!repair(&mut v));
+        assert_eq!(v[0].sends, vec![-1.0, -2.0]);
+        assert!(v[2].sends.is_empty() && v[4].sends.is_empty());
+        let once = v.clone();
+        repair(&mut v);
+        assert_eq!(v, once, "idempotent");
+        let mut w = valid.clone();
+        repair(&mut w);
+        assert_eq!(w, valid, "a valid session is left alone");
     }
 
     #[test]
