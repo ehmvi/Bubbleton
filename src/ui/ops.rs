@@ -89,6 +89,16 @@ pub fn exec(app: &mut App, cmd: Cmd) {
     if app.browser.is_some() && strip_ids(app) != ids_before {
         app.browser = None;
     }
+    // The inline rename names its strip by index too: when that index now names another strip
+    // (after an insert, duplicate, group, ungroup, delete or move), the rename ends, so its
+    // text is never committed to another strip.
+    if app
+        .rename
+        .as_ref()
+        .is_some_and(|r| ids_before.get(r.0) != app.chans.get(r.0).map(|c| &c.s.id))
+    {
+        app.rename = None;
+    }
     fix_refs(app);
 }
 
@@ -372,6 +382,10 @@ pub fn select(app: &mut App, i: usize, shift: bool, ctrl: bool) {
 }
 
 fn commit_rename(app: &mut App, i: usize) {
+    // A commit for another strip than the one being renamed is stale.
+    if app.rename.as_ref().is_none_or(|r| r.0 != i) {
+        return;
+    }
     let Some((_, buf)) = app.rename.take() else { return };
     let t = buf.trim();
     if let Some(ch) = app.chans.get_mut(i)
@@ -505,10 +519,6 @@ pub fn delete_strip(app: &mut App, i: usize) {
     app.cur = cur.min(app.chans.len().saturating_sub(1));
     app.sel = vec![app.cur];
     app.devsel = None;
-    // A choice: an inline rename of a removed or shifted strip is cancelled.
-    if app.rename.as_ref().is_some_and(|r| r.0 >= i) {
-        app.rename = None;
-    }
     app.touch_structure();
 }
 
@@ -1326,15 +1336,12 @@ fn removed_index(j: usize, i: usize) -> Option<usize> {
     }
 }
 
-/// Drops references that no longer name anything (device selection, rename).
+/// Drops a device selection that no longer names a device.
 fn fix_refs(app: &mut App) {
     if let Some(d) = app.devsel
         && !dev_exists(app, d)
     {
         app.devsel = None;
-    }
-    if app.rename.as_ref().is_some_and(|r| r.0 >= app.chans.len()) {
-        app.rename = None;
     }
 }
 

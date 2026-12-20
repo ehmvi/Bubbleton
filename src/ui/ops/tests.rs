@@ -1670,3 +1670,44 @@ fn armed_control_of_an_ungrouped_group_is_dropped() {
     exec(&mut app, Cmd::UngroupStrip(0));
     assert_eq!(app.armed, None, "id 7 goes to a later new strip");
 }
+
+#[test]
+fn inline_rename_keeps_naming_its_strip() {
+    let mut app = abc();
+    app.rename = Some((2, "Renamed".to_string()));
+    app.cur = 0;
+    app.sel = vec![0];
+    act(&mut app, Action::InsertAudio);
+    assert!(app.rename.as_ref().is_none_or(|r| app.chans[r.0].s.name == "C"));
+    exec(&mut app, Cmd::CommitRename(2));
+    assert_eq!(app.chans[2].s.name, "B");
+}
+
+#[test]
+fn inline_rename_ends_when_any_strip_op_shifts_its_strip() {
+    let ops: [fn(&mut App); 4] = [
+        |app| act(app, Action::Duplicate),
+        |app| act(app, Action::Group),
+        |app| exec(app, Cmd::UngroupStrip(0)),
+        |app| exec(app, Cmd::DragDrop(4, 0.0)),
+    ];
+    for (n, op) in ops.iter().enumerate() {
+        let mut app = nested();
+        app.rename = Some((4, "Renamed".to_string()));
+        app.sel = vec![0];
+        op(&mut app);
+        assert!(
+            app.rename.as_ref().is_none_or(|r| app.chans[r.0].s.name == "T"),
+            "op {n}"
+        );
+        exec(&mut app, Cmd::CommitRename(4));
+        assert!(!names(&app).contains(&"Renamed"), "op {n}: {:?}", names(&app));
+    }
+    // A rename that no shift touches goes on.
+    let mut app = abc();
+    app.rename = Some((0, "Renamed".to_string()));
+    app.cur = 2;
+    act(&mut app, Action::InsertAudio);
+    exec(&mut app, Cmd::CommitRename(0));
+    assert_eq!(app.chans[0].s.name, "Renamed");
+}
