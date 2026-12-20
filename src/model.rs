@@ -600,6 +600,17 @@ fn gain(db: f32, max: f32) -> f32 {
     }
 }
 
+/// Brings the ranges of MIDI maps read from a file to those the UI creates: `min` and `max`
+/// in 0..=1 (a non-finite value takes the field's default, 0 or 1). Beyond that range a
+/// mapped fader would reach gains no control offers.
+pub fn clamp_maps(maps: &mut [Map]) {
+    let unit = |v: f32, default: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { default };
+    for m in maps {
+        m.min = unit(m.min, 0.0);
+        m.max = unit(m.max, 1.0);
+    }
+}
+
 /// A pan in -1..=1.
 fn pan(p: f32) -> f32 {
     if p.is_nan() { 0.0 } else { p.clamp(-1.0, 1.0) }
@@ -851,6 +862,28 @@ mod tests {
         v[0].vol = -1e30;
         repair(&mut v);
         assert_eq!(v[0].vol, -1e30);
+    }
+
+    #[test]
+    fn map_ranges_are_clamped_to_unit() {
+        let map = |min, max| Map {
+            msg: [0xB0, 7],
+            target: Target::Vol(1),
+            min,
+            max,
+        };
+        let (inf, nan) = (f32::INFINITY, f32::NAN);
+        let mut v = vec![
+            map(-0.5, 100.0),
+            map(-inf, inf),
+            map(nan, nan),
+            map(inf, -inf),
+            map(0.75, 0.25),
+        ];
+        clamp_maps(&mut v);
+        let got: Vec<_> = v.iter().map(|m| (m.min, m.max)).collect();
+        // In-range values, an inverted range included, are kept as they are.
+        assert_eq!(got, vec![(0.0, 1.0), (0.0, 1.0), (0.0, 1.0), (0.0, 1.0), (0.75, 0.25)]);
     }
 
     #[test]

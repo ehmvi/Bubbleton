@@ -647,3 +647,48 @@ fn out_of_range_floats_survive_a_save_and_reload() {
     assert!(!bad, "the saved session could not be read back");
     assert_eq!(again.preset, "Keep");
 }
+
+#[test]
+fn map_ranges_from_files_are_clamped() {
+    let mut s = Session::default();
+    model::repair(&mut s.strips);
+    s.maps = vec![
+        Map {
+            msg: [0xB0, 7],
+            target: Target::Vol(1),
+            min: 0.0,
+            max: 1.0,
+        },
+        Map {
+            msg: [0xB0, 10],
+            target: Target::Pan(1),
+            min: 0.0,
+            max: 1.0,
+        },
+    ];
+    let mut v = serde_json::to_value(&s).unwrap();
+    v["maps"][0]["max"] = serde_json::json!(100.0);
+    v["maps"][1]["min"] = serde_json::json!(-1e39);
+    v["maps"][1]["max"] = serde_json::json!(1e39);
+    let (s, _, d) = load_value("map-ranges", &v);
+    let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(s.maps.len(), 2);
+    let mut strip = s.strips[0].clone();
+    bubbleton::midi::apply_to_strip(&mut strip, &s.maps[0], 0xB0, 127);
+    assert!(strip.vol <= model::VOL_MAX, "vol {} dB", strip.vol);
+    bubbleton::midi::apply_to_strip(&mut strip, &s.maps[1], 0xB0, 64);
+    assert!((-1.0..=1.0).contains(&strip.pan), "pan {}", strip.pan);
+
+    // Presets carry maps too.
+    let p = serde_json::json!({"strips": v["strips"].clone(), "maps": v["maps"].clone()});
+    let d = tmp_dir("preset-map-ranges");
+    let f = d.join("p.json");
+    std::fs::write(&f, serde_json::to_vec(&p).unwrap()).unwrap();
+    let p = persist::load_preset(&f).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(p.maps, s.maps);
+    assert_eq!(
+        (p.maps[0].min, p.maps[0].max, p.maps[1].min, p.maps[1].max),
+        (0.0, 1.0, 0.0, 1.0)
+    );
+}

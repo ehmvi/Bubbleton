@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 /// Reads `session.json`. Returns `(session, existed)`: a missing or unreadable file gives the
 /// default session, and `existed` says whether the file was there (used for "What's new").
-/// The strips are passed through `model::repair`.
+/// The strips are passed through `model::repair` and the maps through `model::clamp_maps`.
 pub fn load_session() -> (Session, bool) {
     load_session_from(&paths::session_file())
 }
@@ -48,6 +48,7 @@ pub fn load_session_from(path: &Path) -> (Session, bool) {
     if model::repair(&mut s.strips) && own_strips {
         s.maps.clear();
     }
+    model::clamp_maps(&mut s.maps);
     (s, existed)
 }
 
@@ -160,7 +161,8 @@ pub fn save_preset_in(dir: &Path, name: &str, p: &Preset) -> std::io::Result<()>
 
 /// Reads and checks a preset file. Errors, as shown in the status line:
 /// "Could not load preset: {io or serde error}" or "Not a valid Bubbleton preset" (layout check
-/// `model::valid_layout`). On success the strips are passed through `model::repair`.
+/// `model::valid_layout`). On success the strips are passed through `model::repair` and the
+/// maps through `model::clamp_maps`.
 pub fn load_preset(path: &Path) -> Result<Preset, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("Could not load preset: {e}"))?;
     let mut p: Preset = serde_json::from_slice(&bytes).map_err(|e| format!("Could not load preset: {e}"))?;
@@ -170,6 +172,7 @@ pub fn load_preset(path: &Path) -> Result<Preset, String> {
     if model::repair(&mut p.strips) {
         p.maps.clear();
     }
+    model::clamp_maps(&mut p.maps);
     Ok(p)
 }
 
