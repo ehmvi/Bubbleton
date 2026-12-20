@@ -1476,16 +1476,19 @@ fn repair_reports_renumbered_ids() {
     assert!(!crate::model::repair(&mut s));
 }
 
-/// A Return whose `parent` names a group: the loader keeps such a file, so it reaches the ops.
+/// A Return whose `parent` names a group. `model::repair` clears such a link when a file is
+/// loaded, so it is set here afterwards: the ops stay safe with one in memory.
 fn return_in_a_group() -> App {
-    mk(vec![
+    let mut app = mk(vec![
         st(Kind::Track, "T", 1, 0),
         st(Kind::Group, "G", 2, 0),
         st(Kind::Track, "x", 3, 2),
-        st(Kind::Return, "R", 4, 2),
+        st(Kind::Return, "R", 4, 0),
         st(Kind::Return, "R2", 5, 0),
         st(Kind::Master, "M", 6, 0),
-    ])
+    ]);
+    app.chans[3].s.parent = 2;
+    app
 }
 
 #[test]
@@ -1519,12 +1522,14 @@ fn return_move_after_duplicating_a_group_that_holds_a_return_does_not_panic() {
     let mut app = mk(vec![
         st(Kind::Group, "G", 1, 0),
         st(Kind::Track, "x", 2, 1),
-        st(Kind::Return, "R1", 3, 1),
+        st(Kind::Return, "R1", 3, 0),
         st(Kind::Return, "R2", 4, 0),
         st(Kind::Return, "R3", 5, 0),
         st(Kind::Return, "R4", 6, 0),
         st(Kind::Master, "M", 7, 0),
     ]);
+    // As in `return_in_a_group`: the stale link is set past `model::repair`.
+    app.chans[2].s.parent = 1;
     assert!(crate::model::valid_layout(
         &app.chans.iter().map(|c| c.s.clone()).collect::<Vec<_>>()
     ));
