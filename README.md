@@ -68,17 +68,13 @@ tar -xzf bubbleton-0.1.0-x86_64-linux.tar.gz -C ~/.local --strip-components=1
 
 ## What you can do
 
-- **Mix in real time** — Audio tracks, MIDI instrument tracks, groups, and return buses with faders, pan, sends (compact boxes or expanded rotary knobs), solo, mute, peak meters, and LUFS loudness readouts.
-- **Host your VST3 & VST2 plugins** — Load native plugins, open their editor windows, fold tiles with a double-click, and group chains into parallel **Audio Effect Racks**. Drag plugins freely in and out of racks, or save racks as `.bubbletonrack` files to reuse and share.
-- **Built-in studio tools**
-  - **Adaptive Gate** — Click *Learn Noise* while silent for 3 seconds to strip hum, buzz, and whine with zero latency and gate the rest.
-  - **Strobe Tuner** — Fast guitar/instrument strobe tuner right in the device strip.
-  - **IR Loader & IR Capture** — Load cabinet/reverb WAV impulse responses or capture your own from any plugin.
-  - **Limiter & Utility** — Clean ceiling limiting, gain, balance, phase invert, and mono/stereo control.
-- **Sidechain anything** — Duck music with your voice or key Adaptive Gate from a clean track input or any other track, group, or return.
-- **Low memory footprint** — Switching off a track, rack, or plugin automatically unloads its plugins from RAM and restores them when you switch it back on.
-- **MIDI controllers** — Turn on **MIDI Map Mode** (`Ctrl+M`), click any blue control, and move a knob, fader, or button on your controller.
-- **Themes & presets** — Pick **Classic Dark**, **Classic Light**, **Cool Dark**, or **Warm Dark** in Preferences, or drop any theme `.json` file onto the window.
+- Mix audio, MIDI instruments, groups, and return buses with sends, solo/mute, and peak/LUFS meters.
+- Load VST3 and VST2 plugins with their native editors, and build parallel Audio Effect Racks you can save as `.bubbletonrack` files.
+- Use built-in Adaptive Gate (with noise learning), Strobe Tuner, WAV IR Loader & Capture, Limiter, and Utility devices.
+- Sidechain from any track, group, return, or clean input.
+- Turn off a track, rack, or plugin to unload it from RAM until you turn it back on.
+- Map hardware MIDI controllers with `Ctrl+M`.
+- Switch between built-in dark and light themes, or drop in a custom `.json` theme.
 
 ---
 
