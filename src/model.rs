@@ -623,9 +623,24 @@ pub fn is_windows_path(p: &str) -> bool {
     p.contains('\\') || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
 }
 
-/// The id a new strip gets: highest id in use + 1.
+/// The id a new strip gets: highest id in use + 1, never 0. A file may hold the id
+/// `u32::MAX` (repair keeps any unique non-zero id); then the smallest id not in use is taken.
 pub fn next_id(strips: &[Strip]) -> u32 {
-    strips.iter().map(|s| s.id).max().unwrap_or(0) + 1
+    let max = strips.iter().map(|s| s.id).max().unwrap_or(0);
+    if let Some(id) = max.checked_add(1) {
+        return id;
+    }
+    // Among 1..=len + 1 one id is free (pigeonhole), so a bitmap of that size finds it.
+    let mut used = vec![false; strips.len() + 2];
+    for s in strips {
+        if let Some(u) = usize::try_from(s.id).ok().and_then(|i| used.get_mut(i)) {
+            *u = true;
+        }
+    }
+    (1..used.len())
+        .find(|&i| !used[i])
+        .and_then(|i| u32::try_from(i).ok())
+        .unwrap_or(1)
 }
 
 /// Checks the strip order a preset or session must have: tracks and groups, then returns,
@@ -904,5 +919,33 @@ mod tests {
         );
         assert_eq!(serde_json::to_string(&Target::Send(3, 1)).unwrap(), r#"{"Send":[3,1]}"#);
         assert_eq!(serde_json::to_string(&Input::None).unwrap(), r#""None""#);
+    }
+
+    #[test]
+    fn next_id_after_the_largest_id_is_fresh() {
+        let mut m = Strip::new(Kind::Master, "M", 0, 0);
+        m.id = u32::MAX;
+        let mut v = vec![m];
+        assert!(!repair(&mut v), "a unique non-zero id is kept");
+        let id = std::panic::catch_unwind(|| next_id(&v));
+        assert!(matches!(id, Ok(n) if n != 0 && n != u32::MAX), "{id:?}");
+    }
+
+    #[test]
+    fn next_id_fills_a_gap_when_the_largest_is_taken() {
+        let with = |ids: &[u32]| {
+            ids.iter()
+                .map(|&id| {
+                    let mut s = Strip::new(Kind::Track, "T", 0, 0);
+                    s.id = id;
+                    s
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(next_id(&[]), 1);
+        assert_eq!(next_id(&with(&[1, 2, 5])), 6);
+        assert_eq!(next_id(&with(&[u32::MAX])), 1);
+        assert_eq!(next_id(&with(&[2, u32::MAX, 1, 4])), 3);
+        assert_eq!(next_id(&with(&[3, 1, u32::MAX, 2])), 4);
     }
 }
