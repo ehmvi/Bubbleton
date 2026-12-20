@@ -451,21 +451,17 @@ fn fit_sends(app: &mut App) {
     }
 }
 
-/// `n` ids for new strips, every one non-zero, not in use and not retired (removed since the
-/// last engine rebuild, so that no new strip inherits a removed one's maps, sidechain sources
-/// or engine state). Counts up from the highest id taken, then fills gaps from 1, so an id
-/// near `u32::MAX` in a file cannot overflow. Fewer than `n` only when nearly every id is
-/// taken.
+/// `n` ids for new strips ([`model::fresh_ids`]), none in use and none retired (removed since
+/// the last engine rebuild, so that no new strip inherits a removed one's maps, sidechain
+/// sources or engine state).
 fn fresh_ids(app: &App, n: usize) -> Vec<u32> {
-    let taken: std::collections::HashSet<u32> = app
+    let taken = app
         .chans
         .iter()
         .map(|c| c.s.id)
         .chain(app.core.retired.iter().copied())
         .collect();
-    let top = taken.iter().copied().max().unwrap_or(0);
-    let above = top.checked_add(1).into_iter().flat_map(|a| a..=u32::MAX);
-    above.chain(1..=top).filter(|id| !taken.contains(id)).take(n).collect()
+    model::fresh_ids(&taken, n)
 }
 
 // ---- delete (strip-ops 2.2) ------------------------------------------------------------------

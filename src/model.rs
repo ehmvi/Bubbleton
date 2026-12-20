@@ -651,24 +651,14 @@ pub fn is_windows_path(p: &str) -> bool {
     p.contains('\\') || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
 }
 
-/// The id a new strip gets: highest id in use + 1, never 0. A file may hold the id
-/// `u32::MAX` (repair keeps any unique non-zero id); then the smallest id not in use is taken.
-pub fn next_id(strips: &[Strip]) -> u32 {
-    let max = strips.iter().map(|s| s.id).max().unwrap_or(0);
-    if let Some(id) = max.checked_add(1) {
-        return id;
-    }
-    // Among 1..=len + 1 one id is free (pigeonhole), so a bitmap of that size finds it.
-    let mut used = vec![false; strips.len() + 2];
-    for s in strips {
-        if let Some(u) = usize::try_from(s.id).ok().and_then(|i| used.get_mut(i)) {
-            *u = true;
-        }
-    }
-    (1..used.len())
-        .find(|&i| !used[i])
-        .and_then(|i| u32::try_from(i).ok())
-        .unwrap_or(1)
+/// `n` ids for new strips: every one non-zero and not in `taken`. Counts up from the highest
+/// id taken, then fills the gaps from 1: a file may hold the id `u32::MAX` (repair keeps any
+/// unique non-zero id), and highest + 1 would overflow. Fewer than `n` only when nearly
+/// every id is taken.
+pub fn fresh_ids(taken: &std::collections::HashSet<u32>, n: usize) -> Vec<u32> {
+    let top = taken.iter().copied().max().unwrap_or(0);
+    let above = top.checked_add(1).into_iter().flat_map(|a| a..=u32::MAX);
+    above.chain(1..=top).filter(|id| !taken.contains(id)).take(n).collect()
 }
 
 /// Checks the strip order a preset or session must have: tracks and groups, then returns,
@@ -995,30 +985,24 @@ mod tests {
     }
 
     #[test]
-    fn next_id_after_the_largest_id_is_fresh() {
+    fn new_id_after_the_largest_id_is_fresh() {
         let mut m = Strip::new(Kind::Master, "M", 0, 0);
         m.id = u32::MAX;
         let mut v = vec![m];
         assert!(!repair(&mut v), "a unique non-zero id is kept");
-        let id = std::panic::catch_unwind(|| next_id(&v));
-        assert!(matches!(id, Ok(n) if n != 0 && n != u32::MAX), "{id:?}");
+        let taken = v.iter().map(|s| s.id).collect();
+        let id = std::panic::catch_unwind(|| fresh_ids(&taken, 1));
+        assert!(matches!(id.as_deref(), Ok(&[n]) if n != 0 && n != u32::MAX), "{id:?}");
     }
 
     #[test]
-    fn next_id_fills_a_gap_when_the_largest_is_taken() {
-        let with = |ids: &[u32]| {
-            ids.iter()
-                .map(|&id| {
-                    let mut s = Strip::new(Kind::Track, "T", 0, 0);
-                    s.id = id;
-                    s
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(next_id(&[]), 1);
-        assert_eq!(next_id(&with(&[1, 2, 5])), 6);
-        assert_eq!(next_id(&with(&[u32::MAX])), 1);
-        assert_eq!(next_id(&with(&[2, u32::MAX, 1, 4])), 3);
-        assert_eq!(next_id(&with(&[3, 1, u32::MAX, 2])), 4);
+    fn fresh_ids_fill_gaps_when_the_largest_is_taken() {
+        let fresh = |ids: &[u32], n| fresh_ids(&ids.iter().copied().collect(), n);
+        assert_eq!(fresh(&[], 1), [1]);
+        assert_eq!(fresh(&[1, 2, 5], 2), [6, 7]);
+        assert_eq!(fresh(&[u32::MAX], 1), [1]);
+        assert_eq!(fresh(&[2, u32::MAX, 1, 4], 3), [3, 5, 6]);
+        assert_eq!(fresh(&[3, 1, u32::MAX - 1, 2], 3), [u32::MAX, 4, 5]);
+        assert_eq!(fresh(&[7], 0), [0u32; 0]);
     }
 }
