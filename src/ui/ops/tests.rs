@@ -1728,3 +1728,100 @@ fn selection_inside_the_rack_right_after_a_deleted_device_follows_it() {
     exec(&mut app, Cmd::DeleteDev(top(0, 0)));
     assert_eq!(app.devsel, None);
 }
+
+#[test]
+fn save_rack_dialog_never_names_another_rack() {
+    let mut app = racks();
+    exec(&mut app, Cmd::OpenSaveRack(0, 1));
+    exec(&mut app, Cmd::DeleteDev(top(0, 0)));
+    if let Some(d) = app.dialog_ui.save_rack.as_ref() {
+        let inner = desc_at(
+            &app,
+            DevLoc {
+                strip: d.strip,
+                dev: d.dev,
+                chain: Some((0, 0)),
+            },
+        )
+        .map(|p| p.name.as_str());
+        assert_eq!(inner, Some("in1"), "Save would rename and write another rack");
+    }
+}
+
+/// The rack the Save Rack dialog names, by the name of its first inner device.
+fn save_rack_target(app: &App) -> Option<(usize, &str)> {
+    let d = app.dialog_ui.save_rack.as_ref()?;
+    let inner = desc_at(
+        app,
+        DevLoc {
+            strip: d.strip,
+            dev: d.dev,
+            chain: Some((0, 0)),
+        },
+    )?;
+    Some((d.strip, inner.name.as_str()))
+}
+
+#[test]
+fn save_rack_dialog_follows_its_rack_and_closes_with_it() {
+    let mut app = racks();
+    exec(&mut app, Cmd::OpenSaveRack(0, 2));
+    exec(&mut app, Cmd::MoveDev(top(0, 2), -2));
+    assert_eq!(save_rack_target(&app), Some((0, "in2")));
+    exec(&mut app, Cmd::DuplicateDev(top(0, 1)));
+    exec(
+        &mut app,
+        Cmd::MoveDevTo {
+            from: top(0, 3),
+            to: top(0, 0),
+        },
+    );
+    assert_eq!(save_rack_target(&app), Some((0, "in2")));
+    // Strip operations move it with its strip.
+    app.cur = 0;
+    app.devsel = None;
+    exec(&mut app, Cmd::Action(Action::Move, 2));
+    assert_eq!(names(&app)[..3], ["B", "C", "A"]);
+    assert_eq!(save_rack_target(&app), Some((2, "in2")));
+    app.sel = vec![0];
+    act(&mut app, Action::Group);
+    assert_eq!(save_rack_target(&app), Some((3, "in2")));
+    exec(&mut app, Cmd::UngroupStrip(0));
+    exec(&mut app, Cmd::DeleteStrip(0));
+    assert_eq!(save_rack_target(&app), Some((1, "in2")));
+    // Moving its only device out of the rack removes the rack: the dialog closes.
+    let at = app.dialog_ui.save_rack.as_ref().unwrap().dev;
+    exec(
+        &mut app,
+        Cmd::MoveDevTo {
+            from: DevLoc {
+                strip: 1,
+                dev: at,
+                chain: Some((0, 0)),
+            },
+            to: top(1, 0),
+        },
+    );
+    assert!(app.dialog_ui.save_rack.is_none());
+    // So does deleting the rack, or its strip.
+    exec(&mut app, Cmd::OpenSaveRack(1, 1));
+    exec(&mut app, Cmd::DeleteDev(top(1, 1)));
+    assert!(app.dialog_ui.save_rack.is_none());
+    exec(&mut app, Cmd::OpenSaveRack(1, 3));
+    assert!(app.dialog_ui.save_rack.is_some());
+    exec(&mut app, Cmd::DeleteStrip(1));
+    assert!(app.dialog_ui.save_rack.is_none());
+}
+
+#[test]
+fn racks_keep_their_shown_chain_when_devices_move() {
+    let mut app = racks();
+    let id = app.chans[0].s.id;
+    app.dev_ui.chain_sel.insert((id, 2), 1);
+    exec(&mut app, Cmd::DeleteDev(top(0, 0)));
+    assert_eq!(app.dev_ui.chain_sel.get(&(id, 1)), Some(&1));
+    exec(&mut app, Cmd::MoveDev(top(0, 1), 1));
+    assert_eq!(app.dev_ui.chain_sel.get(&(id, 2)), Some(&1));
+    exec(&mut app, Cmd::DeleteDev(top(0, 2)));
+    assert!(app.dev_ui.chain_sel.is_empty());
+}

@@ -827,6 +827,9 @@ impl App {
         self.armed = None;
         // Choice: an open browser would target a strip of the old list.
         self.browser = None;
+        // The Save Rack dialog names a rack of the old list, perhaps by a strip index and id
+        // the preset reuses.
+        self.dialog_ui.save_rack = None;
         self.sess.preset = name.to_string();
         self.touch_structure();
         self.request_load(LoadWhy::Preset(name.to_string()));
@@ -1973,6 +1976,8 @@ mod tests {
         app.cur = 3;
         app.armed = Some(Target::Vol(1));
         app.sess.preset.clear();
+        app.chans[0].s.plugins.push(PluginDesc::rack());
+        super::super::dialogs::open_save_rack(&mut app, 0, 0, "Rack".into());
         app.load_preset("Live Set");
         assert_eq!(app.chans[0].s.name, "Voice");
         assert_eq!(app.chans[0].s.vol, -3.0);
@@ -1981,6 +1986,7 @@ mod tests {
         assert_eq!(app.cur, 0);
         assert_eq!(app.armed, None);
         assert_eq!(app.sess.preset, "Live Set");
+        assert!(app.dialog_ui.save_rack.is_none());
         assert!(app.loading);
         // The loader waits for the second tick; the default session has no plugins.
         app.last_save = Instant::now();

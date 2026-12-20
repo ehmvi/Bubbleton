@@ -99,6 +99,17 @@ pub fn exec(app: &mut App, cmd: Cmd) {
     {
         app.rename = None;
     }
+    // The Save Rack dialog names its strip by index as well: it follows its strip by id
+    // through every strip operation, and closes when the strip is gone.
+    if let Some(d) = &mut app.dialog_ui.save_rack {
+        match ids_before
+            .get(d.strip)
+            .and_then(|id| app.chans.iter().position(|c| c.s.id == *id))
+        {
+            Some(i) => d.strip = i,
+            None => app.dialog_ui.save_rack = None,
+        }
+    }
     fix_refs(app);
 }
 
@@ -911,7 +922,7 @@ fn delete_dev(app: &mut App, loc: DevLoc) {
     descs.remove(i);
     live.remove(i);
     if chain.is_none() {
-        remap_devon(app, loc.strip, |j| removed_index(j, i));
+        top_devs_moved(app, loc.strip, |j| removed_index(j, i));
         shift_rack_devsel(app, loc.strip, |j| removed_index(j, i));
     }
     close_browser_after_dev_edit(app, loc.strip, chain, None);
@@ -947,7 +958,7 @@ fn move_dev(app: &mut App, loc: DevLoc, delta: i32) {
     move_item(descs, old, new);
     live.move_item(old, new);
     if chain.is_none() {
-        remap_devon(app, loc.strip, |j| Some(moved_index(j, old, new)));
+        top_devs_moved(app, loc.strip, |j| Some(moved_index(j, old, new)));
         shift_rack_devsel(app, loc.strip, |j| Some(moved_index(j, old, new)));
     }
     close_browser_after_dev_edit(app, loc.strip, chain, None);
@@ -996,7 +1007,7 @@ fn move_dev_to(app: &mut App, from: DevLoc, mut to: DevLoc) {
             *index = new;
         } else {
             to.dev = new;
-            remap_devon(app, strip, |j| Some(moved_index(j, old, new)));
+            top_devs_moved(app, strip, |j| Some(moved_index(j, old, new)));
         }
     } else {
         let desc = descs.remove(old);
@@ -1014,9 +1025,9 @@ fn move_dev_to(app: &mut App, from: DevLoc, mut to: DevLoc) {
                 app.missing_plugins.insert(desc.path.clone());
             }
             to.dev -= usize::from(old < to.dev);
-            remap_devon(app, strip, |j| removed_index(j, old));
+            top_devs_moved(app, strip, |j| removed_index(j, old));
         } else if target.is_none() {
-            remap_devon(app, strip, |j| Some(j + usize::from(j >= new)));
+            top_devs_moved(app, strip, |j| Some(j + usize::from(j >= new)));
         }
         let Some((dest, mut dest_live)) = list_mut(app, strip, split(to).0) else {
             return;
@@ -1037,7 +1048,7 @@ fn move_dev_to(app: &mut App, from: DevLoc, mut to: DevLoc) {
                 ch.live.remove(rack);
             }
             ch.s.plugins.remove(rack);
-            remap_devon(app, strip, |j| removed_index(j, rack));
+            top_devs_moved(app, strip, |j| removed_index(j, rack));
             to.dev -= usize::from(rack < to.dev);
             close_browser_after_dev_edit(app, strip, None, None);
         }
@@ -1089,7 +1100,7 @@ fn duplicate_dev(app: &mut App, loc: DevLoc) {
         ll.insert(i + 1, l);
     }
     if chain.is_none() {
-        remap_devon(app, loc.strip, |j| Some(if j > i { j + 1 } else { j }));
+        top_devs_moved(app, loc.strip, |j| Some(if j > i { j + 1 } else { j }));
         shift_rack_devsel(app, loc.strip, |j| Some(if j > i { j + 1 } else { j }));
     }
     close_browser_after_dev_edit(app, loc.strip, chain, None);
@@ -1128,7 +1139,7 @@ fn group_into_rack(app: &mut App, loc: DevLoc) {
         ch.live[loc.dev] = Live::Rack(vec![vec![inner]]);
     }
     // The device is now inside the rack, where it cannot be a `DevOn` target.
-    remap_devon(app, loc.strip, |j| (j != loc.dev).then_some(j));
+    top_devs_moved(app, loc.strip, |j| (j != loc.dev).then_some(j));
     // The selected device keeps its selection inside the new rack (a choice).
     if app.devsel == Some(loc) {
         app.devsel = Some(DevLoc {
@@ -1291,6 +1302,26 @@ fn remap_targets(app: &mut App, f: impl Fn(Target) -> Option<Target>) {
     }
 }
 
+/// After an edit of the top-level device list of `strip`, everything that names one of its
+/// devices by index follows that device: `f(old index)` gives the new index, `None` when the
+/// device is no longer a top-level device. That is the `DevOn` maps, the Save Rack dialog
+/// (closed when its rack is gone, so Save never writes another rack) and the chain shown in
+/// each rack.
+fn top_devs_moved(app: &mut App, strip: usize, f: impl Fn(usize) -> Option<usize>) {
+    if let Some(d) = &mut app.dialog_ui.save_rack
+        && d.strip == strip
+    {
+        match f(d.dev) {
+            Some(n) => d.dev = n,
+            None => app.dialog_ui.save_rack = None,
+        }
+    }
+    if let Some(id) = app.chans.get(strip).map(|c| c.s.id) {
+        app.dev_ui.remap_racks(id, &f);
+    }
+    remap_devon(app, strip, f);
+}
+
 /// `DevOn` maps of strip `strip` follow its top-level devices: `f(old index)` gives the new
 /// index, `None` when the device is no longer a top-level device.
 fn remap_devon(app: &mut App, strip: usize, f: impl Fn(usize) -> Option<usize>) {
@@ -1334,12 +1365,22 @@ fn removed_index(j: usize, i: usize) -> Option<usize> {
     }
 }
 
-/// Drops a device selection that no longer names a device.
+/// Drops a device selection that no longer names a device, and closes a Save Rack dialog
+/// that no longer names a rack.
 fn fix_refs(app: &mut App) {
     if let Some(d) = app.devsel
         && !dev_exists(app, d)
     {
         app.devsel = None;
+    }
+    if let Some(d) = &app.dialog_ui.save_rack
+        && !app
+            .chans
+            .get(d.strip)
+            .and_then(|c| c.s.plugins.get(d.dev))
+            .is_some_and(|p| p.is_rack())
+    {
+        app.dialog_ui.save_rack = None;
     }
 }
 
