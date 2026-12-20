@@ -10,14 +10,14 @@ use crate::dsp::gain::{FADER_UNITY, fader_db};
 use crate::engine::EngineHandle;
 use crate::model::{DB_OFF, Kind, Map, Strip, Target};
 use parking_lot::{Mutex, RwLock};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::Thread;
 use std::time::Duration;
 
 pub struct Shared {
-    /// Copy of `Session::maps` for the audio and MIDI threads. The UI replaces it whenever its
-    /// list differs.
+    /// Copy of `Session::maps` for the MIDI thread. The UI replaces it, through
+    /// [`Shared::set_maps`] only, whenever its list differs.
     pub maps: RwLock<Vec<Map>>,
     /// True while MIDI Map Mode is on: the mapping thread then applies nothing.
     pub map_mode: AtomicBool,
@@ -33,10 +33,18 @@ pub struct Shared {
     rx: Mutex<Option<rtrb::Consumer<[u8; 3]>>>,
     /// The mapping thread, once it runs, for the audio thread to unpark.
     waker: OnceLock<Thread>,
+    /// One bit per CC key (channel * 128 + controller), set while a mapping has that key: what
+    /// the audio thread reads instead of `maps`. Even a `try_read` of a `parking_lot::RwLock`
+    /// is not enough there: dropping its guard while a writer is parked takes the parking
+    /// lot's bucket lock to wake that writer.
+    cc_mapped: [AtomicU64; CC_WORDS],
 }
 
 /// Messages the ring to the mapping thread holds.
 const RING_CAP: usize = 1024;
+
+/// Words of `Shared::cc_mapped`: 16 channels of 128 controllers.
+const CC_WORDS: usize = 16 * 128 / 64;
 
 /// Most messages kept for the UI. While the window is hidden nobody takes the queue, so the
 /// oldest entries are dropped beyond this.
@@ -57,6 +65,7 @@ impl Shared {
             tx: Mutex::new(tx),
             rx: Mutex::new(Some(rx)),
             waker: OnceLock::new(),
+            cc_mapped: [const { AtomicU64::new(0) }; CC_WORDS],
         })
     }
 
@@ -80,14 +89,10 @@ impl Shared {
                 t.unpark();
             }
         }
-        if hi == 0xB0 {
-            // A writer holds the lock only for a moment; treating that moment as "not mapped"
-            // lets at most one CC through to MIDI tracks.
-            if let Some(maps) = self.maps.try_read()
-                && maps.iter().any(|m| matches(m, status, d1))
-            {
-                return false;
-            }
+        if let Some(k) = cc_key(status, d1)
+            && self.cc_mapped[k / 64].load(Ordering::Relaxed) & 1 << (k % 64) != 0
+        {
+            return false;
         }
         (0x80..=0xEF).contains(&status)
     }
@@ -101,6 +106,14 @@ impl Shared {
     pub fn set_maps(&self, maps: &[Map]) {
         if *self.maps.read() != maps {
             *self.maps.write() = maps.to_vec();
+            let mut bits = [0u64; CC_WORDS];
+            for k in maps.iter().filter_map(|m| cc_key(m.msg[0], m.msg[1])) {
+                bits[k / 64] |= 1 << (k % 64);
+            }
+            // Word by word: a CC read in between sees the old or the new state of its key.
+            for (w, b) in self.cc_mapped.iter().zip(bits) {
+                w.store(b, Ordering::Relaxed);
+            }
         }
     }
 
@@ -192,6 +205,13 @@ fn start(
 /// True if `map` reacts to a message with this status byte and data1.
 pub fn matches(map: &Map, status: u8, d1: u8) -> bool {
     map.msg == [status, d1]
+}
+
+/// Index of a CC key in `Shared::cc_mapped`: channel * 128 + controller. `None` for other
+/// messages and for a controller above 127, which no device sends and which would alias the
+/// next channel's keys.
+fn cc_key(status: u8, d1: u8) -> Option<usize> {
+    (status & 0xF0 == 0xB0 && d1 <= 0x7F).then(|| usize::from(status & 0x0F) * 128 + usize::from(d1))
 }
 
 /// True for the messages that drive mappings and learning: every CC, and Note On with
@@ -454,11 +474,40 @@ mod tests {
     }
 
     #[test]
-    fn mapped_cc_passes_while_maps_are_written() {
+    fn mapped_cc_is_held_back_while_maps_are_locked() {
         let sh = Shared::new();
         sh.set_maps(&[map([0xB0, 7], Target::Vol(1), 0.0, 1.0)]);
-        let _w = sh.maps.write();
+        // The audio thread never touches the lock, so a held one changes nothing.
+        let w = sh.maps.write();
+        assert!(!sh.from_audio([0xB0, 7, 1]));
+        assert!(sh.from_audio([0xB0, 8, 1]));
+        drop(w);
+        let r = sh.maps.read();
+        assert!(!sh.from_audio([0xB0, 7, 1]));
+        drop(r);
+    }
+
+    #[test]
+    fn cc_keys_follow_the_maps() {
+        let sh = Shared::new();
+        // Every channel and controller, at both ends of a word.
+        let keys = [[0xB0, 0], [0xB0, 63], [0xB0, 64], [0xB0, 127], [0xBF, 0], [0xBF, 127]];
+        let maps: Vec<Map> = keys.iter().map(|&k| map(k, Target::Vol(1), 0.0, 1.0)).collect();
+        sh.set_maps(&maps);
+        for st in 0xB0..=0xBF {
+            for d1 in 0..=127 {
+                assert_eq!(sh.from_audio([st, d1, 1]), !keys.contains(&[st, d1]), "{st:#x} {d1}");
+            }
+        }
+        // A controller above 127 from a file maps nothing, and does not alias channel 2.
+        sh.set_maps(&[map([0xB0, 200], Target::Vol(1), 0.0, 1.0)]);
+        assert!(sh.from_audio([0xB1, 72, 1]));
         assert!(sh.from_audio([0xB0, 7, 1]));
+        // Notes never hold anything back; an emptied list frees every key.
+        sh.set_maps(&[map([0x90, 7], Target::Vol(1), 0.0, 1.0)]);
+        assert!(sh.from_audio([0x90, 7, 1]));
+        sh.set_maps(&[]);
+        assert!(sh.cc_mapped.iter().all(|w| w.load(Ordering::Relaxed) == 0));
     }
 
     #[test]
