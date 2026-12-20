@@ -1565,3 +1565,46 @@ fn deleting_a_return_trims_a_long_sends_list() {
     assert_eq!(names(&app)[3..], ["R2", "M"]);
     assert_eq!(app.chans[0].s.sends, [-2.0]);
 }
+
+/// Ids at the top of the range, as a file may carry them (`model::repair` keeps them).
+fn top_ids() -> App {
+    mk(vec![
+        st(Kind::Group, "G", u32::MAX - 1, 0),
+        st(Kind::Track, "x", u32::MAX, u32::MAX - 1),
+        st(Kind::Track, "y", 2, u32::MAX - 1),
+        st(Kind::Return, "R", 1, 0),
+        st(Kind::Master, "M", 4, 0),
+    ])
+}
+
+fn unique_nonzero_ids(app: &App) -> bool {
+    let mut v = ids(app);
+    v.sort_unstable();
+    v.dedup();
+    v.len() == app.chans.len() && !v.contains(&0)
+}
+
+#[test]
+fn new_strips_get_unused_ids_when_the_top_id_is_taken() {
+    let mut app = top_ids();
+    app.cur = 3;
+    act(&mut app, Action::InsertAudio);
+    assert_eq!(app.chans[3].s.id, 3);
+    act(&mut app, Action::InsertReturn);
+    assert_eq!(app.chans[5].s.id, 5);
+    app.sel = vec![3];
+    act(&mut app, Action::Group);
+    assert_eq!(app.chans[3].s.id, 6);
+    assert!(unique_nonzero_ids(&app), "{:?}", ids(&app));
+}
+
+#[test]
+fn duplicate_takes_several_unused_ids_near_the_top() {
+    let mut app = top_ids();
+    act(&mut app, Action::Duplicate);
+    assert_eq!(names(&app), ["G", "x", "y", "G", "x", "y", "R", "M"]);
+    assert_eq!(ids(&app)[3..6], [3, 5, 6]);
+    // The copies keep their tree: x and y sit in the copied group.
+    assert_eq!(parents(&app)[3..6], [0, 3, 3]);
+    assert!(unique_nonzero_ids(&app), "{:?}", ids(&app));
+}

@@ -385,6 +385,7 @@ fn commit_rename(app: &mut App, i: usize) {
 // ---- insert (ui-main 2.11) -------------------------------------------------------------------
 
 fn insert_strip(app: &mut App, kind: Kind, midi: bool) {
+    let Some(&id) = fresh_ids(app, 1).first() else { return };
     let len = app.chans.len();
     let k = app.n_tracks();
     let n_ret = app.n_returns();
@@ -417,8 +418,7 @@ fn insert_strip(app: &mut App, kind: Kind, midi: bool) {
             pos = k;
         }
     }
-    let strips: Vec<Strip> = app.chans.iter().map(|c| c.s.clone()).collect();
-    s.id = model::next_id(&strips);
+    s.id = id;
     app.chans.insert(pos, Channel::new(s));
     app.sel = vec![pos];
     app.cur = pos;
@@ -437,8 +437,14 @@ fn fit_sends(app: &mut App) {
     }
 }
 
-fn max_id(app: &App) -> u32 {
-    app.chans.iter().map(|c| c.s.id).max().unwrap_or(0)
+/// `n` ids for new strips, every one non-zero and not in use: counting up from the highest id
+/// in use, then filling gaps from 1, so an id near `u32::MAX` in a file cannot overflow.
+/// Fewer than `n` only when nearly every id is taken.
+fn fresh_ids(app: &App, n: usize) -> Vec<u32> {
+    let taken: std::collections::HashSet<u32> = app.chans.iter().map(|c| c.s.id).collect();
+    let top = taken.iter().copied().max().unwrap_or(0);
+    let above = top.checked_add(1).into_iter().flat_map(|a| a..=u32::MAX);
+    above.chain(1..=top).filter(|id| !taken.contains(id)).take(n).collect()
 }
 
 // ---- delete (strip-ops 2.2) ------------------------------------------------------------------
@@ -521,19 +527,22 @@ fn duplicate_selected(app: &mut App) {
         return;
     }
     let mut failed = Vec::new();
-    let mut first = 0;
+    let mut first = None;
     for &r in roots.iter().rev() {
         let e = block_end(&app.chans, r);
-        let base = max_id(app) + 1;
+        let ids = fresh_ids(app, e - r);
+        if ids.len() < e - r {
+            continue;
+        }
         let old: Vec<u32> = app.chans[r..e].iter().map(|c| c.s.id).collect();
         let copies: Vec<Channel> = app.chans[r..e]
             .iter()
-            .enumerate()
-            .map(|(n, c)| {
+            .zip(&ids)
+            .map(|(c, &id)| {
                 let mut s = c.s.clone();
-                s.id = base + n as u32;
-                if let Some(m) = old.iter().position(|&id| id == s.parent) {
-                    s.parent = base + m as u32;
+                s.id = id;
+                if let Some(&p) = old.iter().position(|&o| o == s.parent).and_then(|m| ids.get(m)) {
+                    s.parent = p;
                 }
                 let mut errs = Vec::new();
                 let live = device::load_chain_active(&s.plugins, s.active, sr, block, &mut errs);
@@ -544,8 +553,9 @@ fn duplicate_selected(app: &mut App) {
             })
             .collect();
         app.chans.splice(e..e, copies);
-        first = e;
+        first = Some(e);
     }
+    let Some(first) = first else { return };
     app.sel = vec![first];
     app.cur = first;
     if !failed.is_empty() {
@@ -666,6 +676,7 @@ pub fn visible_tracks(app: &App) -> Vec<usize> {
 fn group_selected(app: &mut App) {
     let roots = selected_roots(app);
     let Some(&first) = roots.first() else { return };
+    let Some(&id) = fresh_ids(app, 1).first() else { return };
     let len = app.chans.len();
     let mut moved = vec![false; len];
     for &r in &roots {
@@ -674,7 +685,7 @@ fn group_selected(app: &mut App) {
         }
     }
     let mut g = Strip::new(Kind::Group, "Group", app.chans[first].s.color, app.n_returns());
-    g.id = max_id(app) + 1;
+    g.id = id;
     g.parent = app.chans[first].s.parent;
     for &r in &roots {
         app.chans[r].s.parent = g.id;
