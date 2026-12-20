@@ -117,8 +117,8 @@ pub fn module_path(path: &Path) -> PathBuf {
 // Modules
 
 /// A loaded module: `dlopen` handle, `ModuleEntry` done, factory taken. Shared by every
-/// instance and probe of the same file; dropped (factory release, `ModuleExit`, `dlclose`) on
-/// the plugin thread when the last user goes.
+/// instance and probe of the same loaded file, under whatever path; dropped (factory release,
+/// `ModuleExit`, `dlclose`) on the plugin thread when the last user goes.
 struct Module {
     handle: *mut c_void,
     // bundleEntry borrows the CFBundle for the module's lifetime.
@@ -168,6 +168,8 @@ impl Drop for Module {
     }
 }
 
+/// The open modules, by the path each was opened under: one entry per path, several paths
+/// may share a module.
 static MODULES: Mutex<Vec<(PathBuf, Weak<Module>)>> = Mutex::new(Vec::new());
 
 /// Plugin thread. Opens a module file, or returns the one already open.
@@ -190,6 +192,20 @@ fn open_module(path: &Path) -> Result<Arc<Module>, String> {
     let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
     if handle.is_null() {
         return Err(could_not());
+    }
+    // The same file under another name (a symlink, a hard link, another spelling): dlopen
+    // recognises it and hands back the loaded handle with one more reference. That handle has
+    // its Module already, which must stay the only one, or its ModuleExit would run while the
+    // other is still in use.
+    if let Some(m) = list
+        .iter()
+        .filter_map(|(_, w)| w.upgrade())
+        .find(|m| m.handle == handle)
+    {
+        // SAFETY: drops the reference this dlopen added; the module keeps its own.
+        unsafe { libc::dlclose(handle) };
+        list.push((bin.to_path_buf(), Arc::downgrade(&m)));
+        return Ok(m);
     }
     // SAFETY: symbols with the VST3 module ABI; checked for null before use.
     unsafe {
@@ -1905,5 +1921,29 @@ mod tests {
     #[ignore = "needs a private X server, see private_x"]
     fn vst3_editor_dexed() {
         editor_scenario("dexed/lib/vst3/Dexed.vst3", true);
+    }
+
+    /// The same bundle reached through a symlink is the one module already open.
+    #[test]
+    fn vst3_module_shared_across_paths() {
+        if no_fixtures() {
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("bubbleton-vst3-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let link = d.join("ZamComp.vst3");
+        std::os::unix::fs::symlink(zamcomp(), &link).unwrap();
+        let real = zamcomp();
+        let same = host_thread::call(move || {
+            let a = open_module(Path::new(&real)).unwrap();
+            let b = open_module(&link).unwrap();
+            Arc::ptr_eq(&a, &b)
+        });
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(
+            same,
+            "one dlopen handle must be one Module (one ModuleEntry/ModuleExit)"
+        );
     }
 }
