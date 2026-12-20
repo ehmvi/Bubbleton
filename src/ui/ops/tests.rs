@@ -1658,3 +1658,15 @@ fn a_freed_strip_id_is_handed_out_again_only_after_the_engine_rebuild() {
     app.flush_engine();
     assert!(app.sess.maps.is_empty());
 }
+
+#[test]
+fn armed_control_of_an_ungrouped_group_is_dropped() {
+    let mut app = abc();
+    app.sel = vec![0, 1];
+    act(&mut app, Action::Group);
+    assert_eq!(app.chans[0].s.id, 7);
+    app.map_mode = true;
+    app.armed = Some(Target::Vol(7));
+    exec(&mut app, Cmd::UngroupStrip(0));
+    assert_eq!(app.armed, None, "id 7 goes to a later new strip");
+}

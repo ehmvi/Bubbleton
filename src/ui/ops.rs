@@ -494,12 +494,7 @@ pub fn delete_strip(app: &mut App, i: usize) {
     for ch in app.chans.drain(i..e) {
         device::close_editors(&ch.live);
     }
-    app.core.retired.extend_from_slice(&gone);
-    // Its id may be reused by the next new strip: an armed control of it must not bind there.
-    if app.armed.is_some_and(|t| gone.contains(&t.strip())) {
-        app.armed = None;
-    }
-    app.map_ctrls.retain(|(_, t)| !gone.contains(&t.strip()));
+    forget_strips(app, &gone);
     let n = e - i;
     let mut cur = app.cur;
     if cur >= e {
@@ -515,6 +510,18 @@ pub fn delete_strip(app: &mut App, i: usize) {
         app.rename = None;
     }
     app.touch_structure();
+}
+
+/// After strips with ids `gone` were removed: a control armed on one of them is disarmed and
+/// its map controls are dropped (the id comes back to a new strip after the next engine
+/// rebuild, and an armed control must not bind there), and the ids are retired until then
+/// (see [`fresh_ids`]). Every strip removal in this module goes through here.
+fn forget_strips(app: &mut App, gone: &[u32]) {
+    if app.armed.is_some_and(|t| gone.contains(&t.strip())) {
+        app.armed = None;
+    }
+    app.map_ctrls.retain(|(_, t)| !gone.contains(&t.strip()));
+    app.core.retired.extend_from_slice(gone);
 }
 
 // ---- duplicate (strip-ops 2.3) ---------------------------------------------------------------
@@ -731,7 +738,7 @@ pub fn ungroup(app: &mut App, i: usize) {
     }
     let gone = app.chans.remove(i);
     device::close_editors(&gone.live);
-    app.core.retired.push(g);
+    forget_strips(app, &[g]);
     app.sel = vec![i];
     app.cur = i;
     // The spec keeps `devsel`; it is only moved with its strip so that it stays valid.
