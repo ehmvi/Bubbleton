@@ -437,11 +437,18 @@ fn fit_sends(app: &mut App) {
     }
 }
 
-/// `n` ids for new strips, every one non-zero and not in use: counting up from the highest id
-/// in use, then filling gaps from 1, so an id near `u32::MAX` in a file cannot overflow.
-/// Fewer than `n` only when nearly every id is taken.
+/// `n` ids for new strips, every one non-zero, not in use and not retired (removed since the
+/// last engine rebuild, so that no new strip inherits a removed one's maps, sidechain sources
+/// or engine state). Counts up from the highest id taken, then fills gaps from 1, so an id
+/// near `u32::MAX` in a file cannot overflow. Fewer than `n` only when nearly every id is
+/// taken.
 fn fresh_ids(app: &App, n: usize) -> Vec<u32> {
-    let taken: std::collections::HashSet<u32> = app.chans.iter().map(|c| c.s.id).collect();
+    let taken: std::collections::HashSet<u32> = app
+        .chans
+        .iter()
+        .map(|c| c.s.id)
+        .chain(app.core.retired.iter().copied())
+        .collect();
     let top = taken.iter().copied().max().unwrap_or(0);
     let above = top.checked_add(1).into_iter().flat_map(|a| a..=u32::MAX);
     above.chain(1..=top).filter(|id| !taken.contains(id)).take(n).collect()
@@ -487,6 +494,7 @@ pub fn delete_strip(app: &mut App, i: usize) {
     for ch in app.chans.drain(i..e) {
         device::close_editors(&ch.live);
     }
+    app.core.retired.extend_from_slice(&gone);
     // Its id may be reused by the next new strip: an armed control of it must not bind there.
     if app.armed.is_some_and(|t| gone.contains(&t.strip())) {
         app.armed = None;
@@ -723,6 +731,7 @@ pub fn ungroup(app: &mut App, i: usize) {
     }
     let gone = app.chans.remove(i);
     device::close_editors(&gone.live);
+    app.core.retired.push(g);
     app.sel = vec![i];
     app.cur = i;
     // The spec keeps `devsel`; it is only moved with its strip so that it stays valid.

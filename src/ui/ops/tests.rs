@@ -708,7 +708,8 @@ fn ids_are_max_plus_one_never_reused() {
     act(&mut app, Action::InsertAudio); // id 7
     act(&mut app, Action::Delete); // deletes it
     act(&mut app, Action::InsertAudio);
-    assert_eq!(app.chans[3].s.id, 7);
+    // 7 stays retired until the engine has installed the list without it.
+    assert_eq!(app.chans[3].s.id, 8);
     app.chans[0].s.id = 40;
     act(&mut app, Action::InsertAudio);
     assert_eq!(app.chans[4].s.id, 41);
@@ -1607,4 +1608,53 @@ fn duplicate_takes_several_unused_ids_near_the_top() {
     // The copies keep their tree: x and y sit in the copied group.
     assert_eq!(parents(&app)[3..6], [0, 3, 3]);
     assert!(unique_nonzero_ids(&app), "{:?}", ids(&app));
+}
+
+#[test]
+fn maps_and_sidechains_of_a_deleted_strip_do_not_bind_to_a_new_strip_with_its_id() {
+    let mut app = abc();
+    app.sel = vec![2];
+    app.cur = 2;
+    act(&mut app, Action::InsertAudio);
+    app.sess.maps = vec![map_to(Target::Vol(7), 1)];
+    let mut u = PluginDesc::builtin(BUILTIN_UTILITY, "U");
+    u.sidechain = Some(7);
+    app.chans[0].s.plugins.push(u);
+    act(&mut app, Action::Delete);
+    act(&mut app, Action::InsertAudio);
+    // Id 7 stays reserved until the engine has installed the list without it, so neither the
+    // map, the sidechain source nor the engine state of the deleted strip reaches this one.
+    assert_ne!(app.chans[3].s.id, 7);
+    app.flush_engine();
+    assert!(
+        app.sess.maps.is_empty(),
+        "the deleted strip's map now drives the new one"
+    );
+    assert_eq!(app.chans[0].s.plugins[0].sidechain, None);
+}
+
+#[test]
+fn a_freed_strip_id_is_handed_out_again_only_after_the_engine_rebuild() {
+    let mut app = abc();
+    act(&mut app, Action::InsertAudio);
+    assert_eq!(app.chans[app.cur].s.id, 7);
+    act(&mut app, Action::Delete);
+    act(&mut app, Action::InsertAudio);
+    assert_eq!(app.chans[app.cur].s.id, 8);
+    act(&mut app, Action::Delete);
+    app.flush_engine();
+    act(&mut app, Action::InsertAudio);
+    assert_eq!(app.chans[app.cur].s.id, 7);
+
+    // The id of an ungrouped group is retired the same way.
+    let mut app = abc();
+    app.sel = vec![0, 1];
+    act(&mut app, Action::Group);
+    assert_eq!(app.chans[0].s.id, 7);
+    app.sess.maps = vec![map_to(Target::Vol(7), 1)];
+    exec(&mut app, Cmd::UngroupStrip(0));
+    act(&mut app, Action::InsertAudio);
+    assert_ne!(app.chans[app.cur].s.id, 7);
+    app.flush_engine();
+    assert!(app.sess.maps.is_empty());
 }

@@ -71,6 +71,11 @@ pub struct State {
     session_path: Option<std::path::PathBuf>,
     /// The last audio start failed for want of a server: when it was last looked for.
     no_server: Option<Instant>,
+    /// Ids of strips removed since the engine last installed the strip list. `ops` hands none
+    /// of them to a new strip until then: `Engine::install` would carry the removed strip's
+    /// ramps, held notes and loudness to it, and the prune of maps and sidechain sources in
+    /// `rebuild_engine` would miss it.
+    pub(super) retired: Vec<u32>,
 }
 
 /// Copies the state of the built-in devices of a chain (racks included) into their
@@ -510,6 +515,7 @@ impl App {
         let cfgs = self.build_cfgs();
         let (sr, block) = self.rate_block();
         self.engine.rebuild(cfgs, sr, block);
+        self.core.retired.clear();
     }
 
     /// Stops audio, starts it again with `sess.audio`, prepares every device for the new rate
