@@ -7,7 +7,7 @@
 //! [`Engine::apply_map`]. Everything that allocates is done outside the lock.
 use crate::device::DeviceRef;
 use crate::dsp::gain::{FADER_UNITY, db_to_lin, fader_db, pan_gains, ramp};
-use crate::model::{DB_OFF, Input, Kind, Map, Out, Target};
+use crate::model::{DB_OFF, Input, Kind, Map, Out, SEND_MAX, Target, VOL_MAX};
 use crate::util::AtomicF32;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -74,7 +74,7 @@ impl RackSlot {
 
 #[derive(Clone)]
 pub struct Chain {
-    /// dB; the engine converts with `dsp::gain::db_to_lin`.
+    /// dB; the engine converts with `dsp::gain::db_to_lin`, capped at `model::VOL_MAX`.
     pub vol: f32,
     pub pan: f32,
     pub active: bool,
@@ -167,6 +167,8 @@ pub struct Built {
     has_sidechains: bool,
     /// Index of the first Return or Master strip; `None` = no return section, so silence.
     first_ret: Option<usize>,
+    /// Ids of the returns, in send order: send k of a strip feeds the return `ret_ids[k]`.
+    ret_ids: Vec<u32>,
     sr: f64,
     max_block: usize,
 }
@@ -188,13 +190,30 @@ struct RtChain {
     vol: f32,
     pan: f32,
     active: bool,
-    /// Precomputed linear `[left, right]` gain when active (`pan_gains(pan) * db_to_lin(vol)`).
+    /// Precomputed linear `[left, right]` gain when active (`stereo_gain(vol, pan)`).
     gain_lin: [f32; 2],
     devs: Vec<RtDevice>,
     l: Vec<f32>,
     r: Vec<f32>,
     /// Gains applied at the end of the previous block (ramp state).
     prev: [f32; 2],
+}
+
+impl RtChain {
+    /// The gains the chain ramps to.
+    fn target(&self) -> [f32; 2] {
+        if self.active { self.gain_lin } else { [0.0; 2] }
+    }
+
+    /// Whether both chains hold the same device object somewhere.
+    fn shares_device(&self, o: &RtChain) -> bool {
+        self.devs.iter().filter_map(|d| d.slot.dev.as_ref()).any(|a| {
+            o.devs
+                .iter()
+                .filter_map(|d| d.slot.dev.as_ref())
+                .any(|b| Arc::ptr_eq(a, b))
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -322,7 +341,7 @@ struct RtStrip {
     /// dB.
     vol: f32,
     pan: f32,
-    /// Precomputed linear `[left, right]` fader gain (`pan_gains(pan) * db_to_lin(vol)`).
+    /// Precomputed linear `[left, right]` fader gain (`stereo_gain(vol, pan)`).
     fader_lin: [f32; 2],
     /// dB, one per return.
     sends: Vec<f32>,
@@ -347,16 +366,37 @@ struct RtStrip {
     /// Current fader gains L/R (ramp state).
     cur: [f32; 2],
     lufs: crate::dsp::lufs::Lufs,
-    /// Held notes, one bit per note, per MIDI channel.
+    /// Notes the chain received a note-on for and no note-off yet, one bit per note, per MIDI
+    /// channel.
     held: [u128; 16],
+    /// Note-offs owed to the chain (switch-off, channel change), same layout as `held`.
+    release: [u128; 16],
+    /// Channels owed a sustain-off, one bit per channel.
+    pedal_off: u16,
     /// `active` as of the previous sub-block, to find the MIDI switch-off edge.
     was_active: bool,
 }
 
+/// Linear gain of a level of `db`, capped at the control's top `max`. Levels reach the
+/// engine from files, MIDI maps and the UI unchecked, and a huge or non-finite one must not
+/// become an infinite or NaN gain: NaN reads as off.
+#[inline]
+fn level_gain(db: f32, max: f32) -> f32 {
+    if db.is_nan() { 0.0 } else { db_to_lin(db.min(max)) }
+}
+
+/// Linear send gain of a send level in dB (see [`level_gain`]).
+#[inline]
+fn send_gain(db: f32) -> f32 {
+    level_gain(db, SEND_MAX)
+}
+
+/// Linear `[left, right]` gain of a fader or rack chain (see [`level_gain`]); a NaN pan
+/// reads as centre.
 #[inline]
 fn stereo_gain(vol: f32, pan: f32) -> [f32; 2] {
-    let v = db_to_lin(vol);
-    let (gl, gr) = pan_gains(pan);
+    let v = level_gain(vol, VOL_MAX);
+    let (gl, gr) = pan_gains(if pan.is_nan() { 0.0 } else { pan });
     [gl * v, gr * v]
 }
 
@@ -389,7 +429,7 @@ impl RtStrip {
             })
             .collect();
         let fader_lin = stereo_gain(c.vol, c.pan);
-        let send_lin = c.sends.iter().map(|&db| db_to_lin(db)).collect();
+        let send_lin = c.sends.iter().map(|&db| send_gain(db)).collect();
         RtStrip {
             id: c.id,
             kind: c.kind,
@@ -419,6 +459,8 @@ impl RtStrip {
             cur: [0.0; 2],
             lufs: crate::dsp::lufs::Lufs::new(sr),
             held: [0; 16],
+            release: [0; 16],
+            pedal_off: 0,
             was_active: c.active,
         }
     }
@@ -475,10 +517,13 @@ impl RtStrip {
 
     /// Takes over the running state of the same strip in the previous list (see
     /// [`Engine::install`]). Allocation-free: only fixed-size values are copied.
-    fn carry_state(&mut self, o: &RtStrip, same_rate: bool) {
+    fn carry_state(&mut self, o: &RtStrip, same_rate: bool, rets: &[u32], old_rets: &[u32]) {
         self.cur = o.cur;
-        for (c, p) in self.cur_send.iter_mut().zip(&o.cur_send) {
-            *c = *p;
+        // Send k feeds return k; its ramp state follows the Return's id, so that it survives
+        // a reorder of the Returns.
+        for (c, id) in self.cur_send.iter_mut().zip(rets) {
+            let old = old_rets.iter().position(|x| x == id);
+            *c = old.and_then(|k| o.cur_send.get(k)).copied().unwrap_or(0.0);
         }
         if same_rate {
             self.lufs.clone_from(&o.lufs);
@@ -487,12 +532,30 @@ impl RtStrip {
             self.meter.lufs.set(f32::NEG_INFINITY);
         }
         self.held = o.held;
+        self.release = o.release;
+        self.pedal_off = o.pedal_off;
         self.was_active = o.was_active;
-        for (a, b) in self.slots.iter_mut().zip(&o.slots) {
-            if let (RtSlot::Rack { chains: x, .. }, RtSlot::Rack { chains: y, .. }) = (a, b) {
-                for (c, p) in x.iter_mut().zip(y) {
-                    c.prev = p.prev;
+        // A rebuild can change the MIDI channel too.
+        let midi = self.midi;
+        self.midi = o.midi;
+        self.set_midi(midi);
+        // Slot indices shift when devices are added or moved, so a rack's ramp state goes to
+        // the rack that shares a device with it, and a chain's to the chain of that rack
+        // that shares one. A rack or chain without such a match is new (or holds no device)
+        // and starts at its own target rather than ramping from another one's gains.
+        for slot in self.slots.iter_mut() {
+            let RtSlot::Rack { chains, .. } = slot else { continue };
+            let old = o.slots.iter().find_map(|b| match b {
+                RtSlot::Rack { chains: y, .. } if chains.iter().any(|c| y.iter().any(|p| c.shares_device(p))) => {
+                    Some(y)
                 }
+                _ => None,
+            });
+            for c in chains.iter_mut() {
+                c.prev = match old.and_then(|y| y.iter().find(|p| c.shares_device(p))) {
+                    Some(p) => p.prev,
+                    None => c.target(),
+                };
             }
         }
     }
@@ -543,13 +606,13 @@ impl RtStrip {
         for ((dst, lin), &src) in self.sends.iter_mut().zip(&mut self.send_lin).zip(&c.sends) {
             if *dst != src {
                 *dst = src;
-                *lin = db_to_lin(src);
+                *lin = send_gain(src);
             }
         }
         self.active = c.active;
         self.solo = c.solo;
         self.pre = c.pre;
-        self.midi = c.midi;
+        self.set_midi(c.midi);
         for (a, b) in self.slots.iter_mut().zip(&c.slots) {
             if let (RtSlot::Rack { enabled, chains }, Slot::Rack { enabled: e, chains: cs }) = (a, b) {
                 *enabled = *e;
@@ -709,48 +772,92 @@ impl RtStrip {
         }
     }
 
-    /// MIDI-track input stage: delivers events (or the release list) to the chain.
-    /// Returns true on the active -> inactive edge, when the release list was delivered.
-    fn midi_input(&mut self, ch: u8, events: &[[u8; 3]]) -> bool {
-        let edge = self.was_active && !self.active;
+    /// MIDI input stage. Delivers, in one list of at most `MAX_EVENTS`, the releases still owed
+    /// (sustain-offs first, then note-offs) and, while the track is active, the `events` its
+    /// channel filter lets through. Releases that do not fit wait for the next sub-block.
+    /// Returns true when releases were delivered to an inactive track, so its chain runs on them.
+    fn midi_input(&mut self, events: &[[u8; 3]]) -> bool {
+        let pass = channel_mask(self.midi);
+        if self.was_active && !self.active {
+            // Linux choice (ARCHITECTURE.md 2.4): the release list is sent once on the edge,
+            // whatever the fader state.
+            self.owe_release(u16::MAX);
+            self.pedal_off |= pass;
+        }
+        let mut list = [[0u8; 3]; MAX_EVENTS];
+        let mut n = 0;
+        for c in 0..16u8 {
+            if n < MAX_EVENTS && self.pedal_off & (1 << c) != 0 {
+                list[n] = [0xB0 | c, 64, 0];
+                n += 1;
+                self.pedal_off &= !(1 << c);
+            }
+        }
+        for c in 0..16u8 {
+            let bits = &mut self.release[c as usize];
+            while n < MAX_EVENTS && *bits != 0 {
+                let note = bits.trailing_zeros() as u8;
+                list[n] = [0x80 | c, note, 0];
+                n += 1;
+                *bits &= !(1u128 << note);
+            }
+        }
+        let released = n > 0;
         if self.active {
             for e in events {
-                let (c, note) = ((e[0] & 0x0F) as usize, e[1] & 0x7F);
+                if n == MAX_EVENTS {
+                    break;
+                }
+                let c = (e[0] & 0x0F) as usize;
+                if pass & (1 << c) == 0 {
+                    continue;
+                }
+                // Only what the chain receives is held, so that only that is released.
+                let note = e[1] & 0x7F;
                 match e[0] & 0xF0 {
                     0x80 => self.held[c] &= !(1u128 << note),
                     0x90 if e[2] == 0 => self.held[c] &= !(1u128 << note),
                     0x90 => self.held[c] |= 1u128 << note,
                     _ => {}
                 }
-            }
-            if !events.is_empty() {
-                deliver(&self.slots, ch, events);
-            }
-        } else if edge {
-            // Linux choice (ARCHITECTURE.md 2.4): the release list is sent once on the edge,
-            // whatever the fader state.
-            let mut list = [[0u8; 3]; MAX_EVENTS];
-            let mut n = 0;
-            for c in 0..16u8 {
-                list[n] = [0xB0 | c, 64, 0];
+                list[n] = *e;
                 n += 1;
             }
-            'outer: for c in 0..16u8 {
-                let bits = self.held[c as usize];
-                for note in 0..128u8 {
-                    if bits & (1u128 << note) != 0 {
-                        if n == MAX_EVENTS {
-                            break 'outer;
-                        }
-                        list[n] = [0x80 | c, note, 0];
-                        n += 1;
-                    }
-                }
-            }
-            self.held = [0; 16];
-            deliver(&self.slots, ch, &list[..n]);
         }
-        edge
+        if n > 0 {
+            deliver(&self.slots, &list[..n]);
+        }
+        released && !self.active
+    }
+
+    /// Moves the held notes of the channels in `channels` (bit c = MIDI channel c) to the
+    /// release list.
+    fn owe_release(&mut self, channels: u16) {
+        for (c, (held, release)) in self.held.iter_mut().zip(&mut self.release).enumerate() {
+            if channels & (1 << c) != 0 {
+                *release |= *held;
+                *held = 0;
+            }
+        }
+    }
+
+    /// Owes the chain a release for the channels a new MIDI filter `midi` no longer lets
+    /// through: the chain would never see their note-offs.
+    fn set_midi(&mut self, midi: Option<u8>) {
+        let dropped = channel_mask(self.midi) & !channel_mask(midi);
+        self.owe_release(dropped);
+        self.pedal_off |= dropped;
+        self.midi = midi;
+    }
+}
+
+/// The MIDI channels (bit c = status low nibble c) a track's filter lets through: all for
+/// channel 0, one for 1..=16, none for an audio track.
+fn channel_mask(midi: Option<u8>) -> u16 {
+    match midi {
+        None => 0,
+        Some(0) => u16::MAX,
+        Some(ch) => 1u16.checked_shl(u32::from(ch) - 1).unwrap_or(0),
     }
 }
 
@@ -1046,24 +1153,9 @@ fn has_active_slots(slots: &[RtSlot]) -> bool {
     false
 }
 
-/// Channel filter (0 = all, n = status low nibble n - 1), at most 256 events, then delivery to
-/// every enabled device of the chain, devices in rack chains included.
-fn deliver(slots: &[RtSlot], ch: u8, events: &[[u8; 3]]) {
-    let mut list = [[0u8; 3]; MAX_EVENTS];
-    let mut n = 0;
-    for e in events {
-        if n == MAX_EVENTS {
-            break;
-        }
-        if ch == 0 || (e[0] & 0x0F) == ch.wrapping_sub(1) {
-            list[n] = *e;
-            n += 1;
-        }
-    }
-    if n == 0 {
-        return;
-    }
-    let list = &list[..n];
+/// Delivers `list` (already filtered and capped by [`RtStrip::midi_input`]) to every enabled
+/// device of the chain, devices in rack chains included.
+fn deliver(slots: &[RtSlot], list: &[[u8; 3]]) {
     for s in slots {
         match s {
             RtSlot::Dev(d) => {
@@ -1115,6 +1207,7 @@ fn run_slots(slots: &mut [RtSlot], l: &mut [f32], r: &mut [f32], taps: &[Taps]) 
                     continue;
                 }
                 for c in chains.iter_mut() {
+                    let t = c.target();
                     let (cl, cr) = (&mut c.l[..m], &mut c.r[..m]);
                     cl.copy_from_slice(l);
                     cr.copy_from_slice(r);
@@ -1124,7 +1217,6 @@ fn run_slots(slots: &mut [RtSlot], l: &mut [f32], r: &mut [f32], taps: &[Taps]) 
                     }
                     zero_nonfinite(cl);
                     zero_nonfinite(cr);
-                    let t = if c.active { c.gain_lin } else { [0.0; 2] };
                     ramp(cl, c.prev[0], t[0]);
                     ramp(cr, c.prev[1], t[1]);
                     c.prev = t;
@@ -1169,6 +1261,7 @@ impl Built {
             order: Vec::new(),
             has_sidechains: false,
             first_ret: None,
+            ret_ids: Vec::new(),
             sr: 48000.0,
             max_block: 0,
         }
@@ -1279,12 +1372,17 @@ impl Engine {
         let first_ret = strips
             .iter()
             .position(|s| matches!(s.kind, Kind::Return | Kind::Master));
+        // The strips `sub_block` treats as returns: from `first_ret` up to, without, the last.
+        let ret_ids = first_ret
+            .and_then(|fr| strips.get(fr..strips.len() - 1))
+            .map_or(Vec::new(), |r| r.iter().map(|s| s.id).collect());
         let mut b = Built {
             taps: (0..strips.len()).map(|_| Taps::default()).collect(),
             order: Vec::with_capacity(strips.len()),
             has_sidechains: false,
             strips,
             first_ret,
+            ret_ids,
             sr,
             max_block,
         };
@@ -1309,7 +1407,7 @@ impl Engine {
         for (i, s) in self.b.strips.iter_mut().enumerate() {
             match old.strips.iter().position(|o| o.id == s.id && o.kind == s.kind) {
                 Some(j) => {
-                    s.carry_state(&old.strips[j], same_rate);
+                    s.carry_state(&old.strips[j], same_rate, &self.b.ret_ids, &old.ret_ids);
                     if same_rate {
                         let a = &mut self.b.taps[i];
                         let b = &mut old.taps[j];
@@ -1417,16 +1515,14 @@ impl Engine {
             let s = &mut rest[0];
             let mut alive = s.alive();
             if s.kind == Kind::Track {
-                match s.midi {
-                    // A chain that just got its release list runs once so it can act on it.
-                    Some(ch) => {
-                        alive |= s.midi_input(ch, events);
-                        s.has_signal = false;
-                    }
-                    None => {
-                        s.has_signal = if alive { s.read_input(ins, off, m) } else { false };
-                    }
-                }
+                // A chain that gets releases while inactive runs so it can act on them. An
+                // audio track only gets the releases it still owed as a MIDI track.
+                alive |= s.midi_input(events);
+                s.has_signal = match s.midi {
+                    Some(_) => false,
+                    None if alive => s.read_input(ins, off, m),
+                    None => false,
+                };
             }
             s.was_active = s.active;
             s.process_devices(i, taps, m, alive);
@@ -1463,7 +1559,9 @@ impl Engine {
             }
         }
 
-        master.process_devices(fr + rets.len(), taps, m, master.alive());
+        // The Master ignores `active` and always plays, so its devices always run: `alive()`
+        // would skip them while its ramp state is still 0, letting the dry mix through.
+        master.process_devices(fr + rets.len(), taps, m, true);
         master.fader(m, 1.0);
         master.write_ext(outs, off, m);
     }
@@ -1512,11 +1610,16 @@ impl Engine {
         let Some(s) = self.b.strips.iter_mut().find(|s| s.id == id) else {
             return;
         };
-        let x = map.min + (map.max - map.min) * d2 as f32 / 127.0;
+        let x = map.position(d2);
         let toggle_db = |db: f32| if db > DB_OFF { DB_OFF } else { 0.0 };
         match map.target {
             Target::Vol(_) => {
-                s.vol = if note { toggle_db(s.vol) } else { fader_db(x) };
+                // `min`: the fader curve can overshoot its top by an ulp.
+                s.vol = if note {
+                    toggle_db(s.vol)
+                } else {
+                    fader_db(x).min(VOL_MAX)
+                };
                 s.fader_lin = stereo_gain(s.vol, s.pan);
             }
             Target::Pan(_) => {
@@ -1525,14 +1628,19 @@ impl Engine {
             }
             Target::Send(_, i) => {
                 if let Some(v) = s.sends.get_mut(i as usize) {
-                    *v = if note { toggle_db(*v) } else { fader_db(FADER_UNITY * x) };
+                    *v = if note {
+                        toggle_db(*v)
+                    } else {
+                        fader_db(FADER_UNITY * x).min(SEND_MAX)
+                    };
                     if let Some(lin) = s.send_lin.get_mut(i as usize) {
-                        *lin = db_to_lin(*v);
+                        *lin = send_gain(*v);
                     }
                 }
             }
             Target::Active(_) => {
-                if d2 > 0 {
+                // The Master always plays and has no activator: it stays on.
+                if d2 > 0 && s.kind != Kind::Master {
                     s.active = !s.active;
                 }
             }
@@ -2683,6 +2791,8 @@ mod tests {
         assert!(!e.b.strips[0].active);
         e.apply_map(&map(Target::Active(1)), on, 1);
         assert!(e.b.strips[0].active);
+        e.apply_map(&map(Target::Active(3)), cc, 1);
+        assert!(e.b.strips[2].active, "the Master has no activator");
 
         e.apply_map(&map(Target::Solo(1)), cc, 0);
         assert!(!e.any_solo);
@@ -2713,5 +2823,225 @@ mod tests {
         run(&mut e, &[0.0, 0.0], 2, 64, &[]);
         let v = cpu.get();
         assert!(v > 0.0 && v < 0.05, "{v}");
+    }
+    #[test]
+    fn out_of_range_map_does_not_silence_other_strips() {
+        let mut e = engine(vec![track(1), track(2), master(3)], 64);
+        steady(&mut e, &[0.25, 0.25], 2);
+        let m = Map {
+            msg: [0xB0, 7],
+            target: Target::Vol(1),
+            min: 100.0,
+            max: 100.0,
+        };
+        e.apply_map(&m, 0xB0, 64);
+        let o = steady(&mut e, &[0.25, 0.25], 2);
+        assert!(o[0] >= 0.25 && o[1] >= 0.25, "{o:?}");
+        assert!(
+            e.b.strips[0].fader_lin.iter().all(|g| g.is_finite()),
+            "{:?}",
+            e.b.strips[0].fader_lin
+        );
+    }
+
+    #[test]
+    fn non_finite_levels_give_finite_gains() {
+        let (nan, inf) = (f32::NAN, f32::INFINITY);
+        let g = gain(1.0);
+        let mk = |vol: f32, pan: f32, send: f32| {
+            let mut c = chain(vec![g.clone()]);
+            (c.vol, c.pan) = (vol, pan);
+            let mut t = rack(vec![c]);
+            (t.vol, t.pan, t.sends) = (vol, pan, vec![send]);
+            vec![t, cfg(2, Kind::Return), master(3)]
+        };
+        let finite = |e: &Engine| {
+            let s = &e.b.strips[0];
+            let RtSlot::Rack { chains, .. } = &s.slots[0] else {
+                unreachable!()
+            };
+            s.fader_lin
+                .iter()
+                .chain(&s.send_lin)
+                .chain(&chains[0].gain_lin)
+                .all(|g| g.is_finite() && *g <= db_to_lin(VOL_MAX))
+        };
+        let mut e = engine(mk(nan, nan, inf), 64);
+        assert!(finite(&e));
+        for (vol, pan, send) in [(inf, inf, nan), (-inf, -inf, -inf), (1e9, 0.0, 1e9)] {
+            assert!(e.sync(&mk(vol, pan, send)));
+            assert!(finite(&e), "{vol} {pan} {send}");
+            let o = steady(&mut e, &[0.5, 0.5], 2);
+            assert!(o.iter().all(|v| v.is_finite()), "{o:?}");
+        }
+        e.install(Engine::build(mk(inf, nan, inf), SR, 64));
+        assert!(finite(&e));
+    }
+
+    #[test]
+    fn release_list_reaches_the_track_channel_despite_notes_held_on_others() {
+        let (c, a, _, _) = midi_setup(16);
+        let mut e = engine(copies(&c), 64);
+        let mut ev: Vec<[u8; 3]> = (0..128u8).map(|n| [0x90, n, 100]).collect();
+        ev.extend((0..112u8).map(|n| [0x91, n, 100]));
+        ev.push([0x9F, 60, 100]);
+        run(&mut e, &[0.0, 0.0], 2, 64, &ev);
+        assert_eq!(rec(&a), vec![vec![[0x9F, 60, 100]]]);
+        let mut off = copies(&c);
+        off[0].active = false;
+        assert!(e.sync(&off));
+        run(&mut e, &[0.0, 0.0], 2, 64, &[]);
+        let r = rec(&a);
+        assert_eq!(r.len(), 2);
+        assert!(
+            r[1].contains(&[0x8F, 60, 0]),
+            "note 60 on channel 16 never released: {:?}",
+            r[1]
+        );
+    }
+
+    #[test]
+    fn midi_channel_change_releases_notes_held_on_the_old_channel() {
+        let (c, a, _, _) = midi_setup(1);
+        let mut e = engine(copies(&c), 64);
+        run(&mut e, &[0.0, 0.0], 2, 64, &[[0x90, 60, 100]]);
+        let mut c2 = copies(&c);
+        c2[0].midi = Some(2);
+        assert!(e.sync(&c2));
+        run(&mut e, &[0.0, 0.0], 2, 64, &[]);
+        c2[0].active = false;
+        assert!(e.sync(&c2));
+        run(&mut e, &[0.0, 0.0], 2, 64, &[]);
+        let all: Vec<[u8; 3]> = rec(&a).concat();
+        assert!(
+            all.contains(&[0x80, 60, 0]),
+            "note 60 (channel 1) never released: {all:?}"
+        );
+        // A change whose new filter still covers a held note owes nothing for it; a rebuild
+        // that changes the channel owes the same as a sync.
+        let (c, _, _, _) = midi_setup(0);
+        let mut e = engine(copies(&c), 64);
+        run(&mut e, &[0.0, 0.0], 2, 64, &[[0x91, 5, 100], [0x92, 6, 100]]);
+        let mut two = copies(&c);
+        two[0].midi = Some(2);
+        assert!(e.sync(&two));
+        assert_eq!(e.b.strips[0].release[1..3], [0, 1 << 6]);
+        assert_eq!(e.b.strips[0].held[1], 1 << 5);
+        two[0].midi = Some(3);
+        e.install(Engine::build(two, SR, 64));
+        assert_eq!(e.b.strips[0].release[1], 1 << 5);
+        assert_eq!(e.b.strips[0].held, [0; 16]);
+    }
+
+    #[test]
+    fn release_list_longer_than_one_block_is_delivered_over_several() {
+        let (c, a, _, _) = midi_setup(0);
+        let mut e = engine(copies(&c), 64);
+        // 384 held notes on channels 1 to 3, in two blocks under the cap.
+        let notes = |ch: u8| (0..128u8).map(move |n| [0x90 | ch, n, 100]);
+        run(
+            &mut e,
+            &[0.0, 0.0],
+            2,
+            64,
+            &notes(0).chain(notes(1)).collect::<Vec<_>>(),
+        );
+        run(&mut e, &[0.0, 0.0], 2, 64, &notes(2).collect::<Vec<_>>());
+        let mut off = copies(&c);
+        off[0].active = false;
+        assert!(e.sync(&off));
+        for _ in 0..4 {
+            run(&mut e, &[0.0, 0.0], 2, 64, &[]);
+        }
+        let r = rec(&a);
+        assert!(r.iter().all(|l| l.len() <= MAX_EVENTS));
+        let got: Vec<[u8; 3]> = r[2..].concat();
+        let mut want: Vec<[u8; 3]> = (0..16u8).map(|c| [0xB0 | c, 64, 0]).collect();
+        want.extend((0..3u8).flat_map(|c| (0..128u8).map(move |n| [0x80 | c, n, 0])));
+        assert_eq!(got, want, "every held note released, each once");
+    }
+
+    #[test]
+    fn rack_ramp_state_follows_the_rack_not_its_slot_index() {
+        let r1 = Slot::Rack {
+            enabled: true,
+            chains: vec![chain(vec![gain(1.0)])],
+        };
+        let mut t = track(1);
+        t.slots = vec![r1.clone()];
+        let mut e = engine(vec![t, master(2)], 4);
+        run(&mut e, &[0.5, 0.5], 2, 4, &[]);
+        run(&mut e, &[0.5, 0.5], 2, 4, &[]);
+        let mut muted = chain(vec![gain(1.0)]);
+        muted.active = false;
+        let mut t = track(1);
+        t.slots = vec![
+            Slot::Rack {
+                enabled: true,
+                chains: vec![muted],
+            },
+            r1.clone(),
+        ];
+        e.install(Engine::build(vec![t, master(2)], SR, 4));
+        let o = run(&mut e, &[0.5, 0.5], 2, 4, &[]);
+        assert_eq!(
+            o[0],
+            vec![0.0; 4],
+            "a new rack whose only chain is off must stay silent"
+        );
+        // The moved rack keeps its own ramp state, and a new playing rack starts at its
+        // gains: no dip.
+        let mut t = track(1);
+        t.slots = vec![
+            Slot::Rack {
+                enabled: true,
+                chains: vec![chain(vec![gain(1.0)])],
+            },
+            r1,
+        ];
+        e.install(Engine::build(vec![t, master(2)], SR, 4));
+        let o = run(&mut e, &[0.5, 0.5], 2, 4, &[]);
+        assert_eq!(o[0], vec![0.5; 4]);
+    }
+
+    #[test]
+    fn send_ramp_state_follows_the_return_when_returns_are_reordered() {
+        let mk = |sends: Vec<f32>, swap: bool| {
+            let mut t = track(1);
+            t.out = Out::SendsOnly;
+            t.sends = sends;
+            let mut a = cfg(2, Kind::Return);
+            a.out = Out::Ext(Input::Stereo(0));
+            a.out_ports = Ports { off: 0, n: 4 };
+            let mut b = cfg(3, Kind::Return);
+            b.out = Out::Ext(Input::Stereo(1));
+            b.out_ports = Ports { off: 0, n: 4 };
+            let mut m = master(4);
+            m.out = Out::Ext(Input::None);
+            if swap { vec![t, b, a, m] } else { vec![t, a, b, m] }
+        };
+        let mut e = engine(mk(vec![0.0, DB_OFF], false), 4);
+        run(&mut e, &[0.5, 0.5], 4, 4, &[]);
+        run(&mut e, &[0.5, 0.5], 4, 4, &[]);
+        e.install(Engine::build(mk(vec![DB_OFF, 0.0], true), SR, 4));
+        let o = run(&mut e, &[0.5, 0.5], 4, 4, &[]);
+        assert_eq!(o[2], vec![0.0; 4], "return B receives a send that is off");
+        assert_eq!(o[0], vec![0.5; 4], "return A's send restarted its ramp");
+    }
+
+    #[test]
+    fn inactive_master_still_runs_its_devices_from_the_first_block() {
+        let g = gain(0.0);
+        let mut m = master(2);
+        m.active = false;
+        m.slots = vec![Slot::Dev(g.clone())];
+        let mut e = engine(vec![track(1), m], 64);
+        let o = run(&mut e, &[1.0, 1.0], 2, 64, &[]);
+        assert!(
+            o.iter().flatten().all(|&v| v == 0.0),
+            "dry signal past a muting Master device: {:?}",
+            &o[0][..4]
+        );
+        assert_eq!(calls(&g), 1);
     }
 }

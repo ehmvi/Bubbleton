@@ -24,7 +24,7 @@ use jack::{
     Port, PortFlags, PortId, ProcessHandler, ProcessScope, Unowned,
 };
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -224,6 +224,9 @@ struct Status {
     block: AtomicU32,
     /// Another client registered ports or itself (after settling); taken by `devices_changed`.
     changed: AtomicBool,
+    /// Set when the [`Backend`] goes. Another thread may hold the client a moment longer: its
+    /// callback must not run the engine beside the next backend.
+    stopped: AtomicBool,
 }
 
 impl Status {
@@ -237,6 +240,7 @@ impl Status {
             sr: AtomicU32::new(0),
             block: AtomicU32::new(0),
             changed: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
         }
     }
 
@@ -293,6 +297,16 @@ impl ProcessHandler for Proc {
         let frames = n as usize;
         self.st.frames.store(n, Ordering::Relaxed);
         self.st.cycles.fetch_add(1, Ordering::Relaxed);
+        if self.st.stopped.load(Ordering::Acquire) {
+            for p in self.cur.outs.iter().flatten() {
+                // SAFETY: as below.
+                let b = unsafe { p.buffer(n) };
+                if !b.is_null() {
+                    unsafe { std::slice::from_raw_parts_mut(b as *mut f32, frames) }.fill(0.0);
+                }
+            }
+            return Control::Continue;
+        }
 
         // Covariance turns the stored `'static` lists into lists of this cycle's lifetime.
         let mut ins: Vec<&[f32]> = std::mem::take(&mut self.ins);
@@ -340,6 +354,7 @@ impl ProcessHandler for Proc {
     }
 
     fn buffer_size(&mut self, _: &Client, size: Frames) -> Control {
+        fence(Ordering::SeqCst);
         let known = self.st.block.load(Ordering::Relaxed);
         if known != 0 && known != size {
             self.st.restart.store(true, Ordering::Relaxed);
@@ -360,6 +375,7 @@ impl NotificationHandler for Notif {
     }
 
     fn sample_rate(&mut self, _: &Client, srate: Frames) -> Control {
+        fence(Ordering::SeqCst);
         let known = self.st.sr.load(Ordering::Relaxed);
         if known != 0 && known != srate {
             self.st.restart.store(true, Ordering::Relaxed);
@@ -408,6 +424,9 @@ fn spawn_reconnector(
                 std::thread::sleep(Duration::from_millis(100));
                 while rx.try_recv().is_ok() {}
                 let Some(live) = live.upgrade() else { break };
+                if st.stopped.load(Ordering::Acquire) {
+                    break;
+                }
                 let links = links.lock().clone();
                 let c = live.ac.as_client();
                 for (a, b) in &links {
@@ -600,10 +619,17 @@ impl Backend {
             }
         }
         let sr = c.sample_rate();
+        let quantum = c.buffer_size();
         let seen = st.frames.load(Ordering::Relaxed);
-        let block = if seen != 0 { seen } else { c.buffer_size() };
+        let block = if seen != 0 { seen } else { quantum };
         st.sr.store(sr, Ordering::Relaxed);
         st.block.store(block, Ordering::Relaxed);
+        // A change notified before these stores found 0 and was ignored: look once more. With
+        // the fences in the handlers, either they see the stores or this sees the change.
+        fence(Ordering::SeqCst);
+        if c.sample_rate() != sr || c.buffer_size() != quantum {
+            st.restart.store(true, Ordering::Relaxed);
+        }
         let info = make_info(sr, block as usize, main_in.ports.len(), main_out.ports.len(), &out_dev);
 
         let links = Arc::new(Mutex::new(Vec::new()));
@@ -891,11 +917,20 @@ impl Backend {
 
 impl Drop for Backend {
     fn drop(&mut self) {
-        let mut l = LIVE.lock();
-        if l.as_ref()
-            .is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&self.live)))
+        self.st.stopped.store(true, Ordering::Release);
         {
-            *l = None;
+            let mut l = LIVE.lock();
+            if l.as_ref()
+                .is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&self.live)))
+            {
+                *l = None;
+            }
+        }
+        // The reconnect thread or a listing may still hold the client a moment. Let it
+        // close before the next backend registers a client of the same name.
+        let t0 = Instant::now();
+        while Arc::strong_count(&self.live) > 1 && t0.elapsed() < Duration::from_millis(200) {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }

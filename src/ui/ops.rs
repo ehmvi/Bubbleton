@@ -89,6 +89,27 @@ pub fn exec(app: &mut App, cmd: Cmd) {
     if app.browser.is_some() && strip_ids(app) != ids_before {
         app.browser = None;
     }
+    // The inline rename names its strip by index too: when that index now names another strip
+    // (after an insert, duplicate, group, ungroup, delete or move), the rename ends, so its
+    // text is never committed to another strip.
+    if app
+        .rename
+        .as_ref()
+        .is_some_and(|r| ids_before.get(r.0) != app.chans.get(r.0).map(|c| &c.s.id))
+    {
+        app.rename = None;
+    }
+    // The Save Rack dialog names its strip by index as well: it follows its strip by id
+    // through every strip operation, and closes when the strip is gone.
+    if let Some(d) = &mut app.dialog_ui.save_rack {
+        match ids_before
+            .get(d.strip)
+            .and_then(|id| app.chans.iter().position(|c| c.s.id == *id))
+        {
+            Some(i) => d.strip = i,
+            None => app.dialog_ui.save_rack = None,
+        }
+    }
     fix_refs(app);
 }
 
@@ -237,11 +258,22 @@ fn set_selected(app: &mut App, field: fn(&mut Strip) -> &mut bool) {
 
 // ---- tree helpers (strip-ops terms) ---------------------------------------------------------
 
+/// The id of the group strip `s` sits in, 0 for none. Only tracks and groups can be inside a
+/// group: a `parent` on a Return or the Master (a file may carry one) is ignored, so no group
+/// operation takes them along or reaches past the track section.
+fn parent_of(s: &Strip) -> u32 {
+    if matches!(s.kind, Kind::Track | Kind::Group) {
+        s.parent
+    } else {
+        0
+    }
+}
+
 /// True if following `parent` links from `j` reaches `g` (the ancestor test of strip-ops).
 fn descends(ch: &[Channel], j: usize, g: usize) -> bool {
     let mut at = j;
     for _ in 0..ch.len() {
-        let p = ch[at].s.parent;
+        let p = parent_of(&ch[at].s);
         let Some(a) = ch.iter().position(|c| c.s.id == p && c.s.kind == Kind::Group) else {
             return false;
         };
@@ -272,7 +304,7 @@ fn siblings(ch: &[Channel], c: usize) -> Vec<(usize, usize)> {
     (0..ch.len())
         .filter(|&s| {
             let k = ch[s].s.kind;
-            k != Kind::Master && (k == Kind::Return) == fam && ch[s].s.parent == me.s.parent
+            k != Kind::Master && (k == Kind::Return) == fam && parent_of(&ch[s].s) == parent_of(&me.s)
         })
         .map(|s| (s, block_end(ch, s)))
         .collect()
@@ -361,6 +393,10 @@ pub fn select(app: &mut App, i: usize, shift: bool, ctrl: bool) {
 }
 
 fn commit_rename(app: &mut App, i: usize) {
+    // A commit for another strip than the one being renamed is stale.
+    if app.rename.as_ref().is_none_or(|r| r.0 != i) {
+        return;
+    }
     let Some((_, buf)) = app.rename.take() else { return };
     let t = buf.trim();
     if let Some(ch) = app.chans.get_mut(i)
@@ -374,6 +410,7 @@ fn commit_rename(app: &mut App, i: usize) {
 // ---- insert (ui-main 2.11) -------------------------------------------------------------------
 
 fn insert_strip(app: &mut App, kind: Kind, midi: bool) {
+    let Some(&id) = fresh_ids(app, 1).first() else { return };
     let len = app.chans.len();
     let k = app.n_tracks();
     let n_ret = app.n_returns();
@@ -384,6 +421,7 @@ fn insert_strip(app: &mut App, kind: Kind, midi: bool) {
     if kind == Kind::Return {
         s = Strip::new(Kind::Return, "Return", colour, 0);
         pos = len.saturating_sub(1);
+        fit_sends(app);
         for ch in &mut app.chans[..k] {
             ch.s.sends.push(model::DB_OFF);
         }
@@ -405,8 +443,7 @@ fn insert_strip(app: &mut App, kind: Kind, midi: bool) {
             pos = k;
         }
     }
-    let strips: Vec<Strip> = app.chans.iter().map(|c| c.s.clone()).collect();
-    s.id = model::next_id(&strips);
+    s.id = id;
     app.chans.insert(pos, Channel::new(s));
     app.sel = vec![pos];
     app.cur = pos;
@@ -414,8 +451,28 @@ fn insert_strip(app: &mut App, kind: Kind, midi: bool) {
     app.touch_structure();
 }
 
-fn max_id(app: &App) -> u32 {
-    app.chans.iter().map(|c| c.s.id).max().unwrap_or(0)
+/// Gives every track and group exactly one send level per Return, before an edit of the
+/// Return list. A list from a file may be longer (`model::repair` pads only short ones): its
+/// extra levels belong to no Return, so a new Return must not pick one up and a reorder must
+/// not skip the list.
+fn fit_sends(app: &mut App) {
+    let (k, n) = (app.n_tracks(), app.n_returns());
+    for ch in &mut app.chans[..k] {
+        ch.s.sends.resize(n, model::DB_OFF);
+    }
+}
+
+/// `n` ids for new strips ([`model::fresh_ids`]), none in use and none retired (removed since
+/// the last engine rebuild, so that no new strip inherits a removed one's maps, sidechain
+/// sources or engine state).
+fn fresh_ids(app: &App, n: usize) -> Vec<u32> {
+    let taken = app
+        .chans
+        .iter()
+        .map(|c| c.s.id)
+        .chain(app.core.retired.iter().copied())
+        .collect();
+    model::fresh_ids(&taken, n)
 }
 
 // ---- delete (strip-ops 2.2) ------------------------------------------------------------------
@@ -442,6 +499,7 @@ pub fn delete_strip(app: &mut App, i: usize) {
         Kind::Master => return,
         Kind::Return => {
             let j = i - k;
+            fit_sends(app);
             for ch in &mut app.chans[..k] {
                 if j < ch.s.sends.len() {
                     ch.s.sends.remove(j);
@@ -457,11 +515,7 @@ pub fn delete_strip(app: &mut App, i: usize) {
     for ch in app.chans.drain(i..e) {
         device::close_editors(&ch.live);
     }
-    // Its id may be reused by the next new strip: an armed control of it must not bind there.
-    if app.armed.is_some_and(|t| gone.contains(&t.strip())) {
-        app.armed = None;
-    }
-    app.map_ctrls.retain(|(_, t)| !gone.contains(&t.strip()));
+    forget_strips(app, &gone);
     let n = e - i;
     let mut cur = app.cur;
     if cur >= e {
@@ -472,11 +526,19 @@ pub fn delete_strip(app: &mut App, i: usize) {
     app.cur = cur.min(app.chans.len().saturating_sub(1));
     app.sel = vec![app.cur];
     app.devsel = None;
-    // A choice: an inline rename of a removed or shifted strip is cancelled.
-    if app.rename.as_ref().is_some_and(|r| r.0 >= i) {
-        app.rename = None;
-    }
     app.touch_structure();
+}
+
+/// After strips with ids `gone` were removed: a control armed on one of them is disarmed and
+/// its map controls are dropped (the id comes back to a new strip after the next engine
+/// rebuild, and an armed control must not bind there), and the ids are retired until then
+/// (see [`fresh_ids`]). Every strip removal in this module goes through here.
+fn forget_strips(app: &mut App, gone: &[u32]) {
+    if app.armed.is_some_and(|t| gone.contains(&t.strip())) {
+        app.armed = None;
+    }
+    app.map_ctrls.retain(|(_, t)| !gone.contains(&t.strip()));
+    app.core.retired.extend_from_slice(gone);
 }
 
 // ---- duplicate (strip-ops 2.3) ---------------------------------------------------------------
@@ -497,19 +559,22 @@ fn duplicate_selected(app: &mut App) {
         return;
     }
     let mut failed = Vec::new();
-    let mut first = 0;
+    let mut first = None;
     for &r in roots.iter().rev() {
         let e = block_end(&app.chans, r);
-        let base = max_id(app) + 1;
+        let ids = fresh_ids(app, e - r);
+        if ids.len() < e - r {
+            continue;
+        }
         let old: Vec<u32> = app.chans[r..e].iter().map(|c| c.s.id).collect();
         let copies: Vec<Channel> = app.chans[r..e]
             .iter()
-            .enumerate()
-            .map(|(n, c)| {
+            .zip(&ids)
+            .map(|(c, &id)| {
                 let mut s = c.s.clone();
-                s.id = base + n as u32;
-                if let Some(m) = old.iter().position(|&id| id == s.parent) {
-                    s.parent = base + m as u32;
+                s.id = id;
+                if let Some(&p) = old.iter().position(|&o| o == s.parent).and_then(|m| ids.get(m)) {
+                    s.parent = p;
                 }
                 let mut errs = Vec::new();
                 let live = device::load_chain_active(&s.plugins, s.active, sr, block, &mut errs);
@@ -520,8 +585,9 @@ fn duplicate_selected(app: &mut App) {
             })
             .collect();
         app.chans.splice(e..e, copies);
-        first = e;
+        first = Some(e);
     }
+    let Some(first) = first else { return };
     app.sel = vec![first];
     app.cur = first;
     if !failed.is_empty() {
@@ -566,18 +632,25 @@ fn reorder(app: &mut App, c: usize, target: usize) {
     if !permute(app, &order) {
         return;
     }
-    if is_return {
-        for ch in &mut app.chans {
-            if ch.s.sends.len() == n_ret && n_ret > 0 {
-                let old = ch.s.sends.clone();
-                for j in 0..n_ret {
-                    ch.s.sends[j] = old[order[k + j] - k];
-                }
-            }
+    // The Returns are `order[k..k + n_ret]`: slot `j` now holds the Return of old slot
+    // `from[j] - k`.
+    if is_return && let Some(from) = order.get(k..k + n_ret) {
+        fit_sends(app);
+        for ch in &mut app.chans[..k] {
+            let old = std::mem::take(&mut ch.s.sends);
+            ch.s.sends = from
+                .iter()
+                .map(|&o| {
+                    o.checked_sub(k)
+                        .and_then(|o| old.get(o))
+                        .copied()
+                        .unwrap_or(model::DB_OFF)
+                })
+                .collect();
         }
         // Send slot `o` before the move is slot `new_slot[o]` after it.
         let mut new_slot = vec![0; n_ret];
-        for (j, &o) in order[k..k + n_ret].iter().enumerate() {
+        for (j, &o) in from.iter().enumerate() {
             if let Some(slot) = o.checked_sub(k).and_then(|x| new_slot.get_mut(x)) {
                 *slot = j;
             }
@@ -635,6 +708,7 @@ pub fn visible_tracks(app: &App) -> Vec<usize> {
 fn group_selected(app: &mut App) {
     let roots = selected_roots(app);
     let Some(&first) = roots.first() else { return };
+    let Some(&id) = fresh_ids(app, 1).first() else { return };
     let len = app.chans.len();
     let mut moved = vec![false; len];
     for &r in &roots {
@@ -643,7 +717,7 @@ fn group_selected(app: &mut App) {
         }
     }
     let mut g = Strip::new(Kind::Group, "Group", app.chans[first].s.color, app.n_returns());
-    g.id = max_id(app) + 1;
+    g.id = id;
     g.parent = app.chans[first].s.parent;
     for &r in &roots {
         app.chans[r].s.parent = g.id;
@@ -675,12 +749,13 @@ pub fn ungroup(app: &mut App, i: usize) {
     }
     let (g, gp) = (ch.s.id, ch.s.parent);
     for c in &mut app.chans {
-        if c.s.parent == g {
+        if parent_of(&c.s) == g {
             c.s.parent = gp;
         }
     }
     let gone = app.chans.remove(i);
     device::close_editors(&gone.live);
+    forget_strips(app, &[g]);
     app.sel = vec![i];
     app.cur = i;
     // The spec keeps `devsel`; it is only moved with its strip so that it stays valid.
@@ -847,14 +922,16 @@ fn delete_dev(app: &mut App, loc: DevLoc) {
     descs.remove(i);
     live.remove(i);
     if chain.is_none() {
-        remap_devon(app, loc.strip, |j| removed_index(j, i));
+        top_devs_moved(app, loc.strip, |j| removed_index(j, i));
         shift_rack_devsel(app, loc.strip, |j| removed_index(j, i));
     }
     close_browser_after_dev_edit(app, loc.strip, chain, None);
     // A choice (spec silent): the selection is dropped if its device is gone, and follows
-    // its device if that moved down.
+    // its device if that moved down. A selection inside a rack of this strip has already
+    // followed its rack (or gone with it) in `shift_rack_devsel` above: its `dev` is a new
+    // index by now, so it must not be compared with `i` again.
     if let Some(d) = app.devsel {
-        if d == loc || (chain.is_none() && d.strip == loc.strip && d.dev == i) {
+        if d == loc {
             app.devsel = None;
         } else if let Some(j) = devsel_in(app, loc.strip, chain)
             && j > i
@@ -881,7 +958,7 @@ fn move_dev(app: &mut App, loc: DevLoc, delta: i32) {
     move_item(descs, old, new);
     live.move_item(old, new);
     if chain.is_none() {
-        remap_devon(app, loc.strip, |j| Some(moved_index(j, old, new)));
+        top_devs_moved(app, loc.strip, |j| Some(moved_index(j, old, new)));
         shift_rack_devsel(app, loc.strip, |j| Some(moved_index(j, old, new)));
     }
     close_browser_after_dev_edit(app, loc.strip, chain, None);
@@ -930,7 +1007,7 @@ fn move_dev_to(app: &mut App, from: DevLoc, mut to: DevLoc) {
             *index = new;
         } else {
             to.dev = new;
-            remap_devon(app, strip, |j| Some(moved_index(j, old, new)));
+            top_devs_moved(app, strip, |j| Some(moved_index(j, old, new)));
         }
     } else {
         let desc = descs.remove(old);
@@ -948,9 +1025,9 @@ fn move_dev_to(app: &mut App, from: DevLoc, mut to: DevLoc) {
                 app.missing_plugins.insert(desc.path.clone());
             }
             to.dev -= usize::from(old < to.dev);
-            remap_devon(app, strip, |j| removed_index(j, old));
+            top_devs_moved(app, strip, |j| removed_index(j, old));
         } else if target.is_none() {
-            remap_devon(app, strip, |j| Some(j + usize::from(j >= new)));
+            top_devs_moved(app, strip, |j| Some(j + usize::from(j >= new)));
         }
         let Some((dest, mut dest_live)) = list_mut(app, strip, split(to).0) else {
             return;
@@ -971,7 +1048,7 @@ fn move_dev_to(app: &mut App, from: DevLoc, mut to: DevLoc) {
                 ch.live.remove(rack);
             }
             ch.s.plugins.remove(rack);
-            remap_devon(app, strip, |j| removed_index(j, rack));
+            top_devs_moved(app, strip, |j| removed_index(j, rack));
             to.dev -= usize::from(rack < to.dev);
             close_browser_after_dev_edit(app, strip, None, None);
         }
@@ -1023,7 +1100,7 @@ fn duplicate_dev(app: &mut App, loc: DevLoc) {
         ll.insert(i + 1, l);
     }
     if chain.is_none() {
-        remap_devon(app, loc.strip, |j| Some(if j > i { j + 1 } else { j }));
+        top_devs_moved(app, loc.strip, |j| Some(if j > i { j + 1 } else { j }));
         shift_rack_devsel(app, loc.strip, |j| Some(if j > i { j + 1 } else { j }));
     }
     close_browser_after_dev_edit(app, loc.strip, chain, None);
@@ -1062,7 +1139,7 @@ fn group_into_rack(app: &mut App, loc: DevLoc) {
         ch.live[loc.dev] = Live::Rack(vec![vec![inner]]);
     }
     // The device is now inside the rack, where it cannot be a `DevOn` target.
-    remap_devon(app, loc.strip, |j| (j != loc.dev).then_some(j));
+    top_devs_moved(app, loc.strip, |j| (j != loc.dev).then_some(j));
     // The selected device keeps its selection inside the new rack (a choice).
     if app.devsel == Some(loc) {
         app.devsel = Some(DevLoc {
@@ -1225,6 +1302,26 @@ fn remap_targets(app: &mut App, f: impl Fn(Target) -> Option<Target>) {
     }
 }
 
+/// After an edit of the top-level device list of `strip`, everything that names one of its
+/// devices by index follows that device: `f(old index)` gives the new index, `None` when the
+/// device is no longer a top-level device. That is the `DevOn` maps, the Save Rack dialog
+/// (closed when its rack is gone, so Save never writes another rack) and the chain shown in
+/// each rack.
+fn top_devs_moved(app: &mut App, strip: usize, f: impl Fn(usize) -> Option<usize>) {
+    if let Some(d) = &mut app.dialog_ui.save_rack
+        && d.strip == strip
+    {
+        match f(d.dev) {
+            Some(n) => d.dev = n,
+            None => app.dialog_ui.save_rack = None,
+        }
+    }
+    if let Some(id) = app.chans.get(strip).map(|c| c.s.id) {
+        app.dev_ui.remap_racks(id, &f);
+    }
+    remap_devon(app, strip, f);
+}
+
 /// `DevOn` maps of strip `strip` follow its top-level devices: `f(old index)` gives the new
 /// index, `None` when the device is no longer a top-level device.
 fn remap_devon(app: &mut App, strip: usize, f: impl Fn(usize) -> Option<usize>) {
@@ -1268,15 +1365,22 @@ fn removed_index(j: usize, i: usize) -> Option<usize> {
     }
 }
 
-/// Drops references that no longer name anything (device selection, rename).
+/// Drops a device selection that no longer names a device, and closes a Save Rack dialog
+/// that no longer names a rack.
 fn fix_refs(app: &mut App) {
     if let Some(d) = app.devsel
         && !dev_exists(app, d)
     {
         app.devsel = None;
     }
-    if app.rename.as_ref().is_some_and(|r| r.0 >= app.chans.len()) {
-        app.rename = None;
+    if let Some(d) = &app.dialog_ui.save_rack
+        && !app
+            .chans
+            .get(d.strip)
+            .and_then(|c| c.s.plugins.get(d.dev))
+            .is_some_and(|p| p.is_rack())
+    {
+        app.dialog_ui.save_rack = None;
     }
 }
 

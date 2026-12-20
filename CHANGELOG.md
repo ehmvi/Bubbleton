@@ -9,6 +9,35 @@ What changed in each version of Bubbleton. The format follows
 ### Fixed
 
 - Send letters now sit beside the knobs in the expanded mixer so the arcs stay clear of the labels.
+- A NaN or infinite sample from a plugin no longer becomes full-scale DC in the Limiter, and
+  the IR Loader's convolver and IR Capture read such samples as silence.
+- Out-of-range values in session, preset and rack files (levels, pans, MIDI map ranges, strip
+  ids) are brought into range when loaded. They can no longer silence the mix, drive a fader
+  far past its top, or make the next start reset the session.
+- A session whose strips had to be replaced by the defaults no longer keeps MIDI maps that
+  would move those default strips.
+- MIDI tracks release every held note when switched off or when their channel changes.
+- Reordering Returns or adding a rack no longer makes a brief level jump, the Master's
+  devices run from the first block, and a strip switched back on is never heard without its
+  devices.
+- Strip and device edits keep sends, MIDI maps, the armed control, the inline rename, the
+  rack selection and the Save Rack and Load IR dialogs on the strip or device they belong
+  to. Moving a Return can no longer crash on a session where a Return sat in a group.
+- The loudness meter stays stable at very low sample rates, a very loud impulse response is
+  normalised instead of muted, the Utility's output no longer depends on the block size, and
+  IR Capture keeps a finished recording when Capture is clicked again at once.
+- MIDI input no longer takes a lock on the audio thread, and MIDI messages with data bytes
+  above 127 are refused.
+- Plugins that report absurd values (VST3 stream positions, view sizes, bus and channel
+  counts, timer intervals; VST2 chunk lengths and channel counts) can no longer crash the
+  host or make it write past its buffers. A VST3 bundle reached through two paths is loaded
+  once.
+- macOS: audio between devices with slightly different clocks no longer drops out every few
+  minutes, and passes unchanged when the clocks agree.
+- Linux: a JACK rate or buffer-size change during start-up is noticed, and a backend being
+  replaced no longer runs the mixer beside its successor.
+- The single-instance listener no longer uses a full CPU core when it cannot accept
+  connections.
 
 ## [0.1.0] - 2026-12-19
 

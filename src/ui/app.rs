@@ -71,6 +71,11 @@ pub struct State {
     session_path: Option<std::path::PathBuf>,
     /// The last audio start failed for want of a server: when it was last looked for.
     no_server: Option<Instant>,
+    /// Ids of strips removed since the engine last installed the strip list. `ops` hands none
+    /// of them to a new strip until then: `Engine::install` would carry the removed strip's
+    /// ramps, held notes and loudness to it, and the prune of maps and sidechain sources in
+    /// `rebuild_engine` would miss it.
+    pub(super) retired: Vec<u32>,
 }
 
 /// Copies the state of the built-in devices of a chain (racks included) into their
@@ -373,7 +378,6 @@ impl App {
         }
         self.poll_scan();
         self.midi_tick();
-        self.sync_unloaded_devices();
         if !self.need_rebuild {
             self.sync_sidechains();
         }
@@ -479,7 +483,12 @@ impl App {
     /// Brings the engine up to date: a rebuild if `need_rebuild`, else a parameter sync if
     /// `need_sync` (a sync that reports a mismatch falls back to a rebuild); clears both flags.
     /// Called by `tick` and at the end of every frame, so a control change is heard at once.
+    ///
+    /// Devices are loaded and unloaded first, to match what the strips, racks, chains and
+    /// devices now switch on: the engine never gets a strip switched on with the devices it
+    /// needs still unloaded, which would play it dry for a frame.
     pub fn flush_engine(&mut self) {
+        self.sync_unloaded_devices();
         if self.need_rebuild {
             self.rebuild_engine();
         } else if self.need_sync {
@@ -510,6 +519,7 @@ impl App {
         let cfgs = self.build_cfgs();
         let (sr, block) = self.rate_block();
         self.engine.rebuild(cfgs, sr, block);
+        self.core.retired.clear();
     }
 
     /// Stops audio, starts it again with `sess.audio`, prepares every device for the new rate
@@ -813,6 +823,11 @@ impl App {
         let mut strips = p.strips;
         model::repair(&mut strips);
         self.chans = strips.into_iter().map(Channel::new).collect();
+        // The preset's strips are new strips, even those with the id of a strip they replace:
+        // the engine is emptied first, so that installing them carries none of the old strips'
+        // ramps, held notes or loudness over (`Engine::install` keeps those by id and kind).
+        let (sr, block) = self.rate_block();
+        self.engine.rebuild(Vec::new(), sr, block);
         self.sess.maps = p.maps;
         self.sel = vec![0];
         self.cur = 0;
@@ -821,6 +836,9 @@ impl App {
         self.armed = None;
         // Choice: an open browser would target a strip of the old list.
         self.browser = None;
+        // The Save Rack dialog names a rack of the old list, perhaps by a strip index and id
+        // the preset reuses.
+        self.dialog_ui.save_rack = None;
         self.sess.preset = name.to_string();
         self.touch_structure();
         self.request_load(LoadWhy::Preset(name.to_string()));
@@ -926,6 +944,9 @@ impl App {
     /// Status text and engine/audio start after a load.
     fn finish_load(&mut self, failed: Vec<String>, why: LoadWhy) {
         self.loading = self.core.pending.is_some();
+        // The loader followed the on/off states of when it started: devices switched on since
+        // are loaded before the engine is built from the list.
+        self.sync_unloaded_devices();
         let list = failed.join(", ");
         match why {
             LoadWhy::Start => {
@@ -1967,6 +1988,8 @@ mod tests {
         app.cur = 3;
         app.armed = Some(Target::Vol(1));
         app.sess.preset.clear();
+        app.chans[0].s.plugins.push(PluginDesc::rack());
+        super::super::dialogs::open_save_rack(&mut app, 0, 0, "Rack".into());
         app.load_preset("Live Set");
         assert_eq!(app.chans[0].s.name, "Voice");
         assert_eq!(app.chans[0].s.vol, -3.0);
@@ -1975,6 +1998,7 @@ mod tests {
         assert_eq!(app.cur, 0);
         assert_eq!(app.armed, None);
         assert_eq!(app.sess.preset, "Live Set");
+        assert!(app.dialog_ui.save_rack.is_none());
         assert!(app.loading);
         // The loader waits for the second tick; the default session has no plugins.
         app.last_save = Instant::now();
@@ -2015,5 +2039,80 @@ mod tests {
         assert!(existed);
         assert_eq!(s.strips[0].name, "Voice");
         assert_eq!(s.maps.len(), 1);
+    }
+
+    #[test]
+    fn reactivated_strip_is_not_synced_without_its_devices() {
+        let mut app = default_app();
+        let _dev = loaded_limiter(&mut app, 0);
+        app.rebuild_engine();
+        app.chans[0].s.active = false;
+        app.touch();
+        app.flush_engine();
+        app.tick();
+        assert!(matches!(app.chans[0].live[0], Live::Unloaded));
+        app.chans[0].s.active = true;
+        app.touch();
+        app.flush_engine();
+        assert!(
+            matches!(app.chans[0].live[0], Live::Dev(_)),
+            "engine synced: strip on, limiter not loaded"
+        );
+    }
+
+    #[test]
+    fn devices_switched_on_during_a_load_are_loaded_before_the_engine_build() {
+        let mut app = default_app();
+        app.chans[0].s.plugins = vec![PluginDesc::builtin(model::BUILTIN_LIMITER, "Limiter")];
+        // As the loader leaves a strip that was off when it started.
+        app.chans[0].live = vec![Live::Unloaded];
+        app.loading = true;
+        app.finish_load(Vec::new(), LoadWhy::Preset("P".into()));
+        assert!(matches!(app.chans[0].live[0], Live::Dev(_)));
+    }
+
+    /// A preset's strips are other strips than the ones they replace, even where their ids
+    /// are the same: none inherits the engine state (here a fader ramp) of the strip it
+    /// replaces.
+    #[test]
+    fn preset_strips_start_fresh_in_the_engine() {
+        // The engine strips as `rebuild_engine` builds them, fed by channels 1/2 and writing
+        // to 1/2 (there is no audio backend to give them ports).
+        let install = |app: &App| {
+            let mut cfgs = app.build_cfgs();
+            for c in &mut cfgs {
+                c.in_ports = Ports { off: 0, n: 2 };
+                c.out_ports = Ports { off: 0, n: 2 };
+            }
+            app.engine.rebuild(cfgs, 48000.0, 64);
+        };
+        let mut app = default_app();
+        app.chans[0].s.sends = vec![model::DB_OFF; 2];
+        install(&app);
+        // Track 1 at 0 dB: its gain has reached it.
+        assert!(engine_out(&app) > 0.4);
+        let mut strips: Vec<Strip> = app.chans.iter().map(|c| c.s.clone()).collect();
+        strips[0].vol = model::DB_OFF;
+        strips[0].name = "Quiet".into();
+        app.apply_preset(
+            "P",
+            Preset {
+                strips,
+                maps: Vec::new(),
+            },
+        );
+        install(&app);
+        assert_eq!(app.chans[0].s.name, "Quiet");
+        // The first block: a strip that carried the old one's gain would fade out from 0 dB.
+        let one = vec![0.5f32; 64];
+        let mut o1 = vec![0.0f32; 64];
+        let mut o2 = vec![0.0f32; 64];
+        let mut outs: Vec<&mut [f32]> = vec![&mut o1, &mut o2];
+        app.engine
+            .engine
+            .lock()
+            .process(&[one.as_slice(), one.as_slice()], &mut outs, 64, &[]);
+        let peak = o1.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(peak < 1e-3, "peak {peak}");
     }
 }

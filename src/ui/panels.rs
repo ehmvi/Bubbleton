@@ -11,8 +11,8 @@ use crate::dsp::tuner;
 use eframe::egui;
 use egui::{Align2, Id, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 /// Row pitch, row height and control width (ui-devices 2.5).
@@ -39,7 +39,8 @@ pub struct State {
     /// "rate" bar can move over several frames of small pointer moves.
     drag: Option<(Id, f32)>,
     /// An open "Load IR..." dialog: the IR Loader it is for and the channel its thread answers on.
-    dialog: Option<(DeviceRef, Receiver<Option<PathBuf>>)>,
+    /// Weak, so that an open dialog keeps no device alive after it left its chain.
+    dialog: Option<(Weak<crate::device::Device>, Receiver<Option<PathBuf>>)>,
 }
 
 /// Draws the panel of a built-in device. `rect` is the tile's body field
@@ -529,7 +530,7 @@ fn ir_loader(app: &mut App, ui: &mut egui::Ui, f: Rect, dev: &DeviceRef) {
     };
     let (l, r) = button_rects(f);
     if widgets::button(ui, l, "Load IR...", false).clicked() && app.panel_ui.dialog.is_none() {
-        app.panel_ui.dialog = open_dialog().map(|rx| (dev.clone(), rx));
+        app.panel_ui.dialog = open_dialog().map(|rx| (Arc::downgrade(dev), rx));
     }
     if widgets::button(ui, r, "IR Folder", false).clicked() {
         open_ir_folder();
@@ -596,20 +597,43 @@ fn open_dialog() -> Option<Receiver<Option<PathBuf>>> {
 
 /// Loads the file a finished "Load IR..." dialog returned.
 fn poll_dialog(app: &mut App, ui: &egui::Ui) {
-    let Some((dev, rx)) = &app.panel_ui.dialog else { return };
-    match rx.try_recv() {
-        Err(TryRecvError::Empty) => {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-        }
-        Err(TryRecvError::Disconnected) | Ok(None) => app.panel_ui.dialog = None,
-        Ok(Some(path)) => {
-            if let Some(ldr) = dev.imp.as_any().downcast_ref::<IrLoader>() {
-                ldr.load_ir(&path);
-                app.dirty = true;
-            }
-            app.panel_ui.dialog = None;
-        }
+    if take_dialog_answer(app) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
     }
+}
+
+/// Takes the answer of an open "Load IR..." dialog, if it came; true while it is still open.
+/// The file goes to the IR Loader the dialog was opened for only if that instance is still in
+/// a chain: one that was deleted, or replaced by a new instance (its strip, rack, chain or
+/// itself switched off and on again, a preset load), does not get it, since its state would
+/// never be saved and its slot now holds another device.
+fn take_dialog_answer(app: &mut App) -> bool {
+    let Some((dev, rx)) = &app.panel_ui.dialog else {
+        return false;
+    };
+    let path = match rx.try_recv() {
+        Err(TryRecvError::Empty) => return true,
+        Err(TryRecvError::Disconnected) | Ok(None) => None,
+        Ok(Some(path)) => Some(path),
+    };
+    let dev = dev.upgrade().filter(|d| in_a_chain(app, d));
+    app.panel_ui.dialog = None;
+    if let (Some(path), Some(dev)) = (path, dev)
+        && let Some(ldr) = dev.imp.as_any().downcast_ref::<IrLoader>()
+    {
+        ldr.load_ir(&path);
+        app.dirty = true;
+    }
+    false
+}
+
+/// True if `dev` is a live device of some strip's chain (racks included).
+fn in_a_chain(app: &App, dev: &DeviceRef) -> bool {
+    let mut found = false;
+    for c in &app.chans {
+        crate::device::for_each(&c.live, &mut |d| found |= Arc::ptr_eq(d, dev));
+    }
+    found
 }
 
 #[cfg(test)]
@@ -881,5 +905,46 @@ mod tests {
         for _ in 0..3 {
             step(&mut app, vec![]);
         }
+    }
+
+    /// Answers a "Load IR..." dialog opened for `dev` with a file that does not exist; returns
+    /// the IR Loader's status after the answer was taken.
+    fn answer_dialog(app: &mut App, dev: &DeviceRef) -> String {
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.panel_ui.dialog = Some((Arc::downgrade(dev), rx));
+        assert!(take_dialog_answer(app), "no answer yet");
+        tx.send(Some(PathBuf::from("/nonexistent/room.wav"))).unwrap();
+        assert!(!take_dialog_answer(app));
+        assert!(app.panel_ui.dialog.is_none());
+        dev.imp.as_any().downcast_ref::<IrLoader>().unwrap().status_text()
+    }
+
+    #[test]
+    fn load_ir_answer_goes_only_to_a_loader_still_in_its_chain() {
+        let mut app = App::blank(Session::default());
+        let ldr = crate::device::load(&PluginDesc::builtin(BUILTIN_IRLOADER, ""), 48000.0, 256).unwrap();
+        app.chans[0].s.plugins = vec![PluginDesc::builtin(BUILTIN_IRLOADER, "IR Loader")];
+        app.chans[0].live = vec![crate::device::Live::Dev(ldr.clone())];
+        assert!(answer_dialog(&mut app, &ldr).contains("room.wav"));
+        assert!(app.dirty);
+
+        // Deleted, or replaced by a new instance: the file is dropped.
+        app.dirty = false;
+        let gone = crate::device::load(&PluginDesc::builtin(BUILTIN_IRLOADER, ""), 48000.0, 256).unwrap();
+        assert_eq!(answer_dialog(&mut app, &gone), "No IR loaded");
+        assert!(!app.dirty);
+
+        // Inside a rack it is found too.
+        app.chans[0].s.plugins = vec![PluginDesc::rack()];
+        app.chans[0].live = vec![crate::device::Live::Rack(vec![vec![Some(gone.clone())]])];
+        assert!(answer_dialog(&mut app, &gone).contains("room.wav"));
+
+        // The dialog holds no reference: a dropped device is released, and its answer ignored.
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.panel_ui.dialog = Some((Arc::downgrade(&ldr), rx));
+        drop(ldr);
+        tx.send(Some(PathBuf::from("/nonexistent/room.wav"))).unwrap();
+        assert!(!take_dialog_answer(&mut app));
+        assert!(app.panel_ui.dialog.is_none());
     }
 }

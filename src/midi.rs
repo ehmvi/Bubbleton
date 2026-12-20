@@ -10,55 +10,89 @@ use crate::dsp::gain::{FADER_UNITY, fader_db};
 use crate::engine::EngineHandle;
 use crate::model::{DB_OFF, Kind, Map, Strip, Target};
 use parking_lot::{Mutex, RwLock};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread::Thread;
+use std::time::Duration;
 
 pub struct Shared {
-    /// Copy of `Session::maps` for the audio and MIDI threads. The UI replaces it whenever its
-    /// list differs.
+    /// Copy of `Session::maps` for the MIDI thread. The UI replaces it, through
+    /// [`Shared::set_maps`] only, whenever its list differs.
     pub maps: RwLock<Vec<Map>>,
     /// True while MIDI Map Mode is on: the mapping thread then applies nothing.
     pub map_mode: AtomicBool,
     /// Messages waiting for the UI (Note Off, Note On, CC), in arrival order.
     pub ui_queue: Mutex<Vec<[u8; 3]>>,
-    tx: crossbeam_channel::Sender<[u8; 3]>,
-    rx: crossbeam_channel::Receiver<[u8; 3]>,
+    /// Audio side of the ring to the mapping thread. `rtrb` wants a single producer, and two
+    /// audio callbacks can run `from_audio` at once (an old and a new JACK client during a
+    /// restart), so the producer sits behind a lock that is only ever `try_lock`ed: a taken
+    /// lock drops the message instead of waiting. Since no thread ever waits on it, its unlock
+    /// never has anyone to wake and stays a single atomic operation.
+    tx: Mutex<rtrb::Producer<[u8; 3]>>,
+    /// Mapping side of the ring, until [`spawn`] moves it into the mapping thread.
+    rx: Mutex<Option<rtrb::Consumer<[u8; 3]>>>,
+    /// The mapping thread, once it runs, for the audio thread to unpark.
+    waker: OnceLock<Thread>,
+    /// One bit per CC key (channel * 128 + controller), set while a mapping has that key: what
+    /// the audio thread reads instead of `maps`. Even a `try_read` of a `parking_lot::RwLock`
+    /// is not enough there: dropping its guard while a writer is parked takes the parking
+    /// lot's bucket lock to wake that writer.
+    cc_mapped: [AtomicU64; CC_WORDS],
 }
+
+/// Messages the ring to the mapping thread holds.
+const RING_CAP: usize = 1024;
+
+/// Words of `Shared::cc_mapped`: 16 channels of 128 controllers.
+const CC_WORDS: usize = 16 * 128 / 64;
 
 /// Most messages kept for the UI. While the window is hidden nobody takes the queue, so the
 /// oldest entries are dropped beyond this.
 const UI_QUEUE_CAP: usize = 4096;
 
+/// Longest sleep of the mapping thread. Normally the audio thread unparks it at once; the
+/// timeout bounds the two cases where no unpark comes: a message pushed while the thread was
+/// still registering itself as `waker`, and the end of the last `Arc<Shared>` (shutdown).
+const PARK_TIMEOUT: Duration = Duration::from_millis(100);
+
 impl Shared {
     pub fn new() -> Arc<Shared> {
-        let (tx, rx) = crossbeam_channel::bounded(1024);
+        let (tx, rx) = rtrb::RingBuffer::new(RING_CAP);
         Arc::new(Shared {
             maps: RwLock::new(Vec::new()),
             map_mode: AtomicBool::new(false),
             ui_queue: Mutex::new(Vec::new()),
-            tx,
-            rx,
+            tx: Mutex::new(tx),
+            rx: Mutex::new(Some(rx)),
+            waker: OnceLock::new(),
+            cc_mapped: [const { AtomicU64::new(0) }; CC_WORDS],
         })
     }
 
-    /// Audio thread, realtime-safe (no allocation, no blocking). Routes one channel message:
-    /// forwards Note Off / Note On / CC to the mapping thread, and returns true if the message
-    /// must also be given to MIDI tracks (status 0x80..=0xEF, and not a CC whose key is mapped).
+    /// Audio thread, realtime-safe (no allocation, no blocking). Routes one channel message
+    /// (as `audio::channel_msg` gives it: data bytes 0..=127): forwards Note Off / Note On /
+    /// CC to the mapping thread, and returns true if the message must also be given to MIDI
+    /// tracks (status 0x80..=0xEF, and not a CC whose key is mapped).
     pub fn from_audio(&self, msg: [u8; 3]) -> bool {
         let [status, d1, _] = msg;
         let hi = status & 0xF0;
         if matches!(hi, 0x80 | 0x90 | 0xB0) {
-            // A full channel means the mapping thread is far behind: dropping beats blocking.
-            let _ = self.tx.try_send(msg);
-        }
-        if hi == 0xB0 {
-            // A writer holds the lock only for a moment; treating that moment as "not mapped"
-            // lets at most one CC through to MIDI tracks.
-            if let Some(maps) = self.maps.try_read()
-                && maps.iter().any(|m| matches(m, status, d1))
-            {
-                return false;
+            // A full ring means the mapping thread is far behind: dropping beats blocking.
+            // A busy producer means another callback is pushing: dropping beats waiting.
+            let pushed = self.tx.try_lock().is_some_and(|mut tx| tx.push(msg).is_ok());
+            if pushed && let Some(t) = self.waker.get() {
+                // `unpark` takes no lock: it swaps the thread's parker state and, only when
+                // the thread is parked, makes one wake call that does not wait (a futex wake
+                // on Linux, the matching kernel wake on macOS). Its release ordering makes the
+                // pushed message visible to the woken thread, and if the thread is not parked
+                // yet the token makes its next `park` return at once, so no wake-up is lost.
+                t.unpark();
             }
+        }
+        if let Some(k) = cc_key(status, d1)
+            && self.cc_mapped[k / 64].load(Ordering::Relaxed) & 1 << (k % 64) != 0
+        {
+            return false;
         }
         (0x80..=0xEF).contains(&status)
     }
@@ -72,6 +106,14 @@ impl Shared {
     pub fn set_maps(&self, maps: &[Map]) {
         if *self.maps.read() != maps {
             *self.maps.write() = maps.to_vec();
+            let mut bits = [0u64; CC_WORDS];
+            for k in maps.iter().filter_map(|m| cc_key(m.msg[0], m.msg[1])) {
+                bits[k / 64] |= 1 << (k % 64);
+            }
+            // Word by word: a CC read in between sees the old or the new state of its key.
+            for (w, b) in self.cc_mapped.iter().zip(bits) {
+                w.store(b, Ordering::Relaxed);
+            }
         }
     }
 
@@ -114,27 +156,62 @@ impl Shared {
     }
 }
 
-/// Starts the mapping thread (runs for the life of the process). For each message: when Map
-/// Mode is off and the message is a CC or a Note On with velocity > 0, applies every matching
-/// mapping to the engine under its lock (`Engine::apply_map`); then, always, queues the
-/// message for the UI and calls `crate::shell::request_repaint()`.
+/// Starts the mapping thread, which runs until the last `Arc<Shared>` is dropped (for the
+/// app: until the process ends). For each message: when Map Mode is off and the message is a
+/// CC or a Note On with velocity > 0, applies every matching mapping to the engine under its
+/// lock (`Engine::apply_map`); then, always, queues the message for the UI and calls
+/// `crate::shell::request_repaint()`. One `Shared` has one mapping thread: a second call does
+/// nothing.
 pub fn spawn(shared: Arc<Shared>, engine: EngineHandle) {
-    let rx = shared.rx.clone();
-    let res = std::thread::Builder::new().name("midi".into()).spawn(move || {
-        let mut found = Vec::new();
-        // `shared` owns a sender, so the channel never disconnects and this runs forever.
-        for msg in rx.iter() {
-            shared.handle(&engine, msg, &mut found);
-        }
-    });
-    if let Err(e) = res {
-        eprintln!("bubbleton: cannot start the MIDI thread: {e}");
+    match start(&shared, engine, PARK_TIMEOUT) {
+        Some(Err(e)) => eprintln!("bubbleton: cannot start the MIDI thread: {e}"),
+        Some(Ok(_)) => {}
+        None => eprintln!("bubbleton: the MIDI thread already runs"),
     }
+}
+
+/// [`spawn`] with its park timeout; `None` when the ring's consumer is already taken.
+fn start(
+    shared: &Arc<Shared>,
+    engine: EngineHandle,
+    timeout: Duration,
+) -> Option<std::io::Result<std::thread::JoinHandle<()>>> {
+    let mut rx = shared.rx.lock().take()?;
+    // A weak reference, so the thread does not keep `Shared` alive: it ends at its first wake
+    // after the last owner is gone.
+    let weak = Arc::downgrade(shared);
+    Some(std::thread::Builder::new().name("midi".into()).spawn(move || {
+        let mut found = Vec::new();
+        if let Some(sh) = weak.upgrade() {
+            // Registered before the first drain: a message pushed before this is seen by
+            // that drain or, in the narrow window where neither side sees the other, by the
+            // drain after the park timeout.
+            let _ = sh.waker.set(std::thread::current());
+        }
+        loop {
+            let Some(sh) = weak.upgrade() else {
+                return;
+            };
+            while let Ok(msg) = rx.pop() {
+                sh.handle(&engine, msg, &mut found);
+            }
+            // Not held while parked, so the last owner's drop really frees `Shared`.
+            drop(sh);
+            std::thread::park_timeout(timeout);
+        }
+    }))
 }
 
 /// True if `map` reacts to a message with this status byte and data1.
 pub fn matches(map: &Map, status: u8, d1: u8) -> bool {
     map.msg == [status, d1]
+}
+
+/// Index of a CC key in `Shared::cc_mapped`: channel * 128 + controller. `None` for other
+/// messages and for a controller above 127, which no device sends and which would alias the
+/// next channel's keys.
+fn cc_key(status: u8, d1: u8) -> Option<usize> {
+    (status & 0xF0 == 0xB0 && d1 <= 0x7F).then(|| usize::from(status & 0x0F) * 128 + usize::from(d1))
 }
 
 /// True for the messages that drive mappings and learning: every CC, and Note On with
@@ -177,10 +254,15 @@ pub fn apply_to_strip(strip: &mut Strip, map: &Map, status: u8, d2: u8) -> Appli
         0x90 if d2 > 0 => true,
         _ => return Applied::Nothing,
     };
-    let x = map.min + (map.max - map.min) * d2 as f32 / 127.0;
+    let x = map.position(d2);
     match map.target {
         Target::Vol(_) => {
-            strip.vol = if note { toggled_db(strip.vol) } else { fader_db(x) };
+            // `min`: the fader curve can overshoot its top by an ulp.
+            strip.vol = if note {
+                toggled_db(strip.vol)
+            } else {
+                fader_db(x).min(crate::model::VOL_MAX)
+            };
         }
         Target::Pan(_) => {
             strip.pan = if note { 0.0 } else { (2.0 * x - 1.0).clamp(-1.0, 1.0) };
@@ -192,11 +274,16 @@ pub fn apply_to_strip(strip: &mut Strip, map: &Map, status: u8, d2: u8) -> Appli
             *s = if note {
                 toggled_db(*s)
             } else {
-                fader_db(FADER_UNITY * x)
+                fader_db(FADER_UNITY * x).min(crate::model::SEND_MAX)
             };
         }
         _ if d2 == 0 => return Applied::Nothing,
-        Target::Active(_) => strip.active = !strip.active,
+        Target::Active(_) => match strip.kind {
+            // The Master always plays and has no activator: switched off, the UI would
+            // unload the devices the engine still runs.
+            Kind::Master => return Applied::Nothing,
+            _ => strip.active = !strip.active,
+        },
         Target::Solo(_) => match strip.kind {
             Kind::Master => strip.solo = false,
             // Choice: the engine never solos a Return by MIDI, so the model does not either.
@@ -332,6 +419,7 @@ pub fn range_db_text(target: Target, v: f32) -> String {
 mod tests {
     use super::*;
     use crate::model::PluginDesc;
+    use std::time::Instant;
 
     fn map(msg: [u8; 2], target: Target, min: f32, max: f32) -> Map {
         Map { msg, target, min, max }
@@ -339,6 +427,18 @@ mod tests {
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-4
+    }
+
+    /// Everything in the ring, oldest first (no mapping thread runs).
+    fn ring(sh: &Shared) -> Vec<[u8; 3]> {
+        let mut rx = sh.rx.lock();
+        let rx = rx.as_mut().unwrap();
+        std::iter::from_fn(|| rx.pop().ok()).collect()
+    }
+
+    /// Message number `i`: a CC whose two data bytes carry `i`.
+    fn seq_msg(i: u32) -> [u8; 3] {
+        [0xB0, (i >> 7 & 0x7F) as u8, (i & 0x7F) as u8]
     }
 
     #[test]
@@ -364,7 +464,7 @@ mod tests {
         // System messages: nowhere.
         assert!(!sh.from_audio([0xF8, 0, 0]));
         assert!(!sh.from_audio([0xF0, 1, 2]));
-        let got: Vec<[u8; 3]> = sh.rx.try_iter().collect();
+        let got: Vec<[u8; 3]> = ring(&sh);
         assert_eq!(
             got,
             vec![
@@ -379,20 +479,133 @@ mod tests {
     }
 
     #[test]
-    fn mapped_cc_passes_while_maps_are_written() {
+    fn mapped_cc_is_held_back_while_maps_are_locked() {
         let sh = Shared::new();
         sh.set_maps(&[map([0xB0, 7], Target::Vol(1), 0.0, 1.0)]);
-        let _w = sh.maps.write();
-        assert!(sh.from_audio([0xB0, 7, 1]));
+        // The audio thread never touches the lock, so a held one changes nothing.
+        let w = sh.maps.write();
+        assert!(!sh.from_audio([0xB0, 7, 1]));
+        assert!(sh.from_audio([0xB0, 8, 1]));
+        drop(w);
+        let r = sh.maps.read();
+        assert!(!sh.from_audio([0xB0, 7, 1]));
+        drop(r);
     }
 
     #[test]
-    fn full_channel_drops() {
+    fn cc_keys_follow_the_maps() {
         let sh = Shared::new();
-        for _ in 0..2000 {
-            sh.from_audio([0x90, 1, 1]);
+        // Every channel and controller, at both ends of a word.
+        let keys = [[0xB0, 0], [0xB0, 63], [0xB0, 64], [0xB0, 127], [0xBF, 0], [0xBF, 127]];
+        let maps: Vec<Map> = keys.iter().map(|&k| map(k, Target::Vol(1), 0.0, 1.0)).collect();
+        sh.set_maps(&maps);
+        for st in 0xB0..=0xBF {
+            for d1 in 0..=127 {
+                assert_eq!(sh.from_audio([st, d1, 1]), !keys.contains(&[st, d1]), "{st:#x} {d1}");
+            }
         }
-        assert_eq!(sh.rx.len(), 1024);
+        // A controller above 127 from a file maps nothing, and does not alias channel 2.
+        sh.set_maps(&[map([0xB0, 200], Target::Vol(1), 0.0, 1.0)]);
+        assert!(sh.from_audio([0xB1, 72, 1]));
+        assert!(sh.from_audio([0xB0, 7, 1]));
+        // Notes never hold anything back; an emptied list frees every key.
+        sh.set_maps(&[map([0x90, 7], Target::Vol(1), 0.0, 1.0)]);
+        assert!(sh.from_audio([0x90, 7, 1]));
+        sh.set_maps(&[]);
+        assert!(sh.cc_mapped.iter().all(|w| w.load(Ordering::Relaxed) == 0));
+    }
+
+    #[test]
+    fn full_ring_drops_the_newest() {
+        let sh = Shared::new();
+        for i in 0..2000u32 {
+            sh.from_audio(seq_msg(i));
+        }
+        let got = ring(&sh);
+        assert_eq!(got.len(), RING_CAP);
+        assert!(got.iter().zip(0..).all(|(&m, i)| m == seq_msg(i)));
+    }
+
+    #[test]
+    fn busy_producer_drops_instead_of_waiting() {
+        let sh = Shared::new();
+        let held = sh.tx.lock();
+        // Another callback holds the producer: the message is dropped, the call returns.
+        assert!(sh.from_audio([0x90, 60, 100]));
+        drop(held);
+        assert!(sh.from_audio([0x90, 61, 100]));
+        assert_eq!(ring(&sh), vec![[0x90, 61, 100]]);
+    }
+
+    #[test]
+    fn messages_from_another_thread_reach_the_ui_in_order() {
+        let sh = Shared::new();
+        spawn(sh.clone(), EngineHandle::new());
+        let n = 3000u32;
+        let producer = sh.clone();
+        std::thread::spawn(move || {
+            for i in 0..n {
+                producer.from_audio(seq_msg(i));
+            }
+        })
+        .join()
+        .unwrap();
+        // The ring may drop when the mapping thread falls behind, never reorder. Done when
+        // nothing new came for 200 ms.
+        let mut got = Vec::new();
+        let (t0, mut last) = (Instant::now(), Instant::now());
+        while last.elapsed() < Duration::from_millis(200) && t0.elapsed() < Duration::from_secs(10) {
+            let new = sh.take_ui();
+            if !new.is_empty() {
+                last = Instant::now();
+            }
+            got.extend(new);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let seqs: Vec<u32> = got.iter().map(|m| u32::from(m[1]) << 7 | u32::from(m[2])).collect();
+        assert!(seqs.len() >= RING_CAP, "{}", seqs.len());
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(seqs[..RING_CAP], (0..RING_CAP as u32).collect::<Vec<_>>()[..]);
+    }
+
+    #[test]
+    fn parked_thread_wakes_on_a_push() {
+        let sh = Shared::new();
+        // A park timeout far above the bound below: only the unpark can wake it in time.
+        start(&sh, EngineHandle::new(), Duration::from_secs(30))
+            .unwrap()
+            .unwrap();
+        let t = Instant::now();
+        while sh.waker.get().is_none() && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for i in 0..3 {
+            // Long enough for the thread to drain and park again.
+            std::thread::sleep(Duration::from_millis(50));
+            let t = Instant::now();
+            sh.from_audio([0xB0, 7, i]);
+            while sh.ui_queue.lock().is_empty() && t.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            assert_eq!(sh.take_ui(), vec![[0xB0, 7, i]], "woken after {:?}", t.elapsed());
+        }
+    }
+
+    #[test]
+    fn thread_ends_with_the_last_owner() {
+        let sh = Shared::new();
+        let h = start(&sh, EngineHandle::new(), Duration::from_millis(10))
+            .unwrap()
+            .unwrap();
+        sh.from_audio([0x90, 60, 100]);
+        assert!(start(&sh, EngineHandle::new(), Duration::from_millis(10)).is_none());
+        drop(sh);
+        let t = Instant::now();
+        while !h.is_finished() && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(h.is_finished());
+        h.join().unwrap();
     }
 
     #[test]
@@ -539,6 +752,10 @@ mod tests {
         assert!(!s.active);
         apply_to_strip(&mut s, &act, 0x90, 64);
         assert!(s.active);
+        // The Master has no activator: a map from a file cannot switch it off.
+        let mut m = Strip::new(Kind::Master, "M", 0, 0);
+        assert_eq!(apply_to_strip(&mut m, &act, 0xB0, 1), Applied::Nothing);
+        assert!(m.active);
 
         let solo = map([0xB0, 2], Target::Solo(1), 0.0, 1.0);
         apply_to_strip(&mut s, &solo, 0xB0, 127);
@@ -664,5 +881,33 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert_eq!(got, vec![[0xB0, 7, 64], [0x90, 60, 100], [0x80, 60, 0], [0xB0, 7, 1]]);
+    }
+    #[test]
+    fn cc_scaling_never_passes_the_control_tops() {
+        let mut s = track();
+        apply_to_strip(&mut s, &map([0xB0, 7], Target::Vol(1), 0.132, 1.0), 0xB0, 127);
+        assert!(s.vol <= crate::model::VOL_MAX, "{}", s.vol);
+        apply_to_strip(&mut s, &map([0xB0, 7], Target::Send(1, 0), 0.132, 1.0), 0xB0, 127);
+        assert!(s.sends[0] <= crate::model::SEND_MAX, "{}", s.sends[0]);
+        // Ranges a file can hold: out of 0..=1, reversed, NaN, infinite.
+        let (nan, inf) = (f32::NAN, f32::INFINITY);
+        for (min, max) in [
+            (100.0, 100.0),
+            (-5.0, 2.0),
+            (1.0, 0.0),
+            (nan, nan),
+            (-inf, inf),
+            (inf, -inf),
+        ] {
+            for d2 in 0..=127 {
+                for t in [Target::Vol(1), Target::Pan(1), Target::Send(1, 0)] {
+                    apply_to_strip(&mut s, &map([0xB0, 7], t, min, max), 0xB0, d2);
+                }
+                let ok = (-70.0..=crate::model::VOL_MAX).contains(&s.vol)
+                    && (-1.0..=1.0).contains(&s.pan)
+                    && (-70.0..=crate::model::SEND_MAX).contains(&s.sends[0]);
+                assert!(ok, "{min} {max} {d2}: {} {} {}", s.vol, s.pan, s.sends[0]);
+            }
+        }
     }
 }

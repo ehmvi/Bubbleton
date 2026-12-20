@@ -115,6 +115,10 @@ fn on_plugin_thread<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -
     }
 }
 
+/// Longest IRunLoop timer interval, one day; longer requests run at this interval.
+#[cfg(target_os = "linux")]
+const MAX_TIMER_MS: u64 = 24 * 3600 * 1000;
+
 #[cfg(target_os = "linux")]
 struct Reg {
     /// The handler pointer as the plugin gave it; identifies it for unregistering.
@@ -224,7 +228,8 @@ impl RunLoopCore {
             }
             let (hp, fired) = (h.to_com_ptr(), rl.fired.clone());
             let token = host_thread::add_timer(
-                ms,
+                // Any interval the plugin asks for must leave `Instant + interval` in range.
+                ms.min(MAX_TIMER_MS),
                 Box::new(move || {
                     fired.fetch_add(1, Ordering::Relaxed);
                     // SAFETY: the callback holds a reference on the handler.
@@ -282,6 +287,13 @@ impl RunLoopCore {
 // ---------------------------------------------------------------------------------------------
 // IPlugFrame
 
+/// The window size for a view rect from the plugin: each side at least 1 and at most
+/// `i32::MAX`, whatever the corners (an inverted or huge rect cannot overflow).
+pub fn view_size(rect: &ViewRect) -> (u32, u32) {
+    let side = |lo: i32, hi: i32| (i64::from(hi) - i64::from(lo)).clamp(1, i64::from(i32::MAX)) as u32;
+    (side(rect.left, rect.right), side(rect.top, rect.bottom))
+}
+
 /// The frame of one editor view: resizes its window and answers IRunLoop for the view.
 pub struct Frame {
     #[cfg(target_os = "linux")]
@@ -327,8 +339,7 @@ impl Frame {
     /// Plugin thread. Spec 2.11: resize the window to the rect, then `view.onSize(rect)`.
     /// No lock is held while the view runs, so it may call back in.
     fn resize_here(&self, view: *mut IPlugView, mut rect: ViewRect) -> tresult {
-        let w = (rect.right - rect.left).max(1) as u32;
-        let h = (rect.bottom - rect.top).max(1) as u32;
+        let (w, h) = view_size(&rect);
         match self.win.load(Ordering::Relaxed) {
             0 => *self.pending.lock() = Some((w, h)),
             win => editor::resize(win, w, h),
@@ -478,7 +489,11 @@ impl IComponentHandlerTrait for ComponentHandler {
 // ---------------------------------------------------------------------------------------------
 // IBStream
 
-/// A growable memory stream.
+/// Largest size a [`MemStream`] grows to through `write`: far above any real plugin state,
+/// small enough to allocate, and within the `u32` length prefix of the saved state.
+pub const MAX_STREAM: usize = 256 << 20;
+
+/// A growable memory stream, at most [`MAX_STREAM`] bytes once written to.
 pub struct MemStream {
     inner: Mutex<(Vec<u8>, i64)>,
 }
@@ -532,20 +547,30 @@ impl IBStreamTrait for MemStream {
         let mut g = self.inner.lock();
         let (data, pos) = &mut *g;
         let count = if n <= 0 || buffer.is_null() { 0 } else { n as usize };
-        if count > 0 {
-            let start = (*pos).max(0) as usize;
-            if data.len() < start + count {
-                data.resize(start + count, 0);
+        // The position is wherever the plugin seeked: a write that would end past the cap is
+        // refused whole, so the stream never grows beyond `MAX_STREAM`.
+        let end = (*pos)
+            .max(0)
+            .checked_add(count as i64)
+            .filter(|&e| e <= MAX_STREAM as i64);
+        let written = match end {
+            Some(end) if count > 0 => {
+                let (start, end) = (end as usize - count, end as usize);
+                if data.len() < end {
+                    data.resize(end, 0);
+                }
+                // SAFETY: the plugin gives `n` readable bytes.
+                unsafe { std::ptr::copy_nonoverlapping(buffer as *const u8, data.as_mut_ptr().add(start), count) };
+                *pos = end as i64;
+                count
             }
-            // SAFETY: the plugin gives `n` readable bytes.
-            unsafe { std::ptr::copy_nonoverlapping(buffer as *const u8, data.as_mut_ptr().add(start), count) };
-            *pos = (start + count) as i64;
-        }
+            _ => 0,
+        };
         if !done.is_null() {
             // SAFETY: valid out pointer or null.
-            unsafe { *done = count as int32 };
+            unsafe { *done = written as int32 };
         }
-        kResultOk
+        if written < count { kResultFalse } else { kResultOk }
     }
 
     unsafe fn seek(&self, offset: int64, mode: int32, result: *mut int64) -> tresult {
@@ -918,6 +943,9 @@ impl IAttributeListTrait for AttributeList {
     unsafe fn setBinary(&self, id: *const c_char, data: *const c_void, size: uint32) -> tresult {
         let bytes = if data.is_null() || size == 0 {
             Vec::new()
+        } else if size as usize > MAX_STREAM {
+            // The same bound as a state stream: a copy this large is refused, not attempted.
+            return kInvalidArgument;
         } else {
             // SAFETY: the plugin gives `size` readable bytes.
             unsafe { std::slice::from_raw_parts(data as *const u8, size as usize) }.to_vec()
@@ -1311,5 +1339,109 @@ mod tests {
         unsafe { assert_eq!(fp.resizeView(std::ptr::null_mut(), &mut r), kResultOk) };
         assert_eq!(f.take_pending(), Some((300, 200)));
         assert_eq!(f.take_pending(), None);
+    }
+
+    /// Positions and sizes a plugin can pass never panic or grow the stream past MAX_STREAM.
+    #[test]
+    fn vst3_host_stream_write_far_past_the_end() {
+        let s = MemStream::new();
+        let m: &MemStream = &s;
+        unsafe {
+            let mut r = 0;
+            assert_eq!(m.seek(i64::MAX, kIBSeekSet as i32, &mut r), kResultOk);
+            let mut byte = 7u8;
+            let mut done = -1;
+            let _ = m.write((&mut byte as *mut u8).cast(), 1, &mut done);
+            assert_eq!(done, 0);
+        }
+        assert!(s.bytes().is_empty());
+        unsafe {
+            let (mut r, mut got, mut done) = (0, -1, -1);
+            let mut buf = [0u8; 4];
+            // Reading far past the end gives nothing and keeps the position.
+            assert_eq!(m.read(buf.as_mut_ptr().cast(), 4, &mut got), kResultOk);
+            assert_eq!(got, 0);
+            m.tell(&mut r);
+            assert_eq!(r, i64::MAX);
+            // Relative seeks saturate instead of overflowing, both ways.
+            assert_eq!(m.seek(i64::MAX, kIBSeekCur as i32, &mut r), kResultOk);
+            assert_eq!(r, i64::MAX);
+            assert_eq!(m.seek(i64::MIN, kIBSeekEnd as i32, &mut r), kResultOk);
+            assert_eq!(r, 0);
+            // A write ending exactly at the cap is taken, one byte beyond is refused whole.
+            m.seek(MAX_STREAM as i64 - 1, kIBSeekSet as i32, &mut r);
+            assert_eq!(m.write(buf.as_mut_ptr().cast(), 2, &mut done), kResultFalse);
+            assert_eq!(done, 0);
+            assert!(s.bytes().is_empty());
+            assert_eq!(m.write(buf.as_mut_ptr().cast(), 1, &mut done), kResultOk);
+            assert_eq!(done, 1);
+            assert_eq!(s.bytes().len(), MAX_STREAM);
+            assert_eq!(m.write(buf.as_mut_ptr().cast(), i32::MAX, &mut done), kResultFalse);
+            assert_eq!(done, 0);
+        }
+    }
+
+    /// Any rect a view asks for gives a positive size without overflowing.
+    #[test]
+    fn vst3_host_resize_view_extreme_rect() {
+        // resizeView runs on the plugin thread, which a test cannot reach on macOS: there it
+        // is the process's main thread, and the test harness keeps that for itself.
+        if cfg!(target_os = "linux") {
+            let f = Frame::new();
+            let mut r = ViewRect {
+                left: -10,
+                top: i32::MIN,
+                right: i32::MAX,
+                bottom: 10,
+            };
+            unsafe {
+                assert_eq!(
+                    IPlugFrameTrait::resizeView(&*f, std::ptr::null_mut(), &mut r),
+                    kResultOk
+                )
+            };
+            let (w, h) = f.take_pending().expect("pending size");
+            assert!(w >= 1 && h >= 1);
+        }
+        let rect = |left, top, right, bottom| ViewRect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let max = i32::MAX as u32;
+        assert_eq!(view_size(&rect(-10, i32::MIN, i32::MAX, 10)), (max, max));
+        assert_eq!(view_size(&rect(i32::MAX, 0, i32::MIN, 0)), (1, 1));
+        assert_eq!(view_size(&rect(10, 20, 310, 220)), (300, 200));
+    }
+
+    /// Extreme sizes from a plugin are refused or bounded instead of panicking: a binary
+    /// attribute over MAX_STREAM, a timer interval that would overflow `Instant`.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn vst3_host_callbacks_bound_plugin_sizes() {
+        let a = AttributeList::new();
+        let l = a.as_com_ref::<IAttributeList>().unwrap();
+        let byte = 1u8;
+        // Refused before anything is read, so a one-byte buffer is enough.
+        unsafe {
+            assert_eq!(
+                l.setBinary(c"b".as_ptr(), (&byte as *const u8).cast(), u32::MAX),
+                kInvalidArgument
+            );
+            let (mut p, mut n): (*const c_void, u32) = (std::ptr::null(), 0);
+            assert_eq!(l.getBinary(c"b".as_ptr(), &mut p, &mut n), kResultFalse);
+        }
+
+        let th = ComWrapper::new(TestHandler {
+            fd_hits: Arc::new(AtomicU64::new(0)),
+            timer_hits: Arc::new(AtomicU64::new(0)),
+            dropped: Arc::new(AtomicBool::new(false)),
+        });
+        let tp = th.as_com_ref::<ITimerHandler>().unwrap().as_ptr();
+        let rl = RunLoopCore::new();
+        assert_eq!(rl.add_timer(tp, u64::MAX), kResultOk);
+        assert_eq!(rl.len(), 1);
+        rl.close();
     }
 }

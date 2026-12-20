@@ -85,84 +85,67 @@ impl Utility {
         // At width 100 % without mono, M + S and M - S are L and R; using them directly keeps a
         // default Utility bit-transparent (the mid/side round trip can be off by one ulp).
         let plain = w == 1.0 && !p.mono;
-        let (mut sl, mut sr) = self.s;
+        let (sl, sr) = self.s;
         let sign_l = if p.phase_l { -1.0f32 } else { 1.0f32 };
         let sign_r = if p.phase_r { -1.0f32 } else { 1.0f32 };
         let n = l.len().min(r.len());
         let (l, r) = (&mut l[..n], &mut r[..n]);
 
         // Settled gain fast path: either exact equality or f32 fixed point where another
-        // smoothing step rounds to the same float (bit-identical, and fully vectorisable).
+        // smoothing step rounds to the same float, so the gain no longer moves. Both paths run
+        // the same per-sample kernel, so the output is bit-identical however the host splits its
+        // blocks; the fast path only drops the (no-op) smoothing step and so vectorises.
         let settled = (sl + (tl - sl) * SMOOTH == sl) && (sr + (tr - sr) * SMOOTH == sr);
-        if settled {
-            if plain {
-                let gl = sl * sign_l;
-                let gr = sr * sign_r;
-                if gl != 1.0 {
-                    for yl in l.iter_mut() {
-                        *yl *= gl;
-                    }
-                }
-                if gr != 1.0 {
-                    for yr in r.iter_mut() {
-                        *yr *= gr;
-                    }
-                }
-            } else if p.mono {
-                let hl = 0.5 * sl;
-                let hr = 0.5 * sr;
-                for (yl, yr) in l.iter_mut().zip(r.iter_mut()) {
-                    let sum = *yl * sign_l + *yr * sign_r;
-                    *yl = sum * hl;
-                    *yr = sum * hr;
-                }
-            } else {
-                let hw = 0.5 * w;
-                let c_same = 0.5 + hw;
-                let c_cross = 0.5 - hw;
-                let a_ll = sign_l * c_same * sl;
-                let a_lr = sign_r * c_cross * sl;
-                let a_rl = sign_l * c_cross * sr;
-                let a_rr = sign_r * c_same * sr;
-                for (yl, yr) in l.iter_mut().zip(r.iter_mut()) {
-                    let (xl, xr) = (*yl, *yr);
-                    *yl = xl * a_ll + xr * a_lr;
-                    *yr = xl * a_rl + xr * a_rr;
-                }
-            }
-            return;
-        }
-
         if plain {
-            for (yl, yr) in l.iter_mut().zip(r.iter_mut()) {
-                sl += (tl - sl) * SMOOTH;
-                sr += (tr - sr) * SMOOTH;
-                *yl = *yl * sign_l * sl;
-                *yr = *yr * sign_r * sr;
+            if settled && sl * sign_l == 1.0 && sr * sign_r == 1.0 {
+                // `x * 1 * 1 == x`: skip the loop for a default Utility.
+                return;
             }
+            run(l, r, &mut self.s, (tl, tr), settled, |xl, xr, sl, sr| {
+                (xl * sign_l * sl, xr * sign_r * sr)
+            });
         } else if p.mono {
-            for (yl, yr) in l.iter_mut().zip(r.iter_mut()) {
-                sl += (tl - sl) * SMOOTH;
-                sr += (tr - sr) * SMOOTH;
-                let m = (*yl * sign_l + *yr * sign_r) * 0.5;
-                *yl = m * sl;
-                *yr = m * sr;
-            }
+            run(l, r, &mut self.s, (tl, tr), settled, |xl, xr, sl, sr| {
+                let m = (xl * sign_l + xr * sign_r) * 0.5;
+                (m * sl, m * sr)
+            });
         } else {
             let hw = 0.5 * w;
-            for (yl, yr) in l.iter_mut().zip(r.iter_mut()) {
-                sl += (tl - sl) * SMOOTH;
-                sr += (tr - sr) * SMOOTH;
-                let x_l = *yl * sign_l;
-                let x_r = *yr * sign_r;
+            run(l, r, &mut self.s, (tl, tr), settled, |xl, xr, sl, sr| {
+                let x_l = xl * sign_l;
+                let x_r = xr * sign_r;
                 let m = (x_l + x_r) * 0.5;
                 let s = (x_l - x_r) * hw;
-                *yl = (m + s) * sl;
-                *yr = (m - s) * sr;
-            }
+                ((m + s) * sl, (m - s) * sr)
+            });
         }
-        self.s = (sl, sr);
     }
+}
+
+/// Applies `kernel(xl, xr, sl, sr)` to every sample pair, stepping the smoothed gain `s`
+/// towards `t` before each sample unless it has `settled`.
+#[inline(always)]
+fn run(
+    l: &mut [f32],
+    r: &mut [f32],
+    s: &mut (f32, f32),
+    (tl, tr): (f32, f32),
+    settled: bool,
+    kernel: impl Fn(f32, f32, f32, f32) -> (f32, f32),
+) {
+    let (mut sl, mut sr) = *s;
+    if settled {
+        for (yl, yr) in l.iter_mut().zip(r.iter_mut()) {
+            (*yl, *yr) = kernel(*yl, *yr, sl, sr);
+        }
+        return;
+    }
+    for (yl, yr) in l.iter_mut().zip(r.iter_mut()) {
+        sl += (tl - sl) * SMOOTH;
+        sr += (tr - sr) * SMOOTH;
+        (*yl, *yr) = kernel(*yl, *yr, sl, sr);
+    }
+    *s = (sl, sr);
 }
 
 #[cfg(test)]
@@ -486,5 +469,63 @@ mod tests {
         // Half left: right side gets sqrt(2) * sin(pi/8), the left one is clipped to 1.
         let (hl, hr) = at(-0.5);
         assert!(close(hl, 1.0) && close(hr, 2f32.sqrt() * (std::f32::consts::PI / 8.0).sin()));
+    }
+    #[test]
+    fn block_size_does_not_matter_after_settling() {
+        let (l, r) = (noise(48000, 9), noise(48000, 10));
+        let p = Settings {
+            gain_db: 7.0,
+            width: 130.0,
+            balance: 0.3,
+            ..Settings::default()
+        };
+        let run = |block: usize| {
+            let mut u = Utility::new();
+            let (mut ol, mut or) = (l.clone(), r.clone());
+            for (cl, cr) in ol.chunks_mut(block).zip(or.chunks_mut(block)) {
+                u.process(cl, cr, &p);
+            }
+            (ol, or)
+        };
+        assert_eq!(run(1), run(48000));
+    }
+
+    #[test]
+    fn block_size_does_not_matter_after_settling_in_any_mode() {
+        // Plain (with phase flips), mono and mid/side, each through the settling point (where
+        // the fast path takes over) and well past it.
+        let (l, r) = (noise(48000, 11), noise(48000, 12));
+        let base = Settings {
+            gain_db: -5.0,
+            balance: -0.7,
+            ..Settings::default()
+        };
+        let modes = [
+            Settings { phase_l: true, ..base },
+            Settings { phase_r: true, ..base },
+            Settings {
+                mono: true,
+                phase_r: true,
+                ..base
+            },
+            Settings {
+                width: 40.0,
+                phase_l: true,
+                ..base
+            },
+        ];
+        for p in modes {
+            let run = |block: usize| {
+                let mut u = Utility::new();
+                let (mut ol, mut or) = (l.clone(), r.clone());
+                for (cl, cr) in ol.chunks_mut(block).zip(or.chunks_mut(block)) {
+                    u.process(cl, cr, &p);
+                }
+                (ol, or)
+            };
+            let whole = run(48000);
+            assert_eq!(run(1), whole, "{p:?}");
+            assert_eq!(run(333), whole, "{p:?}");
+        }
     }
 }

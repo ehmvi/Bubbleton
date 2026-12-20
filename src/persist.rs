@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 /// Reads `session.json`. Returns `(session, existed)`: a missing or unreadable file gives the
 /// default session, and `existed` says whether the file was there (used for "What's new").
-/// The strips are passed through `model::repair`.
+/// The strips are passed through `model::repair` and the maps through `model::clamp_maps`.
 pub fn load_session() -> (Session, bool) {
     load_session_from(&paths::session_file())
 }
@@ -38,16 +38,19 @@ pub fn load_session_from(path: &Path) -> (Session, bool) {
     };
     from_windows(&mut s);
     // Choice: a session whose strip order is broken (the preset check fails) gets the default
-    // strips, so the mixer always has its Master last; everything else in the file is kept.
+    // strips, so the mixer always has its Master last; everything else in the file but the
+    // maps is kept.
     let own_strips = model::valid_layout(&s.strips);
     if !own_strips {
         s.strips = Session::default().strips;
     }
-    // Maps name strip ids: when the file's own ids had to be renumbered, they would follow
-    // whichever strip now has each id, so they are dropped.
-    if model::repair(&mut s.strips) && own_strips {
+    // Maps name strip ids: when the file's strips were replaced, or their ids had to be
+    // renumbered, the maps would drive whichever strip now has each id, so they are dropped.
+    let renumbered = model::repair(&mut s.strips);
+    if !own_strips || renumbered {
         s.maps.clear();
     }
+    model::clamp_maps(&mut s.maps);
     (s, existed)
 }
 
@@ -160,7 +163,8 @@ pub fn save_preset_in(dir: &Path, name: &str, p: &Preset) -> std::io::Result<()>
 
 /// Reads and checks a preset file. Errors, as shown in the status line:
 /// "Could not load preset: {io or serde error}" or "Not a valid Bubbleton preset" (layout check
-/// `model::valid_layout`). On success the strips are passed through `model::repair`.
+/// `model::valid_layout`). On success the strips are passed through `model::repair` and the
+/// maps through `model::clamp_maps`.
 pub fn load_preset(path: &Path) -> Result<Preset, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("Could not load preset: {e}"))?;
     let mut p: Preset = serde_json::from_slice(&bytes).map_err(|e| format!("Could not load preset: {e}"))?;
@@ -170,6 +174,7 @@ pub fn load_preset(path: &Path) -> Result<Preset, String> {
     if model::repair(&mut p.strips) {
         p.maps.clear();
     }
+    model::clamp_maps(&mut p.maps);
     Ok(p)
 }
 
@@ -197,8 +202,13 @@ pub fn save_rack(name: &str, rack: &PluginDesc) -> Result<PathBuf, String> {
 pub fn load_rack_desc(path: &Path) -> Result<PluginDesc, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("Could not load rack: {e}"))?;
     let mut rack: PluginDesc = serde_json::from_str(&text).map_err(|e| format!("Could not load rack: {e}"))?;
-    let chains = rack.chains.as_mut().ok_or("Not a Bubbleton rack")?;
-    for chain in chains {
+    if rack.chains.is_none() {
+        return Err("Not a Bubbleton rack".into());
+    }
+    // The rack goes into a strip unchecked: its gains must be in range and finite, or the next
+    // session save writes `null` and the session after it no longer loads.
+    model::clamp_chains(std::slice::from_mut(&mut rack));
+    for chain in rack.chains.iter_mut().flatten() {
         for plugin in &mut chain.plugins {
             if plugin.sidechain != Some(0) {
                 plugin.sidechain = None;
@@ -366,6 +376,26 @@ mod tests {
         assert_eq!(load_rack_desc(&path).unwrap().name, "Drums");
         std::fs::write(&path, format!("{rack}x")).unwrap();
         assert!(load_rack_desc(&path).unwrap_err().contains("trailing characters"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rack_gains_from_files_are_finite_and_in_range() {
+        // 1e39 is beyond f32: serde reads it as an infinity, which would be saved as `null`.
+        let d = tmp_dir("rack-floats");
+        let path = d.join("Wide.bubbletonrack");
+        let inner = r#"{"path":"","cid":"","name":"In","enabled":true,"state":"","chains":[{"name":"C","vol":1e39,"pan":0.5,"active":true,"plugins":[]}]}"#;
+        let rack = format!(
+            r#"{{"path":"","cid":"","name":"Out","enabled":true,"state":"","chains":[{{"name":"C","vol":-1e39,"pan":-1e39,"active":true,"plugins":[{inner}]}}]}}"#
+        );
+        std::fs::write(&path, rack).unwrap();
+        let r = load_rack_desc(&path).unwrap();
+        let outer = &r.chains.as_ref().unwrap()[0];
+        let inner = &outer.plugins[0].chains.as_ref().unwrap()[0];
+        assert_eq!((outer.vol, outer.pan), (model::DB_OFF, -1.0));
+        assert_eq!((inner.vol, inner.pan), (model::VOL_MAX, 0.5));
+        let text = serde_json::to_string(&r).unwrap();
+        assert_eq!(serde_json::from_str::<PluginDesc>(&text).unwrap(), r);
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -146,11 +146,21 @@ pub fn add_fd(fd: RawFd, cb: Box<dyn FnMut(RawFd)>) -> Token {
     })
 }
 
-/// Plugin thread only. Calls `cb` every `ms` milliseconds until removed.
+/// Longest timer period. Periods come from plugins (VST3 `IRunLoop::registerTimer`); capping
+/// them keeps every deadline, `now + period`, far from the end of `Instant`'s range.
+const MAX_TIMER_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The period of a timer asked to fire every `ms` milliseconds: at least 1 ms, as a 0 ms timer
+/// would spin and 1 ms is the poll resolution anyway, and at most `MAX_TIMER_PERIOD`.
+fn timer_period(ms: u64) -> Duration {
+    Duration::from_millis(ms.max(1)).min(MAX_TIMER_PERIOD)
+}
+
+/// Plugin thread only. Calls `cb` every `ms` milliseconds until removed. The period is capped
+/// at one day.
 pub fn add_timer(ms: u64, cb: Box<dyn FnMut()>) -> Token {
     assert_plugin_thread("add_timer");
-    // A 0 ms timer would spin; 1 ms is the poll resolution anyway.
-    let period = Duration::from_millis(ms.max(1));
+    let period = timer_period(ms);
     LOOP.with(|l| {
         let mut l = l.borrow_mut();
         l.last_token += 1;
@@ -334,7 +344,8 @@ fn run_timers() {
         let taken = LOOP.with(|l| {
             let mut l = l.borrow_mut();
             let t = l.timers.iter_mut().find(|t| t.token == token)?;
-            // Fire late rather than in bursts: missed periods are skipped.
+            // Fire late rather than in bursts: missed periods are skipped. A due timer has
+            // `next <= now`, so neither sum lies more than `MAX_TIMER_PERIOD` ahead.
             t.next += t.period;
             let now = Instant::now();
             if t.next <= now {
@@ -439,6 +450,18 @@ mod tests {
         let after = n.load(Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(n.load(Ordering::SeqCst), after);
+    }
+
+    /// A plugin may ask for any period: one near `u64::MAX` ms used to overflow
+    /// `Instant::now() + period` and panic the plugin thread's caller.
+    #[test]
+    fn timer_period_is_bounded() {
+        assert_eq!(timer_period(0), Duration::from_millis(1));
+        assert_eq!(timer_period(20), Duration::from_millis(20));
+        assert_eq!(timer_period(u64::MAX), MAX_TIMER_PERIOD);
+        let (n, token) = count_timer(u64::MAX, None);
+        call(move || remove(token));
+        assert_eq!(n.load(Ordering::SeqCst), 0);
     }
 
     #[test]

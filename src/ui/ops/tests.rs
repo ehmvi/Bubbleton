@@ -212,13 +212,13 @@ fn delete_nested_group_only_its_block() {
 fn delete_return_removes_send_slot() {
     let mut app = abc();
     app.chans[0].s.sends = vec![-1.0, -2.0];
-    app.chans[1].s.sends = vec![-3.0]; // short list: must not panic
+    app.chans[1].s.sends = vec![-3.0]; // short list: padded, then its slot goes
     app.sel = vec![3];
     app.cur = 3;
     act(&mut app, Action::Delete);
     assert_eq!(names(&app), ["A", "B", "C", "R2", "M"]);
     assert_eq!(app.chans[0].s.sends, vec![-2.0]);
-    assert_eq!(app.chans[1].s.sends, Vec::<f32>::new());
+    assert_eq!(app.chans[1].s.sends, vec![DB_OFF]);
     assert_eq!(app.chans[2].s.sends, vec![DB_OFF]);
 }
 
@@ -429,12 +429,12 @@ fn move_master_does_nothing() {
 fn move_return_reorders_sends() {
     let mut app = abc();
     app.chans[0].s.sends = vec![-1.0, -2.0];
-    app.chans[1].s.sends = vec![-3.0]; // other length: untouched
+    app.chans[1].s.sends = vec![-3.0]; // short list: padded, and its level follows R1
     app.cur = 3;
     exec(&mut app, Cmd::Action(Action::Move, 1));
     assert_eq!(names(&app)[3..], ["R2", "R1", "M"]);
     assert_eq!(app.chans[0].s.sends, vec![-2.0, -1.0]);
-    assert_eq!(app.chans[1].s.sends, vec![-3.0]);
+    assert_eq!(app.chans[1].s.sends, vec![DB_OFF, -3.0]);
     assert_eq!(app.cur, 4);
 }
 
@@ -708,7 +708,8 @@ fn ids_are_max_plus_one_never_reused() {
     act(&mut app, Action::InsertAudio); // id 7
     act(&mut app, Action::Delete); // deletes it
     act(&mut app, Action::InsertAudio);
-    assert_eq!(app.chans[3].s.id, 7);
+    // 7 stays retired until the engine has installed the list without it.
+    assert_eq!(app.chans[3].s.id, 8);
     app.chans[0].s.id = 40;
     act(&mut app, Action::InsertAudio);
     assert_eq!(app.chans[4].s.id, 41);
@@ -1473,4 +1474,354 @@ fn repair_reports_renumbered_ids() {
     assert!(crate::model::repair(&mut s));
     assert_eq!(s.iter().map(|s| s.id).collect::<Vec<_>>(), vec![1, 2, 3]);
     assert!(!crate::model::repair(&mut s));
+}
+
+/// A Return whose `parent` names a group. `model::repair` clears such a link when a file is
+/// loaded, so it is set here afterwards: the ops stay safe with one in memory.
+fn return_in_a_group() -> App {
+    let mut app = mk(vec![
+        st(Kind::Track, "T", 1, 0),
+        st(Kind::Group, "G", 2, 0),
+        st(Kind::Track, "x", 3, 2),
+        st(Kind::Return, "R", 4, 0),
+        st(Kind::Return, "R2", 5, 0),
+        st(Kind::Master, "M", 6, 0),
+    ]);
+    app.chans[3].s.parent = 2;
+    app
+}
+
+#[test]
+fn deleting_a_group_never_takes_a_return_with_it_silently() {
+    let mut app = return_in_a_group();
+    app.chans[0].s.sends = vec![-1.0, -2.0];
+    exec(&mut app, Cmd::DeleteStrip(1));
+    assert_eq!(names(&app), ["T", "R", "R2", "M"]);
+    let r2 = app.chans.iter().position(|c| c.s.name == "R2").unwrap() - app.n_tracks();
+    assert_eq!(app.chans[0].s.sends.get(r2), Some(&-2.0));
+}
+
+#[test]
+fn group_ops_leave_a_return_with_a_stale_parent_in_place() {
+    let mut app = return_in_a_group();
+    // Ungroup lifts only the group's tracks and groups.
+    exec(&mut app, Cmd::UngroupStrip(1));
+    assert_eq!(names(&app), ["T", "x", "R", "R2", "M"]);
+    assert_eq!(app.chans[2].s.parent, 2);
+
+    let mut app = return_in_a_group();
+    exec(&mut app, Cmd::DragDrop(1, 0.0));
+    assert_eq!(names(&app), ["G", "x", "T", "R", "R2", "M"]);
+    // The Returns are siblings of each other whatever their `parent` says.
+    exec(&mut app, Cmd::DragDrop(3, 4.0));
+    assert_eq!(names(&app), ["G", "x", "T", "R2", "R", "M"]);
+}
+
+#[test]
+fn return_move_after_duplicating_a_group_that_holds_a_return_does_not_panic() {
+    let mut app = mk(vec![
+        st(Kind::Group, "G", 1, 0),
+        st(Kind::Track, "x", 2, 1),
+        st(Kind::Return, "R1", 3, 0),
+        st(Kind::Return, "R2", 4, 0),
+        st(Kind::Return, "R3", 5, 0),
+        st(Kind::Return, "R4", 6, 0),
+        st(Kind::Master, "M", 7, 0),
+    ]);
+    // As in `return_in_a_group`: the stale link is set past `model::repair`.
+    app.chans[2].s.parent = 1;
+    assert!(crate::model::valid_layout(
+        &app.chans.iter().map(|c| c.s.clone()).collect::<Vec<_>>()
+    ));
+    act(&mut app, Action::Duplicate);
+    // The block of G is G and x: R1 is not copied into the track section.
+    assert_eq!(names(&app), ["G", "x", "G", "x", "R1", "R2", "R3", "R4", "M"]);
+    assert_eq!(app.cur, 2);
+    act(&mut app, Action::InsertAudio);
+    app.cur = names(&app).iter().position(|&n| n == "R2").unwrap();
+    exec(&mut app, Cmd::Action(Action::Move, 1));
+    assert_eq!(names(&app)[5..], ["R1", "R3", "R2", "R4", "M"]);
+}
+
+#[test]
+fn new_return_gets_nothing_from_a_long_sends_list() {
+    let mut app = abc();
+    app.chans[0].s.sends = vec![-1.0, -2.0, -6.0];
+    act(&mut app, Action::InsertReturn);
+    assert_eq!(names(&app)[3..], ["R1", "R2", "Return", "M"]);
+    assert_eq!(app.chans[0].s.sends[2], DB_OFF, "{:?}", app.chans[0].s.sends);
+    assert_eq!(app.chans[0].s.sends.len(), 3);
+}
+
+#[test]
+fn long_sends_lists_reorder_with_returns() {
+    let mut app = abc();
+    app.chans[0].s.sends = vec![-1.0, -2.0, -6.0];
+    app.cur = 3;
+    exec(&mut app, Cmd::Action(Action::Move, 1));
+    assert_eq!(names(&app)[3..], ["R2", "R1", "M"]);
+    assert_eq!(app.chans[0].s.sends, [-2.0, -1.0]);
+}
+
+#[test]
+fn deleting_a_return_trims_a_long_sends_list() {
+    let mut app = abc();
+    app.chans[0].s.sends = vec![-1.0, -2.0, -6.0];
+    exec(&mut app, Cmd::DeleteStrip(3));
+    assert_eq!(names(&app)[3..], ["R2", "M"]);
+    assert_eq!(app.chans[0].s.sends, [-2.0]);
+}
+
+/// Ids at the top of the range, as a file may carry them (`model::repair` keeps them).
+fn top_ids() -> App {
+    mk(vec![
+        st(Kind::Group, "G", u32::MAX - 1, 0),
+        st(Kind::Track, "x", u32::MAX, u32::MAX - 1),
+        st(Kind::Track, "y", 2, u32::MAX - 1),
+        st(Kind::Return, "R", 1, 0),
+        st(Kind::Master, "M", 4, 0),
+    ])
+}
+
+fn unique_nonzero_ids(app: &App) -> bool {
+    let mut v = ids(app);
+    v.sort_unstable();
+    v.dedup();
+    v.len() == app.chans.len() && !v.contains(&0)
+}
+
+#[test]
+fn new_strips_get_unused_ids_when_the_top_id_is_taken() {
+    let mut app = top_ids();
+    app.cur = 3;
+    act(&mut app, Action::InsertAudio);
+    assert_eq!(app.chans[3].s.id, 3);
+    act(&mut app, Action::InsertReturn);
+    assert_eq!(app.chans[5].s.id, 5);
+    app.sel = vec![3];
+    act(&mut app, Action::Group);
+    assert_eq!(app.chans[3].s.id, 6);
+    assert!(unique_nonzero_ids(&app), "{:?}", ids(&app));
+}
+
+#[test]
+fn duplicate_takes_several_unused_ids_near_the_top() {
+    let mut app = top_ids();
+    act(&mut app, Action::Duplicate);
+    assert_eq!(names(&app), ["G", "x", "y", "G", "x", "y", "R", "M"]);
+    assert_eq!(ids(&app)[3..6], [3, 5, 6]);
+    // The copies keep their tree: x and y sit in the copied group.
+    assert_eq!(parents(&app)[3..6], [0, 3, 3]);
+    assert!(unique_nonzero_ids(&app), "{:?}", ids(&app));
+}
+
+#[test]
+fn maps_and_sidechains_of_a_deleted_strip_do_not_bind_to_a_new_strip_with_its_id() {
+    let mut app = abc();
+    app.sel = vec![2];
+    app.cur = 2;
+    act(&mut app, Action::InsertAudio);
+    app.sess.maps = vec![map_to(Target::Vol(7), 1)];
+    let mut u = PluginDesc::builtin(BUILTIN_UTILITY, "U");
+    u.sidechain = Some(7);
+    app.chans[0].s.plugins.push(u);
+    act(&mut app, Action::Delete);
+    act(&mut app, Action::InsertAudio);
+    // Id 7 stays reserved until the engine has installed the list without it, so neither the
+    // map, the sidechain source nor the engine state of the deleted strip reaches this one.
+    assert_ne!(app.chans[3].s.id, 7);
+    app.flush_engine();
+    assert!(
+        app.sess.maps.is_empty(),
+        "the deleted strip's map now drives the new one"
+    );
+    assert_eq!(app.chans[0].s.plugins[0].sidechain, None);
+}
+
+#[test]
+fn a_freed_strip_id_is_handed_out_again_only_after_the_engine_rebuild() {
+    let mut app = abc();
+    act(&mut app, Action::InsertAudio);
+    assert_eq!(app.chans[app.cur].s.id, 7);
+    act(&mut app, Action::Delete);
+    act(&mut app, Action::InsertAudio);
+    assert_eq!(app.chans[app.cur].s.id, 8);
+    act(&mut app, Action::Delete);
+    app.flush_engine();
+    act(&mut app, Action::InsertAudio);
+    assert_eq!(app.chans[app.cur].s.id, 7);
+
+    // The id of an ungrouped group is retired the same way.
+    let mut app = abc();
+    app.sel = vec![0, 1];
+    act(&mut app, Action::Group);
+    assert_eq!(app.chans[0].s.id, 7);
+    app.sess.maps = vec![map_to(Target::Vol(7), 1)];
+    exec(&mut app, Cmd::UngroupStrip(0));
+    act(&mut app, Action::InsertAudio);
+    assert_ne!(app.chans[app.cur].s.id, 7);
+    app.flush_engine();
+    assert!(app.sess.maps.is_empty());
+}
+
+#[test]
+fn armed_control_of_an_ungrouped_group_is_dropped() {
+    let mut app = abc();
+    app.sel = vec![0, 1];
+    act(&mut app, Action::Group);
+    assert_eq!(app.chans[0].s.id, 7);
+    app.map_mode = true;
+    app.armed = Some(Target::Vol(7));
+    exec(&mut app, Cmd::UngroupStrip(0));
+    assert_eq!(app.armed, None, "id 7 goes to a later new strip");
+}
+
+#[test]
+fn inline_rename_keeps_naming_its_strip() {
+    let mut app = abc();
+    app.rename = Some((2, "Renamed".to_string()));
+    app.cur = 0;
+    app.sel = vec![0];
+    act(&mut app, Action::InsertAudio);
+    assert!(app.rename.as_ref().is_none_or(|r| app.chans[r.0].s.name == "C"));
+    exec(&mut app, Cmd::CommitRename(2));
+    assert_eq!(app.chans[2].s.name, "B");
+}
+
+#[test]
+fn inline_rename_ends_when_any_strip_op_shifts_its_strip() {
+    let ops: [fn(&mut App); 4] = [
+        |app| act(app, Action::Duplicate),
+        |app| act(app, Action::Group),
+        |app| exec(app, Cmd::UngroupStrip(0)),
+        |app| exec(app, Cmd::DragDrop(4, 0.0)),
+    ];
+    for (n, op) in ops.iter().enumerate() {
+        let mut app = nested();
+        app.rename = Some((4, "Renamed".to_string()));
+        app.sel = vec![0];
+        op(&mut app);
+        assert!(
+            app.rename.as_ref().is_none_or(|r| app.chans[r.0].s.name == "T"),
+            "op {n}"
+        );
+        exec(&mut app, Cmd::CommitRename(4));
+        assert!(!names(&app).contains(&"Renamed"), "op {n}: {:?}", names(&app));
+    }
+    // A rename that no shift touches goes on.
+    let mut app = abc();
+    app.rename = Some((0, "Renamed".to_string()));
+    app.cur = 2;
+    act(&mut app, Action::InsertAudio);
+    exec(&mut app, Cmd::CommitRename(0));
+    assert_eq!(app.chans[0].s.name, "Renamed");
+}
+
+#[test]
+fn selection_inside_the_rack_right_after_a_deleted_device_follows_it() {
+    let mut app = racks();
+    app.devsel = Some(inside(1, 0, 0));
+    exec(&mut app, Cmd::DeleteDev(top(0, 0)));
+    assert_eq!(app.devsel, Some(inside(0, 0, 0)));
+    assert_eq!(desc_at(&app, inside(0, 0, 0)).unwrap().name, "in1");
+    // A selection inside the deleted rack itself goes with it.
+    exec(&mut app, Cmd::DeleteDev(top(0, 0)));
+    assert_eq!(app.devsel, None);
+}
+
+#[test]
+fn save_rack_dialog_never_names_another_rack() {
+    let mut app = racks();
+    exec(&mut app, Cmd::OpenSaveRack(0, 1));
+    exec(&mut app, Cmd::DeleteDev(top(0, 0)));
+    if let Some(d) = app.dialog_ui.save_rack.as_ref() {
+        let inner = desc_at(
+            &app,
+            DevLoc {
+                strip: d.strip,
+                dev: d.dev,
+                chain: Some((0, 0)),
+            },
+        )
+        .map(|p| p.name.as_str());
+        assert_eq!(inner, Some("in1"), "Save would rename and write another rack");
+    }
+}
+
+/// The rack the Save Rack dialog names, by the name of its first inner device.
+fn save_rack_target(app: &App) -> Option<(usize, &str)> {
+    let d = app.dialog_ui.save_rack.as_ref()?;
+    let inner = desc_at(
+        app,
+        DevLoc {
+            strip: d.strip,
+            dev: d.dev,
+            chain: Some((0, 0)),
+        },
+    )?;
+    Some((d.strip, inner.name.as_str()))
+}
+
+#[test]
+fn save_rack_dialog_follows_its_rack_and_closes_with_it() {
+    let mut app = racks();
+    exec(&mut app, Cmd::OpenSaveRack(0, 2));
+    exec(&mut app, Cmd::MoveDev(top(0, 2), -2));
+    assert_eq!(save_rack_target(&app), Some((0, "in2")));
+    exec(&mut app, Cmd::DuplicateDev(top(0, 1)));
+    exec(
+        &mut app,
+        Cmd::MoveDevTo {
+            from: top(0, 3),
+            to: top(0, 0),
+        },
+    );
+    assert_eq!(save_rack_target(&app), Some((0, "in2")));
+    // Strip operations move it with its strip.
+    app.cur = 0;
+    app.devsel = None;
+    exec(&mut app, Cmd::Action(Action::Move, 2));
+    assert_eq!(names(&app)[..3], ["B", "C", "A"]);
+    assert_eq!(save_rack_target(&app), Some((2, "in2")));
+    app.sel = vec![0];
+    act(&mut app, Action::Group);
+    assert_eq!(save_rack_target(&app), Some((3, "in2")));
+    exec(&mut app, Cmd::UngroupStrip(0));
+    exec(&mut app, Cmd::DeleteStrip(0));
+    assert_eq!(save_rack_target(&app), Some((1, "in2")));
+    // Moving its only device out of the rack removes the rack: the dialog closes.
+    let at = app.dialog_ui.save_rack.as_ref().unwrap().dev;
+    exec(
+        &mut app,
+        Cmd::MoveDevTo {
+            from: DevLoc {
+                strip: 1,
+                dev: at,
+                chain: Some((0, 0)),
+            },
+            to: top(1, 0),
+        },
+    );
+    assert!(app.dialog_ui.save_rack.is_none());
+    // So does deleting the rack, or its strip.
+    exec(&mut app, Cmd::OpenSaveRack(1, 1));
+    exec(&mut app, Cmd::DeleteDev(top(1, 1)));
+    assert!(app.dialog_ui.save_rack.is_none());
+    exec(&mut app, Cmd::OpenSaveRack(1, 3));
+    assert!(app.dialog_ui.save_rack.is_some());
+    exec(&mut app, Cmd::DeleteStrip(1));
+    assert!(app.dialog_ui.save_rack.is_none());
+}
+
+#[test]
+fn racks_keep_their_shown_chain_when_devices_move() {
+    let mut app = racks();
+    let id = app.chans[0].s.id;
+    app.dev_ui.chain_sel.insert((id, 2), 1);
+    exec(&mut app, Cmd::DeleteDev(top(0, 0)));
+    assert_eq!(app.dev_ui.chain_sel.get(&(id, 1)), Some(&1));
+    exec(&mut app, Cmd::MoveDev(top(0, 1), 1));
+    assert_eq!(app.dev_ui.chain_sel.get(&(id, 2)), Some(&1));
+    exec(&mut app, Cmd::DeleteDev(top(0, 2)));
+    assert!(app.dev_ui.chain_sel.is_empty());
 }

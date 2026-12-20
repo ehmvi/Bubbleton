@@ -79,11 +79,12 @@ fn make_info(sr: u32, block: usize, in_ch: usize, out_ch: usize, out_name: &str)
 /// A MIDI event as the 3-byte channel message the rest of the program uses (midi.md: every
 /// channel-voice message 0x80..=0xEF). Program Change and Channel Pressure are 2 bytes;
 /// they get a third byte 0, as a Windows short message carries them. Everything else
-/// (system messages, SysEx, malformed lengths) gives `None`.
+/// (system messages, SysEx, malformed lengths, data bytes above 127) gives `None`: MIDI data
+/// bytes are 7-bit, and the maps and the VST2/VST3 event conversions rely on it.
 fn channel_msg(bytes: &[u8]) -> Option<[u8; 3]> {
     let msg = match *bytes {
-        [st @ 0xC0..=0xDF, d1] => [st, d1, 0],
-        [st @ 0x80..=0xEF, d1, d2] => [st, d1, d2],
+        [st @ 0xC0..=0xDF, d1 @ 0..=0x7F] => [st, d1, 0],
+        [st @ 0x80..=0xEF, d1 @ 0..=0x7F, d2 @ 0..=0x7F] => [st, d1, d2],
         _ => return None,
     };
     Some(msg)
@@ -162,5 +163,18 @@ mod tests {
         let tiny = std::hint::black_box(f32::MIN_POSITIVE);
         let r = std::hint::black_box(tiny * 0.5);
         assert_eq!(r, 0.0);
+    }
+
+    #[test]
+    fn midi_data_bytes_above_127_are_refused() {
+        assert_eq!(channel_msg(&[0x90, 0xC8, 100]), None);
+        assert_eq!(channel_msg(&[0x90, 60, 0xFF]), None);
+        assert_eq!(channel_msg(&[0xB0, 7, 0xFF]), None);
+        assert_eq!(channel_msg(&[0xD0, 0xFF]), None);
+        assert_eq!(channel_msg(&[0xE0, 0xFF, 0xFF]), None);
+        assert_eq!(channel_msg(&[0xC0, 5, 0x80]), None);
+        // 127 is the largest data byte.
+        assert_eq!(channel_msg(&[0xE0, 0x7F, 0x7F]), Some([0xE0, 0x7F, 0x7F]));
+        assert_eq!(channel_msg(&[0xD0, 0x7F]), Some([0xD0, 0x7F, 0]));
     }
 }

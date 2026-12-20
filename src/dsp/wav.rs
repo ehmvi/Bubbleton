@@ -75,6 +75,15 @@ pub fn read_max(path: &Path, max_frames: impl Fn(u32) -> usize) -> Result<Wav, S
         }
         pos = next;
     }
+    // Refuse what the header alone refuses before reading any sample: a file declaring a refused
+    // rate or format costs a header read, not the data `max_frames` allows at that rate. Without
+    // both chunks, `parse` below gives its "no fmt" / "no data" texts first, as `read` does.
+    if let (Some(fm), Some((_, n))) = (&fmt, data) {
+        let f = check_fmt(fm)?;
+        if n >= f.frame && !decodable(f.tag, f.bits) {
+            return Err(format_error(f.tag, f.bits));
+        }
+    }
     // Rebuild a small file with the fmt chunk and the needed part of the data chunk, and
     // decode it with `parse`.
     let mut b = b"RIFF\0\0\0\0WAVE".to_vec();
@@ -116,6 +125,62 @@ fn u32_at(b: &[u8], i: usize) -> u32 {
     u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])
 }
 
+/// What a checked `fmt ` body says.
+struct Fmt {
+    /// Format tag, the sub-format's for an extensible file.
+    tag: u16,
+    channels: usize,
+    rate: u32,
+    bits: u16,
+    /// Bytes per sample and per frame, both non-zero.
+    bytes: usize,
+    frame: usize,
+}
+
+/// The `fmt ` checks of [`parse`], in its order. They need no sample data, so [`read_max`] runs
+/// them before it reads any.
+fn check_fmt(fmt: &[u8]) -> Result<Fmt, String> {
+    if fmt.len() < 16 {
+        return Err("bad fmt chunk".into());
+    }
+    let mut tag = u16_at(fmt, 0);
+    let channels = u16_at(fmt, 2) as usize;
+    let rate = u32_at(fmt, 4);
+    let bits = u16_at(fmt, 14);
+    if fmt.len() > 25 && tag == 0xFFFE {
+        tag = u16_at(fmt, 24);
+    }
+    if channels == 0 || rate == 0 {
+        return Err("bad fmt chunk".into());
+    }
+    if !(MIN_RATE..=MAX_RATE).contains(&rate) {
+        return Err(format!("unsupported sample rate ({rate} Hz)"));
+    }
+    let bytes = (bits / 8) as usize;
+    let frame = bytes * channels;
+    // The original panics here (frame size 0); an error text is friendlier.
+    if frame == 0 {
+        return Err("bad fmt chunk".into());
+    }
+    Ok(Fmt {
+        tag,
+        channels,
+        rate,
+        bits,
+        bytes,
+        frame,
+    })
+}
+
+/// Whether [`parse`] decodes samples of this format tag and bit depth.
+fn decodable(tag: u16, bits: u16) -> bool {
+    matches!((tag, bits), (1, 16) | (1, 24) | (1, 32) | (3, 32) | (3, 64))
+}
+
+fn format_error(tag: u16, bits: u16) -> String {
+    format!("unsupported WAV format ({bits}-bit, type {tag})")
+}
+
 /// Decodes a whole WAV file held in memory.
 pub fn parse(b: &[u8]) -> Result<Wav, String> {
     let len = b.len();
@@ -146,28 +211,14 @@ pub fn parse(b: &[u8]) -> Result<Wav, String> {
     }
     let fmt = fmt.ok_or("no fmt chunk")?;
     let data = data.ok_or("no data chunk")?;
-    if fmt.len() < 16 {
-        return Err("bad fmt chunk".into());
-    }
-    let mut tag = u16_at(fmt, 0);
-    let channels = u16_at(fmt, 2) as usize;
-    let rate = u32_at(fmt, 4);
-    let bits = u16_at(fmt, 14);
-    if fmt.len() > 25 && tag == 0xFFFE {
-        tag = u16_at(fmt, 24);
-    }
-    if channels == 0 || rate == 0 {
-        return Err("bad fmt chunk".into());
-    }
-    if !(MIN_RATE..=MAX_RATE).contains(&rate) {
-        return Err(format!("unsupported sample rate ({rate} Hz)"));
-    }
-    let bytes = (bits / 8) as usize;
-    let frame = bytes * channels;
-    // The original panics here (frame size 0); an error text is friendlier.
-    if frame == 0 {
-        return Err("bad fmt chunk".into());
-    }
+    let Fmt {
+        tag,
+        channels,
+        rate,
+        bits,
+        bytes,
+        frame,
+    } = check_fmt(fmt)?;
     let frames = data.len() / frame;
     let kept = channels.min(2);
     let data = &data[..frames * frame];
@@ -192,7 +243,7 @@ pub fn parse(b: &[u8]) -> Result<Wav, String> {
                 let v = f64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]) as f32;
                 if v.is_finite() { v } else { 0.0 }
             }),
-            _ => return Err(format!("unsupported WAV format ({bits}-bit, type {tag})")),
+            _ => return Err(format_error(tag, bits)),
         }
     }
     Ok(Wav {
@@ -246,20 +297,36 @@ pub fn encode(rate: u32, channels: &[&[f32]], fmt: Format) -> std::io::Result<Ve
         Format::Pcm24 => (1, 3),
         Format::Float32 => (3, 4),
     };
-    let data_bytes = frames * nch * bytes;
+    // At most 2 channels of 4 bytes: the block align fits in u16 and u32 whatever the input.
+    let block = (bytes * nch) as u32;
+    // Every 32-bit header field must hold its value: a wrapped byte rate or length would write a
+    // file that reads back wrong, so refuse instead (callers pass engine rates and at most 20 s).
+    let too_big = |what: &str| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{what} too large for a WAV header"),
+        )
+    };
+    let byte_rate = block.checked_mul(rate).ok_or_else(|| too_big("sample rate"))?;
+    let data_len = frames
+        .checked_mul(block as usize)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| n.checked_add(36).is_some())
+        .ok_or_else(|| too_big("audio"))?;
+    let data_bytes = data_len as usize;
     let mut v = Vec::with_capacity(44 + data_bytes);
     v.extend_from_slice(b"RIFF");
-    v.extend_from_slice(&(36 + data_bytes as u32).to_le_bytes());
+    v.extend_from_slice(&(36 + data_len).to_le_bytes());
     v.extend_from_slice(b"WAVEfmt ");
     v.extend_from_slice(&16u32.to_le_bytes());
     v.extend_from_slice(&tag.to_le_bytes());
     v.extend_from_slice(&(nch as u16).to_le_bytes());
     v.extend_from_slice(&rate.to_le_bytes());
-    v.extend_from_slice(&((bytes * nch) as u32 * rate).to_le_bytes());
-    v.extend_from_slice(&((bytes * nch) as u16).to_le_bytes());
+    v.extend_from_slice(&byte_rate.to_le_bytes());
+    v.extend_from_slice(&(block as u16).to_le_bytes());
     v.extend_from_slice(&((bytes * 8) as u16).to_le_bytes());
     v.extend_from_slice(b"data");
-    v.extend_from_slice(&(data_bytes as u32).to_le_bytes());
+    v.extend_from_slice(&data_len.to_le_bytes());
     v.resize(44 + data_bytes, 0);
     let body = &mut v[44..];
     #[inline]
@@ -546,5 +613,53 @@ mod tests {
         assert_eq!(w.frames(), 0);
         let missing = read(Path::new("/nonexistent/bubbleton/x.wav"));
         assert!(matches!(missing, Err(e) if e.contains("No such file")));
+    }
+
+    #[test]
+    fn encode_does_not_panic_on_huge_rate() {
+        let _ = encode(600_000_000, &[&[0.0], &[0.0]], Format::Float32);
+    }
+
+    #[test]
+    fn encode_refuses_a_rate_whose_byte_rate_overflows() {
+        // Stereo float: 8 bytes a frame, so the byte rate fits up to u32::MAX / 8.
+        let ok = encode(u32::MAX / 8, &[&[0.5], &[0.5]], Format::Float32).unwrap();
+        assert_eq!(u32_at(&ok, 28), u32::MAX / 8 * 8);
+        let err = encode(u32::MAX / 8 + 1, &[&[0.5], &[0.5]], Format::Float32).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        // Mono 24-bit: 3 bytes a frame.
+        assert!(encode(u32::MAX / 3, &[&[0.5]], Format::Pcm24).is_ok());
+        assert!(encode(u32::MAX / 3 + 1, &[&[0.5]], Format::Pcm24).is_err());
+        assert!(encode(u32::MAX, &[&[0.5]], Format::Float32).is_err());
+    }
+
+    #[test]
+    fn read_max_refuses_from_the_header_alone() {
+        // `max_frames` is the data budget: it is asked only once the header passed, so a file
+        // that it is never asked for has had none of its samples read.
+        let asked = std::cell::Cell::new(0);
+        let budget = |rate: u32| {
+            asked.set(asked.get() + 1);
+            rate as usize * 20
+        };
+        let p = tmp("refused");
+        let data = vec![0u8; 1 << 16];
+        for (fmt, want) in [
+            (fmt_body(1, 1, 2_000_000, 16), "unsupported sample rate (2000000 Hz)"),
+            (fmt_body(1, 2, 999, 16), "unsupported sample rate (999 Hz)"),
+            (fmt_body(1, 1, 48000, 8), "unsupported WAV format (8-bit, type 1)"),
+            (fmt_body(3, 1, 48000, 16), "unsupported WAV format (16-bit, type 3)"),
+            (fmt_body(1, 0, 48000, 16), "bad fmt chunk"),
+        ] {
+            let b = build(&fmt, &data);
+            assert_eq!(err(&b), want, "parse");
+            std::fs::write(&p, &b).unwrap();
+            assert_eq!(read_max(&p, budget).err().as_deref(), Some(want));
+            assert_eq!(asked.get(), 0, "{want}: the budget was asked");
+        }
+        std::fs::write(&p, build(&fmt_body(1, 1, 48000, 16), &data)).unwrap();
+        assert_eq!(read_max(&p, budget).unwrap().frames(), data.len() / 2);
+        assert_eq!(asked.get(), 1);
+        let _ = std::fs::remove_file(&p);
     }
 }

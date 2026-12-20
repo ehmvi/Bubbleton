@@ -95,15 +95,19 @@ impl Limiter {
         let abs_buf = self.abs_buf.as_mut_slice();
 
         for (yl, yr) in l.iter_mut().zip(r.iter_mut()) {
-            let xl = *yl * g_in;
-            let xr = *yr * g_in;
+            // A non-finite sample (NaN or ±inf from upstream, or a product that overflowed) is
+            // read as silence before it touches any state: `NaN.max(-c)` would otherwise turn it
+            // into full-scale DC, and a NaN or inf in the delay line, the held peak or the
+            // envelope would stay there. Only finite values enter the state, so the limiter
+            // needs no recovery step of its own.
+            let xl = finite_or_zero(*yl * g_in);
+            let xr = finite_or_zero(*yr * g_in);
             let dl = buf_l[pos];
             let dr = buf_r[pos];
             let a = xl.abs().max(xr.abs());
             buf_l[pos] = xl;
             buf_r[pos] = xr;
-            // Keep NaN out of the peak buffer so rescan matches `fold(0.0, f32::max)`.
-            abs_buf[pos] = if a > 0.0 { a } else { 0.0 };
+            abs_buf[pos] = a;
             pos += 1;
             if pos == n_delay {
                 pos = 0;
@@ -145,6 +149,12 @@ impl Limiter {
         self.cnt = cnt;
         self.env = env;
     }
+}
+
+/// `x`, or 0 when `x` is NaN or infinite.
+#[inline]
+fn finite_or_zero(x: f32) -> f32 {
+    if x.is_finite() { x } else { 0.0 }
 }
 
 #[inline]
@@ -386,5 +396,50 @@ mod tests {
         let (mut l, mut r) = ([3.0f32; 4], [-3.0f32; 4]);
         lim.process(&mut l, &mut r, 6.0, -0.3, 100.0);
         assert_eq!((l, r), ([3.0; 4], [-3.0; 4]));
+    }
+
+    #[test]
+    fn nan_input_does_not_become_full_scale_dc() {
+        let mut lim = Limiter::new();
+        lim.prepare(48000.0);
+        let n = lim.latency();
+        let (mut l, mut r) = (vec![f32::NAN; 2 * n], vec![0.0f32; 2 * n]);
+        lim.process(&mut l, &mut r, 0.0, -0.3, 100.0);
+        assert!(l[n..].iter().all(|v| v.is_nan() || *v == 0.0), "{:?}", &l[n..n + 4]);
+    }
+
+    #[test]
+    fn non_finite_input_reads_as_silence() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+            let mut lim = Limiter::new();
+            lim.prepare(48000.0);
+            let n = lim.latency();
+            // f32::MAX overflows to inf under +24 dB of input gain.
+            let (mut l, mut r) = (vec![bad; 3 * n], vec![0.25f32; 3 * n]);
+            lim.process(&mut l, &mut r, 24.0, -0.3, 100.0);
+            assert!(l.iter().all(|&v| v == 0.0), "{bad}: {:?}", &l[n..n + 4]);
+            assert!(r.iter().all(|v| v.is_finite()), "{bad}");
+            assert!((0.0..=1.0).contains(&lim.env()), "{bad}");
+        }
+    }
+
+    #[test]
+    fn recovers_after_a_nan_burst() {
+        let sr = 48000.0;
+        let n = lookahead(sr);
+        let input = sine(4000, 0.5, 440.0, sr as f32);
+        let mut lim = Limiter::new();
+        lim.prepare(sr);
+        let (mut l, mut r) = (vec![f32::NAN; 500], vec![f32::INFINITY; 500]);
+        lim.process(&mut l, &mut r, 0.0, -0.3, 100.0);
+        assert!(l.iter().chain(&r).all(|&v| v == 0.0));
+        assert_eq!((lim.hold, lim.env()), (0.0, 1.0));
+        // A quiet signal then passes exactly as through a fresh limiter: nothing of the burst
+        // is left in the delay line, the held peak or the envelope.
+        let (mut l, mut r) = (input.clone(), input.clone());
+        lim.process(&mut l, &mut r, 0.0, -0.3, 100.0);
+        assert!(l[..n].iter().all(|&v| v == 0.0));
+        assert_eq!(&l[n..], &input[..input.len() - n]);
+        assert_eq!(lim.env(), 1.0);
     }
 }

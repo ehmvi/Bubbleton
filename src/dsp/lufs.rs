@@ -7,9 +7,24 @@ pub const RING: usize = 30;
 /// Biquad coefficients `[b0, b1, b2, a1, a2]` (a0 already divided out where the spec says so).
 type Coefs = [f64; 5];
 
-/// K-weighting stage 1 (high shelf) for sample rate `fs`.
+/// Bilinear prewarp `tan(w)` for a corner at `w = π·f0/fs` radians.
+///
+/// The bilinear design is stable for exactly `0 < w < π/2`, i.e. a corner below Nyquist; at
+/// `w ≥ π/2` (rates up to twice the corner: 3364 Hz for the shelf, 76 Hz for the high-pass) the
+/// tangent turns negative or infinite and a pole leaves the unit circle. A corner above 0.9 of
+/// Nyquist is therefore designed at 0.9 of Nyquist, which keeps the poles well inside the circle
+/// near the edge too and changes nothing at real rates (above 3738 Hz). The floor keeps `k²`
+/// representable next to 1 (else a pole rounds onto the circle at DC) at rates above 100 MHz,
+/// and also serves negative rates; NaN (no rate) takes the ceiling.
+fn prewarp(w: f64) -> f64 {
+    const W_MIN: f64 = 1e-6;
+    const W_MAX: f64 = 0.45 * std::f64::consts::PI;
+    (if w.is_nan() { W_MAX } else { w.clamp(W_MIN, W_MAX) }).tan()
+}
+
+/// K-weighting stage 1 (high shelf) for sample rate `fs`. Stable at every `fs` (see [`prewarp`]).
 pub fn shelf_coefs(fs: f64) -> Coefs {
-    let k = (5284.078578647628 / fs).tan();
+    let k = prewarp(5284.078578647628 / fs);
     let q = 0.7071752369554196;
     let vh = 1.5848647011308556;
     let vb = 1.2587209302325617;
@@ -24,8 +39,9 @@ pub fn shelf_coefs(fs: f64) -> Coefs {
 }
 
 /// K-weighting stage 2 (RLB high-pass) for sample rate `fs`. The numerator is not normalised.
+/// Stable at every `fs` (see [`prewarp`]).
 pub fn highpass_coefs(fs: f64) -> Coefs {
-    let k = (119.8061151453059 / fs).tan();
+    let k = prewarp(119.8061151453059 / fs);
     let q = 0.5003270373238773;
     let a0 = 1.0 + k / q + k * k;
     [1.0, -2.0, 1.0, 2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0]
@@ -540,5 +556,46 @@ mod tests {
         m.process(&one, &one);
         let full = m.ring[0];
         assert!((m.value() as f64 - (10.0 * (full / 30.0).log10() - 0.691)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn stable_at_low_sample_rates() {
+        let mut m = Lufs::new(2000.0);
+        let x: Vec<f32> = (0..200).map(|i| 0.1 * (i as f32 * 0.3).sin()).collect();
+        let v = m.process(&x, &x).unwrap();
+        assert!(v < 0.0, "{v} LUFS");
+    }
+
+    /// Both poles strictly inside the unit circle (the biquad stability triangle).
+    fn stable(c: &Coefs) -> bool {
+        let [_, _, _, a1, a2] = *c;
+        c.iter().all(|v| v.is_finite()) && a2.abs() < 1.0 && a1.abs() < 1.0 + a2
+    }
+
+    #[test]
+    fn filters_are_stable_at_every_rate() {
+        let odd = [0.0, -1.0, -48000.0, f64::NAN, f64::INFINITY, f64::MIN_POSITIVE, 1e300];
+        for fs in (1..=1_000_000).map(f64::from).chain(odd) {
+            assert!(stable(&shelf_coefs(fs)), "shelf at {fs} Hz: {:?}", shelf_coefs(fs));
+            assert!(
+                stable(&highpass_coefs(fs)),
+                "high-pass at {fs} Hz: {:?}",
+                highpass_coefs(fs)
+            );
+        }
+    }
+
+    #[test]
+    fn loud_input_reads_finite_at_any_rate() {
+        for fs in [1.0, 50.0, 76.0, 100.0, 1000.0, 2000.0, 3363.0, 3364.0, 3738.0, 8000.0] {
+            let mut m = Lufs::new(fs);
+            let x: Vec<f32> = (0..(4.0 * fs) as usize).map(|i| (i as f32 * 0.7).sin()).collect();
+            let mut last = None;
+            for c in x.chunks(64) {
+                last = m.process(c, c).or(last);
+            }
+            let v = last.unwrap();
+            assert!(v.is_finite() && v < 40.0, "{v} LUFS at {fs} Hz");
+        }
     }
 }

@@ -44,7 +44,24 @@ const DROP_TEXT: &str = "Drop Audio Effects Here\n(click to browse plugins or ad
 pub struct State {
     overflow: bool,
     /// Selected chain per rack, keyed by (strip id, rack index). Absent means chain 0.
-    chain_sel: HashMap<(u32, usize), usize>,
+    pub(super) chain_sel: HashMap<(u32, usize), usize>,
+}
+
+impl State {
+    /// After an edit of the top-level device list of strip `strip_id`: each rack keeps its
+    /// shown chain (`f(old index)`, `None` when the rack is no longer a top-level device).
+    pub(super) fn remap_racks(&mut self, strip_id: u32, f: impl Fn(usize) -> Option<usize>) {
+        self.chain_sel = std::mem::take(&mut self.chain_sel)
+            .into_iter()
+            .filter_map(|((s, r), c)| {
+                if s == strip_id {
+                    f(r).map(|r| ((s, r), c))
+                } else {
+                    Some(((s, r), c))
+                }
+            })
+            .collect();
+    }
 }
 
 // ---- pure geometry ---------------------------------------------------------------------------

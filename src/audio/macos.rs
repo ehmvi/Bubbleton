@@ -76,6 +76,17 @@ impl Hardware {
             buffer_size,
         }
     }
+
+    /// The callback size a stream opened with `config` may use: the size it asked for,
+    /// or else the largest the device supports, so a bridge sized from it never runs short.
+    fn period(&self, config: &StreamConfig) -> usize {
+        match (config.buffer_size, *self.formats[0].buffer_size()) {
+            (BufferSize::Fixed(n), _) => n as usize,
+            (BufferSize::Default, SupportedBufferSize::Range { max, .. }) if max > 0 => max as usize,
+            // CoreAudio reports a range for every device; this is its usual slice limit.
+            (BufferSize::Default, _) => 4096,
+        }
+    }
 }
 
 fn hardware(input: bool) -> impl Iterator<Item = Hardware> {
@@ -195,10 +206,7 @@ impl Backend {
             .buffer_size()
             .ok()
             .filter(|&n| n > 0)
-            .unwrap_or(match config.buffer_size {
-                BufferSize::Fixed(n) => n,
-                BufferSize::Default => 512,
-            }) as usize;
+            .map_or_else(|| hw.period(&config), |n| n as usize);
         let input = named(&cfg.wasapi_in, true);
         let in_ch = input.as_ref().map_or(0, |h| h.dev.channels);
         let mut info = make_info(config.sample_rate, block, in_ch, hw.dev.channels, &hw.dev.name);
@@ -245,10 +253,7 @@ impl Backend {
         let sr = self.info.sr as u32;
         let config = hw.config(sr, self.info.block);
         let n = hw.dev.channels;
-        let period = match config.buffer_size {
-            BufferSize::Fixed(size) => size as usize,
-            BufferSize::Default => 512,
-        };
+        let period = hw.period(&config);
         // Size the FIFO in frames of the writing device.
         let (from, to, producer_block, consumer_block) = if hw.input {
             (config.sample_rate, sr, period, self.info.block)

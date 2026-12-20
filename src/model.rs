@@ -199,6 +199,19 @@ pub struct Map {
     pub max: f32,
 }
 
+impl Map {
+    /// Control position (0..=1, fader or pan scale) for data byte `d2` (0..=127), scaled
+    /// into `min..=max`. Always finite and inside 0..=1, whatever `min` and `max` hold: they
+    /// come from files, and a value past the control's ends would give an unbounded gain.
+    /// A NaN `min` reads as 0, a NaN `max` as 1.
+    pub fn position(&self, d2: u8) -> f32 {
+        let unit = |v: f32, nan: f32| if v.is_nan() { nan } else { v.clamp(0.0, 1.0) };
+        let (lo, hi) = (unit(self.min, 0.0), unit(self.max, 1.0));
+        // The clamp catches rounding past an end and a data byte above 127.
+        (lo + (hi - lo) * f32::from(d2) / 127.0).clamp(0.0, 1.0)
+    }
+}
+
 fn one() -> f32 {
     1.0
 }
@@ -531,9 +544,12 @@ pub const SEND_MAX: f32 = 0.0;
 
 /// Repairs strip ids after a session or preset load (spec: `strip-ops`). If any id
 /// is 0 or two strips share an id, every strip gets the id `index + 1` and every group link
-/// (`parent`) is cleared. Otherwise nothing changes. Also pads short `sends` lists of tracks
-/// and groups with -70 dB up to the number of returns, and brings values from the file into
-/// the ranges the controls offer (see [`clamp_ranges`]).
+/// (`parent`) is cleared. Otherwise nothing changes. Also gives tracks and groups exactly one
+/// send per return (short lists are padded with -70 dB, the surplus of long ones is dropped:
+/// the UI keeps one send per return, and a stale surplus level would be inherited by the next
+/// return inserted), empties the `sends` of returns and the master, clears the `parent` of
+/// returns, of the master and of any strip whose parent names no Group, and brings values from
+/// the file into the ranges the controls offer (see [`clamp_ranges`]).
 ///
 /// Returns true when the ids were renumbered: MIDI maps stored with these strips name strip
 /// ids, so the caller drops them (they would point at whichever strip now has each id).
@@ -549,11 +565,23 @@ pub fn repair(strips: &mut [Strip]) -> bool {
             s.parent = 0;
         }
     }
+    // The UI only ever puts tracks and groups in a Group. The engine already ignores any other
+    // link, but the UI's block and sibling tests would follow one.
+    let groups: std::collections::HashSet<u32> =
+        strips.iter().filter(|s| s.kind == Kind::Group).map(|s| s.id).collect();
+    for s in strips.iter_mut() {
+        if matches!(s.kind, Kind::Return | Kind::Master) || !groups.contains(&s.parent) {
+            s.parent = 0;
+        }
+    }
     let returns = strips.iter().filter(|s| s.kind == Kind::Return).count();
     for s in strips.iter_mut() {
-        if matches!(s.kind, Kind::Track | Kind::Group) && s.sends.len() < returns {
-            s.sends.resize(returns, DB_OFF);
-        }
+        let n = if matches!(s.kind, Kind::Track | Kind::Group) {
+            returns
+        } else {
+            0
+        };
+        s.sends.resize(n, DB_OFF);
     }
     renumber
 }
@@ -563,25 +591,62 @@ pub fn repair(strips: &mut [Strip]) -> bool {
 /// clamped to -1..=1, and a MIDI channel above 16 becomes 0 ("All Channels"). A hand-edited
 /// or damaged file can then not drive the outputs at an unbounded gain. Values below -70 dB
 /// already mean silence and are kept.
+///
+/// No float stays non-finite: a number beyond f32's range in the file is read as an infinity,
+/// and serde_json writes an infinity as `null`, which no later load accepts (the whole session
+/// would be reset). -inf (and NaN) gains become [`DB_OFF`], NaN pans become centre.
 fn clamp_ranges(s: &mut Strip) {
-    s.vol = s.vol.min(VOL_MAX);
-    s.pan = s.pan.clamp(-1.0, 1.0);
+    s.vol = gain(s.vol, VOL_MAX);
+    s.pan = pan(s.pan);
     for v in &mut s.sends {
-        *v = v.min(SEND_MAX);
+        *v = gain(*v, SEND_MAX);
     }
     if s.midi.is_some_and(|c| c > 16) {
         s.midi = Some(0);
     }
-    fn chains(descs: &mut [PluginDesc]) {
-        for d in descs {
-            for c in d.chains.iter_mut().flatten() {
-                c.vol = c.vol.min(VOL_MAX);
-                c.pan = c.pan.clamp(-1.0, 1.0);
-                chains(&mut c.plugins);
-            }
+    // The Master always plays and has no activator. Left off by a file, its devices would
+    // stay unloaded while the engine plays it: the mix would pass them dry.
+    if s.kind == Kind::Master {
+        s.active = true;
+    }
+    clamp_chains(&mut s.plugins);
+}
+
+/// [`clamp_ranges`] for the rack chains in `descs` (nested racks included): a rack file is
+/// read without a strip around it.
+pub fn clamp_chains(descs: &mut [PluginDesc]) {
+    for d in descs {
+        for c in d.chains.iter_mut().flatten() {
+            c.vol = gain(c.vol, VOL_MAX);
+            c.pan = pan(c.pan);
+            clamp_chains(&mut c.plugins);
         }
     }
-    chains(&mut s.plugins);
+}
+
+/// A dB gain at most `max`. Finite values below [`DB_OFF`] are kept (they mean silence too).
+fn gain(db: f32, max: f32) -> f32 {
+    if db.is_nan() || db == f32::NEG_INFINITY {
+        DB_OFF
+    } else {
+        db.min(max)
+    }
+}
+
+/// Brings the ranges of MIDI maps read from a file to those the UI creates: `min` and `max`
+/// in 0..=1 (a non-finite value takes the field's default, 0 or 1). Beyond that range a
+/// mapped fader would reach gains no control offers.
+pub fn clamp_maps(maps: &mut [Map]) {
+    let unit = |v: f32, default: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { default };
+    for m in maps {
+        m.min = unit(m.min, 0.0);
+        m.max = unit(m.max, 1.0);
+    }
+}
+
+/// A pan in -1..=1.
+fn pan(p: f32) -> f32 {
+    if p.is_nan() { 0.0 } else { p.clamp(-1.0, 1.0) }
 }
 
 /// True for a path written by the Windows program (`C:\...`, `\\server\...`, any backslash):
@@ -591,9 +656,14 @@ pub fn is_windows_path(p: &str) -> bool {
     p.contains('\\') || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
 }
 
-/// The id a new strip gets: highest id in use + 1.
-pub fn next_id(strips: &[Strip]) -> u32 {
-    strips.iter().map(|s| s.id).max().unwrap_or(0) + 1
+/// `n` ids for new strips: every one non-zero and not in `taken`. Counts up from the highest
+/// id taken, then fills the gaps from 1: a file may hold the id `u32::MAX` (repair keeps any
+/// unique non-zero id), and highest + 1 would overflow. Fewer than `n` only when nearly
+/// every id is taken.
+pub fn fresh_ids(taken: &std::collections::HashSet<u32>, n: usize) -> Vec<u32> {
+    let top = taken.iter().copied().max().unwrap_or(0);
+    let above = top.checked_add(1).into_iter().flat_map(|a| a..=u32::MAX);
+    above.chain(1..=top).filter(|id| !taken.contains(id)).take(n).collect()
 }
 
 /// Checks the strip order a preset or session must have: tracks and groups, then returns,
@@ -712,7 +782,7 @@ mod tests {
 
     #[test]
     fn repair_ids_parents_and_sends() {
-        // Duplicate id: renumbered 1..n, every parent cleared, short sends padded, long kept.
+        // Duplicate id: renumbered 1..n, every parent cleared, short sends padded, long trimmed.
         let mut g = Strip::new(Kind::Group, "G", 0, 2);
         g.id = 7;
         let mut t = Strip::new(Kind::Track, "T", 0, 0);
@@ -737,14 +807,59 @@ mod tests {
         assert_eq!(v.iter().map(|s| s.id).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5, 6]);
         assert!(v.iter().all(|s| s.parent == 0));
         assert_eq!(v[1].sends, vec![-3.0, -70.0]);
-        assert_eq!(v[2].sends, vec![-1.0, -2.0, -3.0]);
+        assert_eq!(v[2].sends, vec![-1.0, -2.0]);
         assert!(v[3].sends.is_empty());
-        // Unique ids: nothing renumbered, links kept (even a link to a strip that is no group).
+        // Unique ids: nothing renumbered, links to a group kept, a link to no group cleared.
         let mut w = v.clone();
         w[2].parent = 1;
         w[1].parent = 99;
         repair(&mut w);
-        assert_eq!((w[1].parent, w[2].parent), (99, 1));
+        assert_eq!((w[1].parent, w[2].parent), (0, 1));
+    }
+
+    #[test]
+    fn repair_clears_parents_the_ui_never_makes() {
+        let mut v = Session::default().strips;
+        v.insert(0, Strip::new(Kind::Group, "G", 0, 2));
+        repair(&mut v);
+        // Ids 1..=6: G, two tracks, two returns, master.
+        let valid = {
+            let mut v = v.clone();
+            v[1].parent = 1;
+            v[2].parent = 1;
+            v
+        };
+        let mut w = valid.clone();
+        assert!(!repair(&mut w));
+        assert_eq!(w, valid, "links to a group are kept");
+        w[3].parent = 1;
+        w[5].parent = 1;
+        w[2].parent = 4;
+        w[0].parent = 77;
+        assert!(!repair(&mut w));
+        assert_eq!(w.iter().map(|s| s.parent).collect::<Vec<_>>(), vec![0, 1, 0, 0, 0, 0]);
+        let once = w.clone();
+        repair(&mut w);
+        assert_eq!(w, once, "idempotent");
+    }
+
+    #[test]
+    fn repair_leaves_one_send_per_return() {
+        let mut v = Session::default().strips;
+        repair(&mut v);
+        let valid = v.clone();
+        v[0].sends = vec![-1.0, -2.0, -6.0, 0.0];
+        v[2].sends = vec![-6.0];
+        v[4].sends = vec![-6.0, -6.0];
+        assert!(!repair(&mut v));
+        assert_eq!(v[0].sends, vec![-1.0, -2.0]);
+        assert!(v[2].sends.is_empty() && v[4].sends.is_empty());
+        let once = v.clone();
+        repair(&mut v);
+        assert_eq!(v, once, "idempotent");
+        let mut w = valid.clone();
+        repair(&mut w);
+        assert_eq!(w, valid, "a valid session is left alone");
     }
 
     #[test]
@@ -773,6 +888,11 @@ mod tests {
         assert_eq!(v[0].midi, Some(0));
         let c = &v[0].plugins[0].chains.as_ref().unwrap()[0];
         assert_eq!((c.vol, c.pan), (6.0, 1.0));
+        // A Master switched off in a file is on again; other strips keep their state.
+        v[0].active = false;
+        v[3].active = false;
+        repair(&mut v);
+        assert!(!v[0].active && v[3].active);
         // Values inside the ranges are left exactly as they are.
         let mut d = Session::default().strips;
         d[0].vol = -12.670585;
@@ -783,6 +903,75 @@ mod tests {
         for (a, b) in d.iter().zip(&before) {
             assert_eq!((a.vol, a.pan, &a.sends, a.midi), (b.vol, b.pan, &b.sends, b.midi));
         }
+    }
+
+    #[test]
+    fn repair_leaves_no_float_non_finite() {
+        // What a number beyond f32's range in a file becomes; NaN for good measure.
+        let (inf, nan) = (f32::INFINITY, f32::NAN);
+        let mut s = Strip::new(Kind::Track, "T", 0, 3);
+        s.id = 1;
+        s.vol = -inf;
+        s.pan = nan;
+        s.sends = vec![-inf, inf, nan];
+        let mut rack = PluginDesc::rack();
+        let mut inner = PluginDesc::rack();
+        if let Some(c) = inner.chains.as_mut() {
+            (c[0].vol, c[0].pan) = (nan, -inf);
+        }
+        if let Some(c) = rack.chains.as_mut() {
+            (c[0].vol, c[0].pan) = (inf, inf);
+            c[0].plugins.push(inner);
+        }
+        s.plugins.push(rack);
+        let mut m = Strip::new(Kind::Master, "M", 0, 0);
+        m.id = 5;
+        m.vol = nan;
+        let mut v = vec![
+            s,
+            Strip::new(Kind::Return, "R", 0, 0),
+            Strip::new(Kind::Return, "R", 0, 0),
+        ];
+        v[1].id = 2;
+        v[2].id = 3;
+        v[1].sends = vec![];
+        v.push(Strip::new(Kind::Return, "R", 0, 0));
+        v[3].id = 4;
+        v.push(m);
+        assert!(!repair(&mut v));
+        assert_eq!((v[0].vol, v[0].pan), (DB_OFF, 0.0));
+        assert_eq!(v[0].sends, vec![DB_OFF, SEND_MAX, DB_OFF]);
+        let c = &v[0].plugins[0].chains.as_ref().unwrap()[0];
+        assert_eq!((c.vol, c.pan), (VOL_MAX, 1.0));
+        let c = &c.plugins[0].chains.as_ref().unwrap()[0];
+        assert_eq!((c.vol, c.pan), (DB_OFF, -1.0));
+        assert_eq!(v[4].vol, DB_OFF);
+        // Finite low values still mean silence and are kept.
+        v[0].vol = -1e30;
+        repair(&mut v);
+        assert_eq!(v[0].vol, -1e30);
+    }
+
+    #[test]
+    fn map_ranges_are_clamped_to_unit() {
+        let map = |min, max| Map {
+            msg: [0xB0, 7],
+            target: Target::Vol(1),
+            min,
+            max,
+        };
+        let (inf, nan) = (f32::INFINITY, f32::NAN);
+        let mut v = vec![
+            map(-0.5, 100.0),
+            map(-inf, inf),
+            map(nan, nan),
+            map(inf, -inf),
+            map(0.75, 0.25),
+        ];
+        clamp_maps(&mut v);
+        let got: Vec<_> = v.iter().map(|m| (m.min, m.max)).collect();
+        // In-range values, an inverted range included, are kept as they are.
+        assert_eq!(got, vec![(0.0, 1.0), (0.0, 1.0), (0.0, 1.0), (0.0, 1.0), (0.75, 0.25)]);
     }
 
     #[test]
@@ -803,5 +992,27 @@ mod tests {
         );
         assert_eq!(serde_json::to_string(&Target::Send(3, 1)).unwrap(), r#"{"Send":[3,1]}"#);
         assert_eq!(serde_json::to_string(&Input::None).unwrap(), r#""None""#);
+    }
+
+    #[test]
+    fn new_id_after_the_largest_id_is_fresh() {
+        let mut m = Strip::new(Kind::Master, "M", 0, 0);
+        m.id = u32::MAX;
+        let mut v = vec![m];
+        assert!(!repair(&mut v), "a unique non-zero id is kept");
+        let taken = v.iter().map(|s| s.id).collect();
+        let id = std::panic::catch_unwind(|| fresh_ids(&taken, 1));
+        assert!(matches!(id.as_deref(), Ok(&[n]) if n != 0 && n != u32::MAX), "{id:?}");
+    }
+
+    #[test]
+    fn fresh_ids_fill_gaps_when_the_largest_is_taken() {
+        let fresh = |ids: &[u32], n| fresh_ids(&ids.iter().copied().collect(), n);
+        assert_eq!(fresh(&[], 1), [1]);
+        assert_eq!(fresh(&[1, 2, 5], 2), [6, 7]);
+        assert_eq!(fresh(&[u32::MAX], 1), [1]);
+        assert_eq!(fresh(&[2, u32::MAX, 1, 4], 3), [3, 5, 6]);
+        assert_eq!(fresh(&[3, 1, u32::MAX - 1, 2], 3), [u32::MAX, 4, 5]);
+        assert_eq!(fresh(&[7], 0), [0u32; 0]);
     }
 }

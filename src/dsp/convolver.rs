@@ -590,6 +590,14 @@ impl Convolver {
             let chunk = (total - off).min(CHUNK - (pos0 & (CHUNK - 1)));
             let xl = &mut l[off..off + chunk];
             let xr = &mut r[off..off + chunk];
+            // A non-finite sample reads as silence. In the FFT stages it would smear over a
+            // whole frame, onto both channels (they share one complex frame), and stay in the
+            // frequency-domain delay line for the length of the IR.
+            for v in xl.iter_mut().chain(xr.iter_mut()) {
+                if !v.is_finite() {
+                    *v = 0.0;
+                }
+            }
 
             yl[..chunk].fill(0.0);
             yr[..chunk].fill(0.0);
@@ -939,5 +947,50 @@ mod tests {
         conv.process(&mut l, &mut r, 0.25, 2.0);
         assert_eq!(l, [1.25, 2.5]);
         assert_eq!(r, [-1.25, 0.0]);
+    }
+
+    #[test]
+    fn non_finite_input_reads_as_silence() {
+        // Three FFT stages and the direct head: a burst on the left only must not reach the
+        // right (they share a complex frame), nor stay in any stage once it would have left.
+        let mut rng = Rng(11);
+        let h = rng.vec(20000, 0.01);
+        let xl = rng.vec(30000, 1.0);
+        let xr = rng.vec(30000, 1.0);
+        let mut bad_l = xl.clone();
+        for (i, v) in bad_l[1000..1300].iter_mut().enumerate() {
+            *v = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY][i % 3];
+        }
+        let mut clean_l = xl.clone();
+        clean_l[1000..1300].fill(0.0);
+        let mut conv = Convolver::new(&h, &h);
+        let (l, r) = run(&mut conv, &bad_l, &xr, &mut || 256);
+        conv.reset();
+        let (want_l, want_r) = run(&mut conv, &clean_l, &xr, &mut || 256);
+        assert!(l.iter().chain(&r).all(|v| v.is_finite()));
+        assert_eq!((l, r), (want_l, want_r));
+    }
+
+    #[test]
+    fn fft_scratch_carries_nothing_between_calls() {
+        // rustfft may leave anything in its scratch buffer; the stages reuse theirs on every
+        // frame. Poisoned with NaN, it must not change a single output sample.
+        let mut rng = Rng(5);
+        let h = rng.vec(20000, 0.01);
+        let xl = rng.vec(25088, 1.0);
+        let xr = rng.vec(25088, 1.0);
+        let mut conv = Convolver::new(&h, &h);
+        let (want_l, want_r) = run(&mut conv, &xl, &xr, &mut || 512);
+        conv.reset();
+        let mut i = 0;
+        let (mut l, mut r) = (xl.clone(), xr.clone());
+        while i < l.len() {
+            for st in &mut conv.stages {
+                st.scratch.fill(Complex32::new(f32::NAN, f32::NAN));
+            }
+            conv.process(&mut l[i..i + 512], &mut r[i..i + 512], 0.0, 1.0);
+            i += 512;
+        }
+        assert_eq!((l, r), (want_l, want_r));
     }
 }

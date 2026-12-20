@@ -10,7 +10,8 @@ use parking_lot::Mutex;
 use std::any::Any;
 use std::ffi::{CStr, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 /// Set when a plugin reports a parameter change (`audioMasterAutomate`). The app polls it to
 /// save the session later (plugins-vst2-scan section 5) and clears it after saving.
@@ -25,10 +26,46 @@ static BLOCK: AtomicUsize = AtomicUsize::new(128);
 const MAX_EVENTS: usize = 256;
 /// Vendor and product name the host reports to plugins.
 const HOST_NAME: &CStr = c"Bubbleton";
+/// Largest chunk saved or restored, in bytes: the VST3 host's stream limit. A plugin's
+/// effGetChunk length is not trusted beyond it.
+const MAX_STATE: usize = 256 << 20;
+/// Most parameters saved or restored. `numParams` comes from the plugin, and each one costs a
+/// plugin call and 4 bytes of state; real plugins have a few thousand at most.
+const MAX_PARAMS: usize = 1 << 20;
+/// Most buffers allocated per direction. `numInputs` and `numOutputs` come from the plugin; one
+/// reporting more is never processed (see `usable_channels`).
+const MAX_CHANNELS: usize = 128;
+
+/// The effGetChunk length as a byte count, or `None` when it is not in `1..=MAX_STATE`.
+fn chunk_len(len: isize) -> Option<usize> {
+    usize::try_from(len).ok().filter(|n| (1..=MAX_STATE).contains(n))
+}
+
+/// The plugin's `numParams`, negative as 0, capped at `MAX_PARAMS`.
+fn param_count(n: i32) -> usize {
+    usize::try_from(n).unwrap_or(0).min(MAX_PARAMS)
+}
+
+/// `AEffect::user`, the one field the host owns, as an atomic: the host writes it on the
+/// plugin thread while `host_callback` may read it on any thread.
+///
+/// # Safety
+/// `eff` must point to a live effect.
+unsafe fn user_slot<'a>(eff: *mut AEffect) -> &'a AtomicPtr<c_void> {
+    // SAFETY: `eff` is live, and `user` is a pointer-sized, pointer-aligned field of the
+    // `#[repr(C)]` AEffect (`AtomicPtr` has the size and alignment of a pointer). The VST2 ABI
+    // reserves it for the host, so the plugin never touches it, and the host reaches it only
+    // through this function once the entry point has returned the effect. Every concurrent
+    // access is therefore atomic, which is what `AtomicPtr::from_ptr` requires.
+    unsafe { AtomicPtr::from_ptr(&raw mut (*eff).user) }
+}
+// `AtomicPtr::from_ptr` needs its own alignment, which some platforms make larger.
+const _: () = assert!(align_of::<AtomicPtr<c_void>>() == align_of::<*mut c_void>());
 
 /// Host callback. May be called from any thread, also during the entry point while `effect`
-/// is still NULL, so it uses no per-instance data except `effect.user` (the editor, owned by
-/// the host). Lock-free and allocation-free: the audio thread may call it.
+/// is still NULL, so it uses no per-instance data except `effect.user` (the instance's
+/// [`Shared`], owned by the host). Off the plugin thread it takes no lock and allocates
+/// nothing: the audio thread may call it.
 unsafe extern "C" fn host_callback(
     effect: *mut AEffect,
     opcode: i32,
@@ -48,19 +85,20 @@ unsafe extern "C" fn host_callback(
                 return 0;
             }
             // SAFETY: a non-NULL effect passed back to us is the plugin's own live AEffect.
-            let user = unsafe { (*effect).user };
-            if user.is_null() {
+            let shared = unsafe { user_slot(effect) }.load(Ordering::Acquire) as *const Shared;
+            if shared.is_null() {
                 return 1;
             }
-            // `user` holds the editor's window id (set before effEditOpen). No lock is taken:
-            // this arrives on the plugin thread from inside effEditOpen / effEditIdle.
-            let win = user as usize as editor::WinId;
-            let (w, h) = (index.clamp(1, 32767) as u32, value.clamp(1, 32767) as u32);
+            // SAFETY: a non-NULL `user` is the instance's `Shared` (`Vst2::new`), which lives
+            // as long as the effect.
+            let shared = unsafe { &*shared };
+            let (w, h) = (index.clamp(1, 32767) as u64, value.clamp(1, 32767) as u64);
+            // Any thread may ask, the audio thread too (from inside processReplacing): only
+            // record the size, with one atomic store. The plugin thread resizes the window,
+            // now if this is it, else at the editor's next idle tick (20 ms).
+            shared.resize.store(w << 32 | h, Ordering::Release);
             if host_thread::is_plugin_thread() {
-                editor::resize(win, w, h);
-            } else {
-                // From a plugin's own thread: never wait on the plugin thread.
-                host_thread::post(move || editor::resize(win, w, h));
+                shared.apply_resize();
             }
             1
         }
@@ -97,7 +135,6 @@ unsafe extern "C" fn host_callback(
 struct Audio {
     active: bool,
     block: usize,
-    num_out: usize,
     ins: Vec<Vec<f32>>,
     outs: Vec<Vec<f32>>,
     in_ptrs: Vec<*mut f32>,
@@ -149,11 +186,37 @@ pub struct Vst2 {
     editor: Mutex<Option<EditorState>>,
     /// Mirrors `editor.is_some()` for cheap reads from the UI thread.
     editor_open: AtomicBool,
+    /// What the host callback may touch; `AEffect::user` points at it.
+    shared: Arc<Shared>,
 }
 
 struct EditorState {
     win: editor::WinId,
     timer: host_thread::Token,
+}
+
+/// Host-owned state of one instance that `host_callback` reaches through `AEffect::user`.
+/// `Vst2::new` points `user` at it; it is freed with the `Vst2`, after effClose.
+#[derive(Default)]
+struct Shared {
+    /// The open editor's window, from before effEditOpen to after effEditClose. Only locked on
+    /// the plugin thread.
+    win: Mutex<Option<editor::WinId>>,
+    /// The latest audioMasterSizeWindow request as `w << 32 | h`, 0 when none is pending.
+    /// Stored from any thread; applied on the plugin thread.
+    resize: AtomicU64,
+}
+
+impl Shared {
+    /// Plugin thread. Resizes the open editor to the pending request, if both exist.
+    fn apply_resize(&self) {
+        let win = *self.win.lock();
+        let Some(win) = win else { return };
+        let r = self.resize.swap(0, Ordering::Acquire);
+        if r != 0 {
+            editor::resize(win, (r >> 32) as u32, r as u32);
+        }
+    }
 }
 
 /// Window events of one VST2 editor. Lives no longer than the editor, which is closed before
@@ -184,6 +247,35 @@ struct EffPtr(*mut AEffect);
 unsafe impl Send for EffPtr {}
 
 impl Vst2 {
+    /// Wraps an effect whose entry point has run; dispatches nothing.
+    fn new(eff: *mut AEffect, flags: i32, lib: Option<libloading::Library>) -> Vst2 {
+        let shared = Arc::new(Shared::default());
+        // SAFETY: the effect is live; `shared` outlives it (see `Shared`).
+        unsafe { user_slot(eff) }.store(Arc::as_ptr(&shared) as *mut c_void, Ordering::Release);
+        Vst2 {
+            eff,
+            flags,
+            lib,
+            has_sidechain: AtomicBool::new(false),
+            latency: AtomicUsize::new(0),
+            audio: Mutex::new(Audio {
+                active: false,
+                block: 0,
+                ins: Vec::new(),
+                outs: Vec::new(),
+                in_ptrs: Vec::new(),
+                out_ptrs: Vec::new(),
+                queue: [[0; 3]; MAX_EVENTS],
+                queue_len: 0,
+                events: Events::new(),
+            }),
+            name: String::new(),
+            editor: Mutex::new(None),
+            editor_open: AtomicBool::new(false),
+            shared,
+        }
+    }
+
     fn dispatch(&self, opcode: i32, index: i32, value: isize, ptr: *mut c_void, opt: f32) -> isize {
         // SAFETY: `eff` is the live effect for the whole life of `self`.
         unsafe { dispatch(self.eff, opcode, index, value, ptr, opt) }
@@ -207,22 +299,19 @@ impl Vst2 {
         }
         self.dispatch(EFF_SET_SAMPLE_RATE, 0, 0, ptr::null_mut(), sr as f32);
         self.dispatch(EFF_SET_BLOCK_SIZE, 0, max_block as isize, ptr::null_mut(), 0.0);
-        // SAFETY: plain reads of the live effect.
-        let (ni, no) = unsafe {
-            (
-                (*self.eff).num_inputs.max(0) as usize,
-                (*self.eff).num_outputs.max(0) as usize,
-            )
-        };
+        self.dispatch(EFF_MAINS_CHANGED, 0, 1, ptr::null_mut(), 0.0);
+        self.dispatch(EFF_START_PROCESS, 0, 0, ptr::null_mut(), 0.0);
+        // Read only now: a plugin may change its channel counts on any of the calls above,
+        // resume above all. Processing is excluded by the audio guard until `a` is released.
+        // SAFETY: the effect is live.
+        let (ni, no) = unsafe { channel_counts(self.eff) };
+        let (ni, no) = (channel_count(ni), channel_count(no));
         let a = &mut *a;
         a.block = max_block;
-        a.num_out = no;
         a.ins = vec![vec![0.0; max_block]; ni];
         a.outs = vec![vec![0.0; max_block]; no];
         a.in_ptrs = a.ins.iter_mut().map(|b| b.as_mut_ptr()).collect();
         a.out_ptrs = a.outs.iter_mut().map(|b| b.as_mut_ptr()).collect();
-        self.dispatch(EFF_MAINS_CHANGED, 0, 1, ptr::null_mut(), 0.0);
-        self.dispatch(EFF_START_PROCESS, 0, 0, ptr::null_mut(), 0.0);
         a.active = true;
         self.has_sidechain.store(ni > 2, Ordering::Relaxed);
         // SAFETY: the live effect is prepared and processing is excluded by the audio guard.
@@ -235,19 +324,26 @@ impl Vst2 {
         if self.flags & FLAG_PROGRAM_CHUNKS != 0 {
             let mut data: *mut c_void = ptr::null_mut();
             let len = self.dispatch(EFF_GET_CHUNK, 0, 0, &mut data as *mut *mut c_void as *mut c_void, 0.0);
-            if len > 0 && !data.is_null() {
-                let mut v = Vec::with_capacity(len as usize + 1);
-                v.push(b'C');
-                // SAFETY: the plugin returned `len` readable bytes at `data`.
-                v.extend_from_slice(unsafe { std::slice::from_raw_parts(data as *const u8, len as usize) });
-                return v;
+            // A length out of range is a broken answer, not a chunk: the parameter list below
+            // still saves something the restore path understands.
+            if let Some(len) = chunk_len(len)
+                && !data.is_null()
+            {
+                let mut v = Vec::new();
+                if v.try_reserve_exact(len + 1).is_ok() {
+                    v.push(b'C');
+                    // SAFETY: the plugin returned `len` readable bytes at `data`; `len` is at
+                    // most MAX_STATE, so the slice is a valid size.
+                    v.extend_from_slice(unsafe { std::slice::from_raw_parts(data as *const u8, len) });
+                    return v;
+                }
             }
         }
         // SAFETY: plain reads of the live effect.
-        let (n, get) = unsafe { ((*self.eff).num_params.max(0), (*self.eff).get_parameter) };
-        let mut v = Vec::with_capacity(1 + 4 * n as usize);
+        let (n, get) = unsafe { (param_count((*self.eff).num_params), (*self.eff).get_parameter) };
+        let mut v = Vec::with_capacity(1 + 4 * n);
         v.push(b'P');
-        for i in 0..n {
+        for i in 0..n as i32 {
             // SAFETY: index below numParams.
             let x = get.map_or(0.0, |g| unsafe { g(self.eff, i) });
             v.extend_from_slice(&x.to_le_bytes());
@@ -260,7 +356,7 @@ impl Vst2 {
         match bytes.first() {
             Some(b'P') => {
                 // SAFETY: plain reads of the live effect.
-                let (n, set) = unsafe { ((*self.eff).num_params.max(0) as usize, (*self.eff).set_parameter) };
+                let (n, set) = unsafe { (param_count((*self.eff).num_params), (*self.eff).set_parameter) };
                 let Some(set) = set else { return };
                 // Choice: values past numParams are skipped (the original sends them anyway).
                 for (i, c) in bytes[1..].as_chunks::<4>().0.iter().take(n).enumerate() {
@@ -270,6 +366,11 @@ impl Vst2 {
                 }
             }
             Some(b'C') => {
+                // Nothing to restore from an empty chunk, and one longer than any chunk we
+                // save would only reach the plugin as a length it may truncate.
+                if !(2..=MAX_STATE + 1).contains(&bytes.len()) {
+                    return;
+                }
                 let mut chunk = bytes[1..].to_vec();
                 self.dispatch(
                     EFF_SET_CHUNK,
@@ -315,18 +416,23 @@ impl Vst2 {
         let Ok(win) = editor::create(&self.name, w, h, false, client) else {
             return;
         };
-        // SAFETY: the host owns `user`; audioMasterSizeWindow reads the window id from it.
-        unsafe { (*self.eff).user = win as usize as *mut c_void };
+        // audioMasterSizeWindow resizes this window from now on; a request made while no
+        // editor was open is stale.
+        self.shared.resize.store(0, Ordering::Relaxed);
+        *self.shared.win.lock() = Some(win);
         self.dispatch(EFF_EDIT_OPEN, 0, 0, editor::parent(win), 0.0);
         let (w, h) = self.editor_rect();
         editor::resize(win, w, h);
         let eff = EffPtr(self.eff);
+        let shared = self.shared.clone();
         let timer = host_thread::add_timer(
             20,
             Box::new(move || {
                 let e = eff;
                 // SAFETY: the timer is removed before effEditClose and before unload.
                 unsafe { dispatch(e.0, EFF_EDIT_IDLE, 0, 0, ptr::null_mut(), 0.0) };
+                // Size requests from the plugin's other threads.
+                shared.apply_resize();
             }),
         );
         editor::show(win);
@@ -340,23 +446,31 @@ impl Vst2 {
         self.editor_open.store(false, Ordering::Relaxed);
         host_thread::remove(st.timer);
         self.dispatch(EFF_EDIT_CLOSE, 0, 0, ptr::null_mut(), 0.0);
-        // SAFETY: host-owned field.
-        unsafe { (*self.eff).user = ptr::null_mut() };
+        *self.shared.win.lock() = None;
         editor::destroy(st.win);
     }
 
-    /// Copies `l`/`r` (at most one block long) through the plugin. Audio thread, `a` locked.
-    fn run(a: &mut Audio, eff: *mut AEffect, l: &mut [f32], r: &mut [f32], sc: Option<(&[f32], &[f32])>) {
+    /// Copies `l`/`r` (at most one block long) through the plugin, which reports `ni` inputs
+    /// and `no >= 1` outputs, no more than are allocated. Audio thread, `a` locked.
+    fn run(
+        a: &mut Audio,
+        eff: *mut AEffect,
+        (ni, no): (usize, usize),
+        l: &mut [f32],
+        r: &mut [f32],
+        sc: Option<(&[f32], &[f32])>,
+    ) {
         let n = l.len();
-        fill_inputs(&mut a.ins, l, r, sc);
-        // SAFETY: the pointer arrays point at buffers of `a.block >= n` frames, all alive.
+        fill_inputs(&mut a.ins[..ni], l, r, sc);
+        // SAFETY: the pointer arrays hold at least `ni` and `no` pointers to buffers of
+        // `a.block >= n` frames, all alive.
         unsafe {
             if let Some(pr) = (*eff).process_replacing {
                 pr(eff, a.in_ptrs.as_mut_ptr(), a.out_ptrs.as_mut_ptr(), n as i32);
             }
         }
         l.copy_from_slice(&a.outs[0][..n]);
-        let ro = if a.num_out >= 2 { 1 } else { 0 };
+        let ro = if no >= 2 { 1 } else { 0 };
         r.copy_from_slice(&a.outs[ro][..n]);
     }
 
@@ -386,6 +500,35 @@ unsafe fn dispatch(eff: *mut AEffect, opcode: i32, index: i32, value: isize, ptr
         Some(d) => unsafe { d(eff, opcode, index, value, ptr, opt) },
         None => 0,
     }
+}
+
+/// The plugin's `numInputs` and `numOutputs` as it reports them now.
+///
+/// # Safety
+/// `eff` must point to a live effect.
+unsafe fn channel_counts(eff: *mut AEffect) -> (i32, i32) {
+    // SAFETY: guaranteed by the caller. Volatile: the plugin may rewrite the fields from its
+    // own threads, so the compiler must not reuse an earlier read.
+    unsafe {
+        (
+            ptr::read_volatile(&raw const (*eff).num_inputs),
+            ptr::read_volatile(&raw const (*eff).num_outputs),
+        )
+    }
+}
+
+/// A reported channel count as the number of buffers to allocate: negative as 0, capped at
+/// `MAX_CHANNELS`.
+fn channel_count(n: i32) -> usize {
+    usize::try_from(n).unwrap_or(0).min(MAX_CHANNELS)
+}
+
+/// The counts a plugin reports now, as `(inputs, outputs)`, when the buffers allocated for
+/// `allocated` cover them and there is an output to read; `None` means do not process.
+fn usable_channels(reported: (i32, i32), allocated: (usize, usize)) -> Option<(usize, usize)> {
+    let ni = usize::try_from(reported.0).unwrap_or(0);
+    let no = usize::try_from(reported.1).unwrap_or(0);
+    (ni <= allocated.0 && (1..=allocated.1).contains(&no)).then_some((ni, no))
 }
 
 fn fill_inputs(ins: &mut [Vec<f32>], l: &[f32], r: &[f32], sc: Option<(&[f32], &[f32])>) {
@@ -438,9 +581,17 @@ impl Processor for Vst2 {
     fn process_with_sidechain(&self, l: &mut [f32], r: &mut [f32], sc: Option<(&[f32], &[f32])>) {
         let Some(mut guard) = self.audio.try_lock() else { return };
         let a = &mut *guard;
-        if a.num_out == 0 || a.block == 0 || !a.active {
+        if a.block == 0 || !a.active {
             return;
         }
+        // A plugin may change its channel counts after `prepare` (audioMasterIOChanged, or
+        // silently). It reads as many pointers as it reports, so a count past the buffers
+        // bypasses it until the next `prepare`.
+        // SAFETY: the effect is live.
+        let counts = unsafe { channel_counts(self.eff) };
+        let Some(ch) = usable_channels(counts, (a.ins.len(), a.outs.len())) else {
+            return;
+        };
         if a.queue_len > 0 {
             let ev = &mut *a.events;
             for (m, q) in ev.midi.iter_mut().zip(&a.queue[..a.queue_len]) {
@@ -463,7 +614,7 @@ impl Processor for Vst2 {
         while off < n {
             let m = (n - off).min(a.block);
             let key = crate::device::sidechain_block(sc, off, m);
-            Self::run(a, self.eff, &mut l[off..off + m], &mut r[off..off + m], key);
+            Self::run(a, self.eff, ch, &mut l[off..off + m], &mut r[off..off + m], key);
             off += m;
         }
     }
@@ -573,28 +724,7 @@ fn load_now(path: &str) -> Result<Loaded, String> {
         unsafe { dispatch(eff, EFF_CLOSE, 0, 0, ptr::null_mut(), 0.0) };
         return Err("Plugin does not support processReplacing".into());
     }
-    let mut dev = Vst2 {
-        eff,
-        flags,
-        lib: Some(lib),
-        has_sidechain: AtomicBool::new(false),
-        latency: AtomicUsize::new(0),
-        audio: Mutex::new(Audio {
-            active: false,
-            block: 0,
-            num_out: 0,
-            ins: Vec::new(),
-            outs: Vec::new(),
-            in_ptrs: Vec::new(),
-            out_ptrs: Vec::new(),
-            queue: [[0; 3]; MAX_EVENTS],
-            queue_len: 0,
-            events: Events::new(),
-        }),
-        name: String::new(),
-        editor: Mutex::new(None),
-        editor_open: AtomicBool::new(false),
-    };
+    let mut dev = Vst2::new(eff, flags, Some(lib));
     dev.dispatch(EFF_OPEN, 0, 0, ptr::null_mut(), 0.0);
     // Larger than the 64 bytes the spec reads, against plugins that write past the limit.
     let mut buf = [0u8; 256];
@@ -632,16 +762,24 @@ pub fn looks_like_vst2(path: &std::path::Path) -> bool {
     elf_exports(path, &[b"VSTPluginMain", b"main"]).unwrap_or(false)
 }
 
-/// Reads `len` bytes at `off`, refusing absurd sizes.
+/// Reads `len` bytes at `off`, refusing absurd sizes and ranges past the end of the file, so
+/// that header fields never make a small file reserve a large buffer.
 #[cfg(target_os = "linux")]
 fn read_at(f: &std::fs::File, off: u64, len: u64) -> Option<Vec<u8>> {
     use std::os::unix::fs::FileExt;
-    if len > 256 << 20 {
+    if !in_file(off, len, f.metadata().ok()?.len()) {
         return None;
     }
     let mut v = vec![0u8; len as usize];
     f.read_exact_at(&mut v, off).ok()?;
     Some(v)
+}
+
+/// True if `len` bytes at `off` lie inside a file of `file_len` bytes and `len` is at most
+/// 256 MiB.
+#[cfg(target_os = "linux")]
+fn in_file(off: u64, len: u64, file_len: u64) -> bool {
+    len <= 256 << 20 && off.checked_add(len).is_some_and(|end| end <= file_len)
 }
 
 #[cfg(target_os = "linux")]
@@ -715,6 +853,7 @@ fn elf_exports(path: &std::path::Path, names: &[&[u8]]) -> Option<bool> {
 mod tests {
     use super::*;
     use std::path::Path;
+    use std::sync::atomic::{AtomicI32, AtomicIsize};
 
     const FIX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/plugins");
     fn zam(name: &str) -> String {
@@ -731,6 +870,17 @@ mod tests {
         let missing = !cfg!(target_os = "linux") || !Path::new(FIX).is_dir();
         if missing {
             eprintln!("skipped: {FIX} is missing");
+        }
+        missing
+    }
+
+    /// True, with a note, where a test cannot reach the plugin thread: on macOS that is the
+    /// process's main thread, which the test harness keeps for itself, so a job sent to it
+    /// from a test would never run.
+    fn no_plugin_thread() -> bool {
+        let missing = cfg!(target_os = "macos");
+        if missing {
+            eprintln!("skipped: the test harness holds the plugin thread");
         }
         missing
     }
@@ -753,6 +903,288 @@ mod tests {
         l.imp.as_any().downcast_ref::<Vst2>().expect("a Vst2")
     }
 
+    /// A plugin written in the test: its `AEffect` first, then what its callbacks answer.
+    /// The effect is only reached through raw pointers, as a real plugin's is.
+    #[repr(C)]
+    struct Fake {
+        eff: AEffect,
+        st: FakeState,
+    }
+
+    #[derive(Default)]
+    struct FakeState {
+        /// effGetChunk's answer: the length and the data pointer.
+        chunk_len: AtomicIsize,
+        chunk_ptr: AtomicPtr<c_void>,
+        /// The length of the last effSetChunk, -1 before any.
+        set_chunk_len: AtomicIsize,
+        /// `numOutputs` the plugin switches to on resume; -1 keeps it.
+        outs_on_resume: AtomicI32,
+        /// processReplacing calls.
+        processed: AtomicUsize,
+    }
+
+    /// The state of the `Fake` whose effect is `e`.
+    ///
+    /// # Safety
+    /// `e` must be the `eff` field of a live `Fake`.
+    unsafe fn fake_state<'a>(e: *mut AEffect) -> &'a FakeState {
+        // SAFETY: guaranteed by the caller; the reference covers `st` only, never `eff`.
+        unsafe { &(*(e as *const Fake)).st }
+    }
+
+    /// Owns a leaked [`Fake`]; drop it after the `Vst2` that uses it.
+    struct FakeBox(*mut Fake);
+
+    impl FakeBox {
+        fn new(flags: i32) -> FakeBox {
+            // SAFETY: every AEffect field is an integer, a float, a raw pointer or an
+            // `Option` of a function pointer, for all of which zero is valid.
+            let mut eff: AEffect = unsafe { std::mem::zeroed() };
+            eff.magic = MAGIC;
+            eff.flags = flags | FLAG_CAN_REPLACING;
+            eff.dispatcher = Some(fake_dispatch);
+            eff.get_parameter = Some(fake_get_parameter);
+            eff.process_replacing = Some(fake_process);
+            eff.num_params = 3;
+            eff.num_inputs = 2;
+            eff.num_outputs = 2;
+            let st = FakeState::default();
+            st.set_chunk_len.store(-1, Ordering::SeqCst);
+            st.outs_on_resume.store(-1, Ordering::SeqCst);
+            FakeBox(Box::into_raw(Box::new(Fake { eff, st })))
+        }
+        fn eff(&self) -> *mut AEffect {
+            self.0.cast()
+        }
+        fn fake(&self) -> &FakeState {
+            // SAFETY: alive until drop.
+            unsafe { fake_state(self.eff()) }
+        }
+        fn vst2(&self) -> Vst2 {
+            // SAFETY: plain read of the live effect.
+            Vst2::new(self.eff(), unsafe { (*self.eff()).flags }, None)
+        }
+    }
+
+    impl Drop for FakeBox {
+        fn drop(&mut self) {
+            // SAFETY: made by `Box::into_raw` in `new`.
+            drop(unsafe { Box::from_raw(self.0) });
+        }
+    }
+
+    unsafe extern "C" fn fake_dispatch(
+        e: *mut AEffect,
+        opcode: i32,
+        _index: i32,
+        value: isize,
+        ptr: *mut c_void,
+        _opt: f32,
+    ) -> isize {
+        // SAFETY: the host calls us with our own live effect.
+        let f = unsafe { fake_state(e) };
+        match opcode {
+            EFF_GET_CHUNK => {
+                // SAFETY: the host passes a pointer to its data pointer.
+                unsafe { *(ptr as *mut *mut c_void) = f.chunk_ptr.load(Ordering::SeqCst) };
+                f.chunk_len.load(Ordering::SeqCst)
+            }
+            EFF_SET_CHUNK => {
+                f.set_chunk_len.store(value, Ordering::SeqCst);
+                0
+            }
+            EFF_MAINS_CHANGED if value == 1 => {
+                let n = f.outs_on_resume.load(Ordering::SeqCst);
+                if n >= 0 {
+                    // SAFETY: our own effect.
+                    unsafe { (*e).num_outputs = n };
+                }
+                0
+            }
+            _ => 0,
+        }
+    }
+
+    /// Writes `k + 1` to every frame of output `k`, for as many outputs as it reports.
+    unsafe extern "C" fn fake_process(e: *mut AEffect, _ins: *mut *mut f32, outs: *mut *mut f32, frames: i32) {
+        // SAFETY: our own live effect; the host passes `numOutputs` buffers of `frames`.
+        unsafe {
+            fake_state(e).processed.fetch_add(1, Ordering::SeqCst);
+            for k in 0..(*e).num_outputs as usize {
+                std::slice::from_raw_parts_mut(*outs.add(k), frames as usize).fill(k as f32 + 1.0);
+            }
+        }
+    }
+
+    unsafe extern "C" fn fake_get_parameter(_e: *mut AEffect, i: i32) -> f32 {
+        i as f32
+    }
+
+    /// A chunk length the plugin cannot back with data is never trusted: the state falls back
+    /// to the parameter list. Before the bound, `isize::MAX` panicked in `with_capacity` and
+    /// a large length read past the plugin's buffer.
+    #[test]
+    fn vst2_bad_chunk_length_falls_back_to_parameters() {
+        if no_plugin_thread() {
+            return;
+        }
+        static DATA: [u8; 4] = *b"abcd";
+        let f = FakeBox::new(FLAG_PROGRAM_CHUNKS);
+        let d = f.vst2();
+        let params: Vec<u8> = std::iter::once(b'P')
+            .chain([0.0f32, 1.0, 2.0].iter().flat_map(|x| x.to_le_bytes()))
+            .collect();
+        let data = DATA.as_ptr() as *mut c_void;
+        for (len, p) in [
+            (isize::MAX, data),
+            (MAX_STATE as isize + 1, data),
+            (0, data),
+            (-1, data),
+            (isize::MIN, data),
+            (4, ptr::null_mut()),
+        ] {
+            f.fake().chunk_len.store(len, Ordering::SeqCst);
+            f.fake().chunk_ptr.store(p, Ordering::SeqCst);
+            assert_eq!(d.state(), params, "length {len}");
+        }
+        f.fake().chunk_len.store(4, Ordering::SeqCst);
+        f.fake().chunk_ptr.store(data, Ordering::SeqCst);
+        assert_eq!(d.state(), b"Cabcd");
+        drop(d);
+    }
+
+    /// `numParams` sizes the parameter state: a huge count is capped, a negative one is 0.
+    #[test]
+    fn vst2_parameter_count_is_bounded() {
+        if no_plugin_thread() {
+            return;
+        }
+        let f = FakeBox::new(0);
+        let d = f.vst2();
+        // SAFETY: no other thread touches the effect between the calls.
+        unsafe { (*f.eff()).num_params = i32::MAX };
+        assert_eq!(d.state().len(), 1 + 4 * MAX_PARAMS);
+        unsafe { (*f.eff()).num_params = -5 };
+        assert_eq!(d.state(), b"P");
+        d.set_state(b"P\0\0\0\0");
+        drop(d);
+    }
+
+    /// A restored chunk reaches the plugin only when it holds data.
+    #[test]
+    fn vst2_empty_chunk_is_not_restored() {
+        if no_plugin_thread() {
+            return;
+        }
+        let f = FakeBox::new(FLAG_PROGRAM_CHUNKS);
+        let d = f.vst2();
+        d.set_state(b"C");
+        assert_eq!(f.fake().set_chunk_len.load(Ordering::SeqCst), -1);
+        d.set_state(b"Cxy");
+        assert_eq!(f.fake().set_chunk_len.load(Ordering::SeqCst), 2);
+        drop(d);
+    }
+
+    /// Buffers are sized from the counts the plugin reports once resumed: one that adds
+    /// outputs in effMainsChanged(1) used to write past the pointer array.
+    #[test]
+    fn vst2_buffers_follow_the_resumed_channel_counts() {
+        if no_plugin_thread() {
+            return;
+        }
+        let f = FakeBox::new(0);
+        f.fake().outs_on_resume.store(4, Ordering::SeqCst);
+        let d = f.vst2();
+        d.prepare(48000.0, 16);
+        {
+            let a = d.audio.lock();
+            assert_eq!((a.outs.len(), a.out_ptrs.len()), (4, 4));
+        }
+        let (mut l, mut r) = ([0.5; 16], [0.5; 16]);
+        d.process(&mut l, &mut r);
+        assert_eq!((l, r), ([1.0; 16], [2.0; 16]));
+        drop(d);
+    }
+
+    /// Counts past the prepared buffers, changed after `prepare` or absurd from the start,
+    /// bypass the plugin instead of handing it short pointer arrays.
+    #[test]
+    fn vst2_channel_counts_past_the_buffers_bypass() {
+        if no_plugin_thread() {
+            return;
+        }
+        let f = FakeBox::new(0);
+        let d = f.vst2();
+        d.prepare(48000.0, 16);
+        let calls = || f.fake().processed.load(Ordering::SeqCst);
+        let set_outs = |n| unsafe { ptr::write_volatile(&raw mut (*f.eff()).num_outputs, n) };
+        let mut lr = ([0.5; 16], [0.5; 16]);
+        set_outs(8);
+        d.process(&mut lr.0, &mut lr.1);
+        assert_eq!((calls(), lr), (0, ([0.5; 16], [0.5; 16])));
+        // Fewer outputs than buffers is fine; mono feeds both sides.
+        set_outs(1);
+        d.process(&mut lr.0, &mut lr.1);
+        assert_eq!((calls(), lr), (1, ([1.0; 16], [1.0; 16])));
+        set_outs(-3);
+        d.process(&mut lr.0, &mut lr.1);
+        assert_eq!(calls(), 1);
+
+        f.fake().outs_on_resume.store(i32::MAX, Ordering::SeqCst);
+        d.prepare(48000.0, 16);
+        assert_eq!(d.audio.lock().outs.len(), MAX_CHANNELS);
+        d.process(&mut lr.0, &mut lr.1);
+        assert_eq!(calls(), 1);
+        drop(d);
+    }
+
+    /// sizeWindow off the plugin thread (the audio thread, say, from inside processReplacing)
+    /// only stores the request; it used to post a boxed job under the queue lock. The plugin
+    /// thread applies it once an editor window is open, as the editor's idle timer does.
+    #[test]
+    fn vst2_size_window_off_the_plugin_thread_is_only_recorded() {
+        if no_plugin_thread() {
+            return;
+        }
+        let f = FakeBox::new(0);
+        let d = f.vst2();
+        // SAFETY: the effect is live; `Vst2::new` wrote `user` and nothing writes it now.
+        assert_eq!(unsafe { (*f.eff()).user } as *const Shared, Arc::as_ptr(&d.shared));
+        let size_window = |w, h| unsafe { host_callback(f.eff(), AM_SIZE_WINDOW, w, h, ptr::null_mut(), 0.0) };
+        let pending = || d.shared.resize.load(Ordering::SeqCst);
+        assert!(!host_thread::is_plugin_thread());
+        assert_eq!(size_window(300, 200), 1);
+        assert_eq!(pending(), 300 << 32 | 200);
+        assert_eq!(size_window(-5, 1 << 40), 1);
+        assert_eq!(pending(), 1 << 32 | 32767);
+        // No editor: nothing to resize, the request waits.
+        let s = d.shared.clone();
+        host_thread::call(move || s.apply_resize());
+        assert_eq!(pending(), 1 << 32 | 32767);
+        // An open editor (a window id the window system does not know) takes it.
+        let s = d.shared.clone();
+        host_thread::call(move || {
+            *s.win.lock() = Some(u64::MAX);
+            s.apply_resize();
+            *s.win.lock() = None;
+        });
+        assert_eq!(pending(), 0);
+        drop(d);
+    }
+
+    #[test]
+    fn vst2_usable_channels() {
+        assert_eq!(usable_channels((2, 2), (2, 2)), Some((2, 2)));
+        assert_eq!(usable_channels((-1, 1), (2, 2)), Some((0, 1)));
+        assert_eq!(usable_channels((3, 2), (2, 2)), None);
+        assert_eq!(usable_channels((2, 3), (2, 2)), None);
+        assert_eq!(usable_channels((2, 0), (2, 2)), None);
+        assert_eq!(usable_channels((2, i32::MIN), (2, 2)), None);
+        assert_eq!(channel_count(-7), 0);
+        assert_eq!(channel_count(i32::MAX), MAX_CHANNELS);
+    }
+
     #[test]
     fn vst2_looks_like() {
         if no_fixtures() {
@@ -771,6 +1203,19 @@ mod tests {
             "/Cargo.toml"
         ))));
         assert!(!looks_like_vst2(Path::new("/nonexistent/x.so")));
+    }
+
+    /// Header fields of a 64-byte file used to make the symbol check reserve up to 768 MiB:
+    /// reads are now bounded by the file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vst2_elf_reads_stay_inside_the_file() {
+        assert!(in_file(0, 64, 64));
+        assert!(in_file(64, 0, 64));
+        assert!(!in_file(0, 65, 64));
+        assert!(!in_file(1, 64, 64));
+        assert!(!in_file(u64::MAX, 2, u64::MAX));
+        assert!(!in_file(0, (256 << 20) + 1, u64::MAX));
     }
 
     #[test]

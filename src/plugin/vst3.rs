@@ -6,7 +6,9 @@
 //! audio-side state behind `Shared::audio` and the preallocated host lists.
 use super::editor::{self, WinId};
 use super::host_thread;
-use super::vst3_host::{ComponentHandler, EditQueue, EventList, Frame, HostApp, MAX_EVENTS, MemStream, ParamChanges};
+use super::vst3_host::{
+    ComponentHandler, EditQueue, EventList, Frame, HostApp, MAX_EVENTS, MemStream, ParamChanges, view_size,
+};
 use crate::device::{Loaded, Processor};
 use crate::model::Entry;
 use parking_lot::Mutex;
@@ -58,6 +60,18 @@ const LOAD_BLOCK: usize = 1024;
 const AUDIO_RUNNING: Duration = Duration::from_millis(200);
 /// Longest wait of `flush_edits` for the audio thread to take queued edits.
 const DRAIN_WAIT: Duration = Duration::from_millis(500);
+/// Most audio buses a plugin may have per direction; more fail the load.
+const MAX_BUSES: usize = 64;
+/// Most channels per audio bus, the 64 speakers a VST3 speaker arrangement can name; more fail
+/// the load.
+const MAX_BUS_CHANNELS: usize = 64;
+
+/// A bus or channel count the plugin reported: a negative count reads as 0, a count above
+/// `max` is refused (`None`).
+fn plugin_count(n: i32, max: usize) -> Option<usize> {
+    let n = n.max(0) as usize;
+    (n <= max).then_some(n)
+}
 
 /// Monotonic milliseconds, never 0. Realtime-safe (`clock_gettime` through the vDSO).
 fn now_ms() -> u64 {
@@ -92,6 +106,20 @@ fn swap_com_order(cid: &str) -> Option<String> {
     Some(order.iter().map(|&i| p[i]).collect())
 }
 
+/// The index of the class `cid` names among `classes`, or of the first class when `cid` is
+/// empty. An exact match wins; only when there is none does the id in the other byte order
+/// (spec 2.16) match, so a class whose plain id equals another's swapped id is never shadowed.
+fn pick_class(classes: &[TUID], cid: &str) -> Option<usize> {
+    if cid.is_empty() {
+        return (!classes.is_empty()).then_some(0);
+    }
+    let hex: Vec<String> = classes.iter().map(cid_hex).collect();
+    hex.iter().position(|h| h == cid).or_else(|| {
+        let com = swap_com_order(cid)?;
+        hex.iter().position(|h| *h == com)
+    })
+}
+
 #[cfg(target_os = "macos")]
 pub use super::bundle::module_path;
 
@@ -115,8 +143,8 @@ pub fn module_path(path: &Path) -> PathBuf {
 // Modules
 
 /// A loaded module: `dlopen` handle, `ModuleEntry` done, factory taken. Shared by every
-/// instance and probe of the same file; dropped (factory release, `ModuleExit`, `dlclose`) on
-/// the plugin thread when the last user goes.
+/// instance and probe of the same loaded file, under whatever path; dropped (factory release,
+/// `ModuleExit`, `dlclose`) on the plugin thread when the last user goes.
 struct Module {
     handle: *mut c_void,
     // bundleEntry borrows the CFBundle for the module's lifetime.
@@ -166,6 +194,8 @@ impl Drop for Module {
     }
 }
 
+/// The open modules, by the path each was opened under: one entry per path, several paths
+/// may share a module.
 static MODULES: Mutex<Vec<(PathBuf, Weak<Module>)>> = Mutex::new(Vec::new());
 
 /// Plugin thread. Opens a module file, or returns the one already open.
@@ -188,6 +218,20 @@ fn open_module(path: &Path) -> Result<Arc<Module>, String> {
     let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
     if handle.is_null() {
         return Err(could_not());
+    }
+    // The same file under another name (a symlink, a hard link, another spelling): dlopen
+    // recognises it and hands back the loaded handle with one more reference. That handle has
+    // its Module already, which must stay the only one, or its ModuleExit would run while the
+    // other is still in use.
+    if let Some(m) = list
+        .iter()
+        .filter_map(|(_, w)| w.upgrade())
+        .find(|m| m.handle == handle)
+    {
+        // SAFETY: drops the reference this dlopen added; the module keeps its own.
+        unsafe { libc::dlclose(handle) };
+        list.push((bin.to_path_buf(), Arc::downgrade(&m)));
+        return Ok(m);
     }
     // SAFETY: symbols with the VST3 module ABI; checked for null before use.
     unsafe {
@@ -761,10 +805,7 @@ impl Shared {
                 bottom: 0,
             };
             view.getSize(&mut rect);
-            let (mut w, mut h) = (
-                (rect.right - rect.left).max(0) as u32,
-                (rect.bottom - rect.top).max(0) as u32,
-            );
+            let (mut w, mut h) = view_size(&rect);
             if let Some((pw, ph)) = frame.take_pending() {
                 (w, h) = (pw, ph);
             }
@@ -835,10 +876,7 @@ impl Shared {
         // SAFETY: plugin thread; `view` holds a reference for the calls.
         unsafe {
             if resizable && view.checkSizeConstraint(&mut rect) == kResultOk {
-                let (cw, ch) = (
-                    (rect.right - rect.left).max(1) as u32,
-                    (rect.bottom - rect.top).max(1) as u32,
-                );
+                let (cw, ch) = view_size(&rect);
                 if (cw, ch) != (w, h) {
                     editor::resize(win, cw, ch);
                 }
@@ -992,16 +1030,8 @@ fn load_here(path: &str, cid: &str) -> Result<Loaded, String> {
     let module = open_module(Path::new(path))?;
     let factory: &ComPtr<IPluginFactory> = &module.factory;
     let classes = audio_classes(factory);
-    let chosen = if cid.is_empty() {
-        classes.first()
-    } else {
-        let com = swap_com_order(cid);
-        classes.iter().find(|(c, _)| {
-            let hex = cid_hex(c);
-            hex == cid || com.as_deref() == Some(hex.as_str())
-        })
-    };
-    let Some((class_cid, name)) = chosen.cloned() else {
+    let ids: Vec<TUID> = classes.iter().map(|(c, _)| *c).collect();
+    let Some((class_cid, name)) = pick_class(&ids, cid).map(|i| classes[i].clone()) else {
         return Err("No audio effect in this plugin".into());
     };
 
@@ -1070,8 +1100,31 @@ fn load_here(path: &str, cid: &str) -> Result<Loaded, String> {
 
         // Buses (spec 2.3 step 8).
         let (audio, input, output) = (kAudio as i32, kInput as i32, kOutput as i32);
-        let n_in = component.getBusCount(audio, input).max(0);
-        let n_out = component.getBusCount(audio, output).max(0);
+        // Too many buses or channels fail the load, undone as `Shared::drop` would: a smaller
+        // layout than the plugin reports would leave it writing past the buffers it is given.
+        let abandon = || -> Result<Loaded, String> {
+            host.close();
+            if let Some((c, e)) = &cps {
+                c.disconnect(e.as_ptr());
+                e.disconnect(c.as_ptr());
+            }
+            if let Some(ctl) = &controller {
+                ctl.setComponentHandler(std::ptr::null_mut());
+                if separate {
+                    ctl.terminate();
+                }
+            }
+            component.terminate();
+            Err("Plugin has too many audio buses or channels".into())
+        };
+        let (Some(n_in), Some(n_out)) = (
+            plugin_count(component.getBusCount(audio, input), MAX_BUSES),
+            plugin_count(component.getBusCount(audio, output), MAX_BUSES),
+        ) else {
+            return abandon();
+        };
+        // Within MAX_BUSES, so these fit the i32 of the VST3 calls.
+        let (n_in, n_out) = (n_in as i32, n_out as i32);
         let arrangement = |dir, n| -> Vec<SpeakerArrangement> {
             (0..n)
                 .map(|i| {
@@ -1097,20 +1150,23 @@ fn load_here(path: &str, cid: &str) -> Result<Loaded, String> {
         if component.getBusCount(kEvent as i32, input) > 0 {
             component.activateBus(kEvent as i32, input, 0, 1);
         }
-        let channels = |dir, n| -> Vec<usize> {
+        // Every buffer, pointer array, bus description and the sidechain test derive from these
+        // checked counts.
+        let channels = |dir, n| -> Option<Vec<usize>> {
             (0..n)
                 .map(|i| {
                     let mut info: BusInfo = std::mem::zeroed();
                     if component.getBusInfo(audio, dir, i, &mut info) == kResultOk {
-                        info.channelCount.max(0) as usize
+                        plugin_count(info.channelCount, MAX_BUS_CHANNELS)
                     } else {
-                        0
+                        Some(0)
                     }
                 })
                 .collect()
         };
-        let in_ch = channels(input, n_in);
-        let out_ch = channels(output, n_out);
+        let (Some(in_ch), Some(out_ch)) = (channels(input, n_in), channels(output, n_out)) else {
+            return abandon();
+        };
 
         // MIDI mapping table (spec 2.3 step 9), read here so the audio thread never asks.
         let mut midi_map = vec![NO_PARAM; 16 * MAP_CTRLS];
@@ -1188,6 +1244,32 @@ mod cid_tests {
         assert_eq!(swap_com_order("short"), None);
         let tuid: TUID = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, -1];
         assert_eq!(cid_hex(&tuid), "0102030405060708090A0B0C0D0E0FFF");
+    }
+
+    /// Bus and channel counts from a plugin: negative is 0, the limit is kept, above is refused.
+    #[test]
+    fn vst3_plugin_counts_bounded() {
+        assert_eq!(plugin_count(-5, MAX_BUSES), Some(0));
+        assert_eq!(plugin_count(i32::MIN, MAX_BUSES), Some(0));
+        assert_eq!(plugin_count(2, MAX_BUS_CHANNELS), Some(2));
+        assert_eq!(plugin_count(64, MAX_BUS_CHANNELS), Some(64));
+        assert_eq!(plugin_count(65, MAX_BUS_CHANNELS), None);
+        assert_eq!(plugin_count(i32::MAX, MAX_BUSES), None);
+    }
+
+    /// An exact class id wins over an earlier class matching in the other byte order.
+    #[test]
+    fn vst3_cid_exact_match_wins() {
+        let plain: TUID = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let swapped: TUID = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
+        let (p, s) = (cid_hex(&plain), cid_hex(&swapped));
+        assert_eq!(pick_class(&[swapped, plain], &p), Some(1));
+        assert_eq!(pick_class(&[plain, swapped], &s), Some(1));
+        // With no exact match, the other byte order is taken.
+        assert_eq!(pick_class(&[swapped], &p), Some(0));
+        assert_eq!(pick_class(&[plain], "FF"), None);
+        assert_eq!(pick_class(&[plain, swapped], ""), Some(0));
+        assert_eq!(pick_class(&[], ""), None);
     }
 }
 
@@ -1909,5 +1991,29 @@ mod tests {
     #[ignore = "needs a private X server, see private_x"]
     fn vst3_editor_dexed() {
         editor_scenario("dexed/lib/vst3/Dexed.vst3", true);
+    }
+
+    /// The same bundle reached through a symlink is the one module already open.
+    #[test]
+    fn vst3_module_shared_across_paths() {
+        if no_fixtures() {
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("bubbleton-vst3-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let link = d.join("ZamComp.vst3");
+        std::os::unix::fs::symlink(zamcomp(), &link).unwrap();
+        let real = zamcomp();
+        let same = host_thread::call(move || {
+            let a = open_module(Path::new(&real)).unwrap();
+            let b = open_module(&link).unwrap();
+            Arc::ptr_eq(&a, &b)
+        });
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(
+            same,
+            "one dlopen handle must be one Module (one ModuleEntry/ModuleExit)"
+        );
     }
 }
