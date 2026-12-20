@@ -513,6 +513,10 @@ impl RtStrip {
         self.release = o.release;
         self.pedal_off = o.pedal_off;
         self.was_active = o.was_active;
+        // A rebuild can change the MIDI channel too.
+        let midi = self.midi;
+        self.midi = o.midi;
+        self.set_midi(midi);
         for (a, b) in self.slots.iter_mut().zip(&o.slots) {
             if let (RtSlot::Rack { chains: x, .. }, RtSlot::Rack { chains: y, .. }) = (a, b) {
                 for (c, p) in x.iter_mut().zip(y) {
@@ -574,7 +578,7 @@ impl RtStrip {
         self.active = c.active;
         self.solo = c.solo;
         self.pre = c.pre;
-        self.midi = c.midi;
+        self.set_midi(c.midi);
         for (a, b) in self.slots.iter_mut().zip(&c.slots) {
             if let (RtSlot::Rack { enabled, chains }, Slot::Rack { enabled: e, chains: cs }) = (a, b) {
                 *enabled = *e;
@@ -801,6 +805,15 @@ impl RtStrip {
                 *held = 0;
             }
         }
+    }
+
+    /// Owes the chain a release for the channels a new MIDI filter `midi` no longer lets
+    /// through: the chain would never see their note-offs.
+    fn set_midi(&mut self, midi: Option<u8>) {
+        let dropped = channel_mask(self.midi) & !channel_mask(midi);
+        self.owe_release(dropped);
+        self.pedal_off |= dropped;
+        self.midi = midi;
     }
 }
 
@@ -2841,6 +2854,40 @@ mod tests {
             r[1]
         );
     }
+
+    #[test]
+    fn midi_channel_change_releases_notes_held_on_the_old_channel() {
+        let (c, a, _, _) = midi_setup(1);
+        let mut e = engine(copies(&c), 64);
+        run(&mut e, &[0.0, 0.0], 2, 64, &[[0x90, 60, 100]]);
+        let mut c2 = copies(&c);
+        c2[0].midi = Some(2);
+        assert!(e.sync(&c2));
+        run(&mut e, &[0.0, 0.0], 2, 64, &[]);
+        c2[0].active = false;
+        assert!(e.sync(&c2));
+        run(&mut e, &[0.0, 0.0], 2, 64, &[]);
+        let all: Vec<[u8; 3]> = rec(&a).concat();
+        assert!(
+            all.contains(&[0x80, 60, 0]),
+            "note 60 (channel 1) never released: {all:?}"
+        );
+        // A change whose new filter still covers a held note owes nothing for it; a rebuild
+        // that changes the channel owes the same as a sync.
+        let (c, _, _, _) = midi_setup(0);
+        let mut e = engine(copies(&c), 64);
+        run(&mut e, &[0.0, 0.0], 2, 64, &[[0x91, 5, 100], [0x92, 6, 100]]);
+        let mut two = copies(&c);
+        two[0].midi = Some(2);
+        assert!(e.sync(&two));
+        assert_eq!(e.b.strips[0].release[1..3], [0, 1 << 6]);
+        assert_eq!(e.b.strips[0].held[1], 1 << 5);
+        two[0].midi = Some(3);
+        e.install(Engine::build(two, SR, 64));
+        assert_eq!(e.b.strips[0].release[1], 1 << 5);
+        assert_eq!(e.b.strips[0].held, [0; 16]);
+    }
+
     #[test]
     fn release_list_longer_than_one_block_is_delivered_over_several() {
         let (c, a, _, _) = midi_setup(0);
