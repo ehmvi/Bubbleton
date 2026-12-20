@@ -25,6 +25,22 @@ static BLOCK: AtomicUsize = AtomicUsize::new(128);
 const MAX_EVENTS: usize = 256;
 /// Vendor and product name the host reports to plugins.
 const HOST_NAME: &CStr = c"Bubbleton";
+/// Largest chunk saved or restored, in bytes: the VST3 host's stream limit. A plugin's
+/// effGetChunk length is not trusted beyond it.
+const MAX_STATE: usize = 256 << 20;
+/// Most parameters saved or restored. `numParams` comes from the plugin, and each one costs a
+/// plugin call and 4 bytes of state; real plugins have a few thousand at most.
+const MAX_PARAMS: usize = 1 << 20;
+
+/// The effGetChunk length as a byte count, or `None` when it is not in `1..=MAX_STATE`.
+fn chunk_len(len: isize) -> Option<usize> {
+    usize::try_from(len).ok().filter(|n| (1..=MAX_STATE).contains(n))
+}
+
+/// The plugin's `numParams`, negative as 0, capped at `MAX_PARAMS`.
+fn param_count(n: i32) -> usize {
+    usize::try_from(n).unwrap_or(0).min(MAX_PARAMS)
+}
 
 /// Host callback. May be called from any thread, also during the entry point while `effect`
 /// is still NULL, so it uses no per-instance data except `effect.user` (the editor, owned by
@@ -184,6 +200,32 @@ struct EffPtr(*mut AEffect);
 unsafe impl Send for EffPtr {}
 
 impl Vst2 {
+    /// Wraps an effect whose entry point has run; dispatches nothing.
+    fn new(eff: *mut AEffect, flags: i32, lib: Option<libloading::Library>) -> Vst2 {
+        Vst2 {
+            eff,
+            flags,
+            lib,
+            has_sidechain: AtomicBool::new(false),
+            latency: AtomicUsize::new(0),
+            audio: Mutex::new(Audio {
+                active: false,
+                block: 0,
+                num_out: 0,
+                ins: Vec::new(),
+                outs: Vec::new(),
+                in_ptrs: Vec::new(),
+                out_ptrs: Vec::new(),
+                queue: [[0; 3]; MAX_EVENTS],
+                queue_len: 0,
+                events: Events::new(),
+            }),
+            name: String::new(),
+            editor: Mutex::new(None),
+            editor_open: AtomicBool::new(false),
+        }
+    }
+
     fn dispatch(&self, opcode: i32, index: i32, value: isize, ptr: *mut c_void, opt: f32) -> isize {
         // SAFETY: `eff` is the live effect for the whole life of `self`.
         unsafe { dispatch(self.eff, opcode, index, value, ptr, opt) }
@@ -235,19 +277,26 @@ impl Vst2 {
         if self.flags & FLAG_PROGRAM_CHUNKS != 0 {
             let mut data: *mut c_void = ptr::null_mut();
             let len = self.dispatch(EFF_GET_CHUNK, 0, 0, &mut data as *mut *mut c_void as *mut c_void, 0.0);
-            if len > 0 && !data.is_null() {
-                let mut v = Vec::with_capacity(len as usize + 1);
-                v.push(b'C');
-                // SAFETY: the plugin returned `len` readable bytes at `data`.
-                v.extend_from_slice(unsafe { std::slice::from_raw_parts(data as *const u8, len as usize) });
-                return v;
+            // A length out of range is a broken answer, not a chunk: the parameter list below
+            // still saves something the restore path understands.
+            if let Some(len) = chunk_len(len)
+                && !data.is_null()
+            {
+                let mut v = Vec::new();
+                if v.try_reserve_exact(len + 1).is_ok() {
+                    v.push(b'C');
+                    // SAFETY: the plugin returned `len` readable bytes at `data`; `len` is at
+                    // most MAX_STATE, so the slice is a valid size.
+                    v.extend_from_slice(unsafe { std::slice::from_raw_parts(data as *const u8, len) });
+                    return v;
+                }
             }
         }
         // SAFETY: plain reads of the live effect.
-        let (n, get) = unsafe { ((*self.eff).num_params.max(0), (*self.eff).get_parameter) };
-        let mut v = Vec::with_capacity(1 + 4 * n as usize);
+        let (n, get) = unsafe { (param_count((*self.eff).num_params), (*self.eff).get_parameter) };
+        let mut v = Vec::with_capacity(1 + 4 * n);
         v.push(b'P');
-        for i in 0..n {
+        for i in 0..n as i32 {
             // SAFETY: index below numParams.
             let x = get.map_or(0.0, |g| unsafe { g(self.eff, i) });
             v.extend_from_slice(&x.to_le_bytes());
@@ -260,7 +309,7 @@ impl Vst2 {
         match bytes.first() {
             Some(b'P') => {
                 // SAFETY: plain reads of the live effect.
-                let (n, set) = unsafe { ((*self.eff).num_params.max(0) as usize, (*self.eff).set_parameter) };
+                let (n, set) = unsafe { (param_count((*self.eff).num_params), (*self.eff).set_parameter) };
                 let Some(set) = set else { return };
                 // Choice: values past numParams are skipped (the original sends them anyway).
                 for (i, c) in bytes[1..].as_chunks::<4>().0.iter().take(n).enumerate() {
@@ -270,6 +319,11 @@ impl Vst2 {
                 }
             }
             Some(b'C') => {
+                // Nothing to restore from an empty chunk, and one longer than any chunk we
+                // save would only reach the plugin as a length it may truncate.
+                if !(2..=MAX_STATE + 1).contains(&bytes.len()) {
+                    return;
+                }
                 let mut chunk = bytes[1..].to_vec();
                 self.dispatch(
                     EFF_SET_CHUNK,
@@ -573,28 +627,7 @@ fn load_now(path: &str) -> Result<Loaded, String> {
         unsafe { dispatch(eff, EFF_CLOSE, 0, 0, ptr::null_mut(), 0.0) };
         return Err("Plugin does not support processReplacing".into());
     }
-    let mut dev = Vst2 {
-        eff,
-        flags,
-        lib: Some(lib),
-        has_sidechain: AtomicBool::new(false),
-        latency: AtomicUsize::new(0),
-        audio: Mutex::new(Audio {
-            active: false,
-            block: 0,
-            num_out: 0,
-            ins: Vec::new(),
-            outs: Vec::new(),
-            in_ptrs: Vec::new(),
-            out_ptrs: Vec::new(),
-            queue: [[0; 3]; MAX_EVENTS],
-            queue_len: 0,
-            events: Events::new(),
-        }),
-        name: String::new(),
-        editor: Mutex::new(None),
-        editor_open: AtomicBool::new(false),
-    };
+    let mut dev = Vst2::new(eff, flags, Some(lib));
     dev.dispatch(EFF_OPEN, 0, 0, ptr::null_mut(), 0.0);
     // Larger than the 64 bytes the spec reads, against plugins that write past the limit.
     let mut buf = [0u8; 256];
@@ -715,6 +748,7 @@ fn elf_exports(path: &std::path::Path, names: &[&[u8]]) -> Option<bool> {
 mod tests {
     use super::*;
     use std::path::Path;
+    use std::sync::atomic::{AtomicIsize, AtomicPtr};
 
     const FIX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/plugins");
     fn zam(name: &str) -> String {
@@ -751,6 +785,144 @@ mod tests {
 
     fn vst2(l: &Loaded) -> &Vst2 {
         l.imp.as_any().downcast_ref::<Vst2>().expect("a Vst2")
+    }
+
+    /// A plugin written in the test: its `AEffect` first, then what its callbacks answer.
+    /// Only reached through raw pointers, as a real plugin is.
+    #[repr(C)]
+    struct Fake {
+        eff: AEffect,
+        /// effGetChunk's answer: the length and the data pointer.
+        chunk_len: AtomicIsize,
+        chunk_ptr: AtomicPtr<c_void>,
+        /// The length of the last effSetChunk, -1 before any.
+        set_chunk_len: AtomicIsize,
+    }
+
+    /// Owns a leaked [`Fake`]; drop it after the `Vst2` that uses it.
+    struct FakeBox(*mut Fake);
+
+    impl FakeBox {
+        fn new(flags: i32) -> FakeBox {
+            // SAFETY: every AEffect field is an integer, a float, a raw pointer or an
+            // `Option` of a function pointer, for all of which zero is valid.
+            let mut eff: AEffect = unsafe { std::mem::zeroed() };
+            eff.magic = MAGIC;
+            eff.flags = flags | FLAG_CAN_REPLACING;
+            eff.dispatcher = Some(fake_dispatch);
+            eff.get_parameter = Some(fake_get_parameter);
+            eff.num_params = 3;
+            eff.num_inputs = 2;
+            eff.num_outputs = 2;
+            FakeBox(Box::into_raw(Box::new(Fake {
+                eff,
+                chunk_len: AtomicIsize::new(0),
+                chunk_ptr: AtomicPtr::new(ptr::null_mut()),
+                set_chunk_len: AtomicIsize::new(-1),
+            })))
+        }
+        fn eff(&self) -> *mut AEffect {
+            self.0.cast()
+        }
+        fn fake(&self) -> &Fake {
+            // SAFETY: alive until drop; the test reads only the atomics through it.
+            unsafe { &*self.0 }
+        }
+        fn vst2(&self) -> Vst2 {
+            // SAFETY: plain read of the live effect.
+            Vst2::new(self.eff(), unsafe { (*self.eff()).flags }, None)
+        }
+    }
+
+    impl Drop for FakeBox {
+        fn drop(&mut self) {
+            // SAFETY: made by `Box::into_raw` in `new`.
+            drop(unsafe { Box::from_raw(self.0) });
+        }
+    }
+
+    unsafe extern "C" fn fake_dispatch(
+        e: *mut AEffect,
+        opcode: i32,
+        _index: i32,
+        value: isize,
+        ptr: *mut c_void,
+        _opt: f32,
+    ) -> isize {
+        // SAFETY: `e` is the `eff` field of a live `Fake`, which it starts.
+        let f = unsafe { &*(e as *const Fake) };
+        match opcode {
+            EFF_GET_CHUNK => {
+                // SAFETY: the host passes a pointer to its data pointer.
+                unsafe { *(ptr as *mut *mut c_void) = f.chunk_ptr.load(Ordering::SeqCst) };
+                f.chunk_len.load(Ordering::SeqCst)
+            }
+            EFF_SET_CHUNK => {
+                f.set_chunk_len.store(value, Ordering::SeqCst);
+                0
+            }
+            _ => 0,
+        }
+    }
+
+    unsafe extern "C" fn fake_get_parameter(_e: *mut AEffect, i: i32) -> f32 {
+        i as f32
+    }
+
+    /// A chunk length the plugin cannot back with data is never trusted: the state falls back
+    /// to the parameter list. Before the bound, `isize::MAX` panicked in `with_capacity` and
+    /// a large length read past the plugin's buffer.
+    #[test]
+    fn vst2_bad_chunk_length_falls_back_to_parameters() {
+        static DATA: [u8; 4] = *b"abcd";
+        let f = FakeBox::new(FLAG_PROGRAM_CHUNKS);
+        let d = f.vst2();
+        let params: Vec<u8> = std::iter::once(b'P')
+            .chain([0.0f32, 1.0, 2.0].iter().flat_map(|x| x.to_le_bytes()))
+            .collect();
+        let data = DATA.as_ptr() as *mut c_void;
+        for (len, p) in [
+            (isize::MAX, data),
+            (MAX_STATE as isize + 1, data),
+            (0, data),
+            (-1, data),
+            (isize::MIN, data),
+            (4, ptr::null_mut()),
+        ] {
+            f.fake().chunk_len.store(len, Ordering::SeqCst);
+            f.fake().chunk_ptr.store(p, Ordering::SeqCst);
+            assert_eq!(d.state(), params, "length {len}");
+        }
+        f.fake().chunk_len.store(4, Ordering::SeqCst);
+        f.fake().chunk_ptr.store(data, Ordering::SeqCst);
+        assert_eq!(d.state(), b"Cabcd");
+        drop(d);
+    }
+
+    /// `numParams` sizes the parameter state: a huge count is capped, a negative one is 0.
+    #[test]
+    fn vst2_parameter_count_is_bounded() {
+        let f = FakeBox::new(0);
+        let d = f.vst2();
+        // SAFETY: no other thread touches the effect between the calls.
+        unsafe { (*f.eff()).num_params = i32::MAX };
+        assert_eq!(d.state().len(), 1 + 4 * MAX_PARAMS);
+        unsafe { (*f.eff()).num_params = -5 };
+        assert_eq!(d.state(), b"P");
+        d.set_state(b"P\0\0\0\0");
+        drop(d);
+    }
+
+    /// A restored chunk reaches the plugin only when it holds data.
+    #[test]
+    fn vst2_empty_chunk_is_not_restored() {
+        let f = FakeBox::new(FLAG_PROGRAM_CHUNKS);
+        let d = f.vst2();
+        d.set_state(b"C");
+        assert_eq!(f.fake().set_chunk_len.load(Ordering::SeqCst), -1);
+        d.set_state(b"Cxy");
+        assert_eq!(f.fake().set_chunk_len.load(Ordering::SeqCst), 2);
+        drop(d);
     }
 
     #[test]
