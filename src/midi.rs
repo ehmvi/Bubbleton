@@ -10,8 +10,10 @@ use crate::dsp::gain::{FADER_UNITY, fader_db};
 use crate::engine::EngineHandle;
 use crate::model::{DB_OFF, Kind, Map, Strip, Target};
 use parking_lot::{Mutex, RwLock};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread::Thread;
+use std::time::Duration;
 
 pub struct Shared {
     /// Copy of `Session::maps` for the audio and MIDI threads. The UI replaces it whenever its
@@ -21,35 +23,62 @@ pub struct Shared {
     pub map_mode: AtomicBool,
     /// Messages waiting for the UI (Note Off, Note On, CC), in arrival order.
     pub ui_queue: Mutex<Vec<[u8; 3]>>,
-    tx: crossbeam_channel::Sender<[u8; 3]>,
-    rx: crossbeam_channel::Receiver<[u8; 3]>,
+    /// Audio side of the ring to the mapping thread. `rtrb` wants a single producer, and two
+    /// audio callbacks can run `from_audio` at once (an old and a new JACK client during a
+    /// restart), so the producer sits behind a lock that is only ever `try_lock`ed: a taken
+    /// lock drops the message instead of waiting. Since no thread ever waits on it, its unlock
+    /// never has anyone to wake and stays a single atomic operation.
+    tx: Mutex<rtrb::Producer<[u8; 3]>>,
+    /// Mapping side of the ring, until [`spawn`] moves it into the mapping thread.
+    rx: Mutex<Option<rtrb::Consumer<[u8; 3]>>>,
+    /// The mapping thread, once it runs, for the audio thread to unpark.
+    waker: OnceLock<Thread>,
 }
+
+/// Messages the ring to the mapping thread holds.
+const RING_CAP: usize = 1024;
 
 /// Most messages kept for the UI. While the window is hidden nobody takes the queue, so the
 /// oldest entries are dropped beyond this.
 const UI_QUEUE_CAP: usize = 4096;
 
+/// Longest sleep of the mapping thread. Normally the audio thread unparks it at once; the
+/// timeout bounds the two cases where no unpark comes: a message pushed while the thread was
+/// still registering itself as `waker`, and the end of the last `Arc<Shared>` (shutdown).
+const PARK_TIMEOUT: Duration = Duration::from_millis(100);
+
 impl Shared {
     pub fn new() -> Arc<Shared> {
-        let (tx, rx) = crossbeam_channel::bounded(1024);
+        let (tx, rx) = rtrb::RingBuffer::new(RING_CAP);
         Arc::new(Shared {
             maps: RwLock::new(Vec::new()),
             map_mode: AtomicBool::new(false),
             ui_queue: Mutex::new(Vec::new()),
-            tx,
-            rx,
+            tx: Mutex::new(tx),
+            rx: Mutex::new(Some(rx)),
+            waker: OnceLock::new(),
         })
     }
 
-    /// Audio thread, realtime-safe (no allocation, no blocking). Routes one channel message:
-    /// forwards Note Off / Note On / CC to the mapping thread, and returns true if the message
-    /// must also be given to MIDI tracks (status 0x80..=0xEF, and not a CC whose key is mapped).
+    /// Audio thread, realtime-safe (no allocation, no blocking). Routes one channel message
+    /// (as `audio::channel_msg` gives it: data bytes 0..=127): forwards Note Off / Note On /
+    /// CC to the mapping thread, and returns true if the message must also be given to MIDI
+    /// tracks (status 0x80..=0xEF, and not a CC whose key is mapped).
     pub fn from_audio(&self, msg: [u8; 3]) -> bool {
         let [status, d1, _] = msg;
         let hi = status & 0xF0;
         if matches!(hi, 0x80 | 0x90 | 0xB0) {
-            // A full channel means the mapping thread is far behind: dropping beats blocking.
-            let _ = self.tx.try_send(msg);
+            // A full ring means the mapping thread is far behind: dropping beats blocking.
+            // A busy producer means another callback is pushing: dropping beats waiting.
+            let pushed = self.tx.try_lock().is_some_and(|mut tx| tx.push(msg).is_ok());
+            if pushed && let Some(t) = self.waker.get() {
+                // `unpark` takes no lock: it swaps the thread's parker state and, only when
+                // the thread is parked, makes one wake call that does not wait (a futex wake
+                // on Linux, the matching kernel wake on macOS). Its release ordering makes the
+                // pushed message visible to the woken thread, and if the thread is not parked
+                // yet the token makes its next `park` return at once, so no wake-up is lost.
+                t.unpark();
+            }
         }
         if hi == 0xB0 {
             // A writer holds the lock only for a moment; treating that moment as "not mapped"
@@ -114,22 +143,50 @@ impl Shared {
     }
 }
 
-/// Starts the mapping thread (runs for the life of the process). For each message: when Map
-/// Mode is off and the message is a CC or a Note On with velocity > 0, applies every matching
-/// mapping to the engine under its lock (`Engine::apply_map`); then, always, queues the
-/// message for the UI and calls `crate::shell::request_repaint()`.
+/// Starts the mapping thread, which runs until the last `Arc<Shared>` is dropped (for the
+/// app: until the process ends). For each message: when Map Mode is off and the message is a
+/// CC or a Note On with velocity > 0, applies every matching mapping to the engine under its
+/// lock (`Engine::apply_map`); then, always, queues the message for the UI and calls
+/// `crate::shell::request_repaint()`. One `Shared` has one mapping thread: a second call does
+/// nothing.
 pub fn spawn(shared: Arc<Shared>, engine: EngineHandle) {
-    let rx = shared.rx.clone();
-    let res = std::thread::Builder::new().name("midi".into()).spawn(move || {
-        let mut found = Vec::new();
-        // `shared` owns a sender, so the channel never disconnects and this runs forever.
-        for msg in rx.iter() {
-            shared.handle(&engine, msg, &mut found);
-        }
-    });
-    if let Err(e) = res {
-        eprintln!("bubbleton: cannot start the MIDI thread: {e}");
+    match start(&shared, engine, PARK_TIMEOUT) {
+        Some(Err(e)) => eprintln!("bubbleton: cannot start the MIDI thread: {e}"),
+        Some(Ok(_)) => {}
+        None => eprintln!("bubbleton: the MIDI thread already runs"),
     }
+}
+
+/// [`spawn`] with its park timeout; `None` when the ring's consumer is already taken.
+fn start(
+    shared: &Arc<Shared>,
+    engine: EngineHandle,
+    timeout: Duration,
+) -> Option<std::io::Result<std::thread::JoinHandle<()>>> {
+    let mut rx = shared.rx.lock().take()?;
+    // A weak reference, so the thread does not keep `Shared` alive: it ends at its first wake
+    // after the last owner is gone.
+    let weak = Arc::downgrade(shared);
+    Some(std::thread::Builder::new().name("midi".into()).spawn(move || {
+        let mut found = Vec::new();
+        if let Some(sh) = weak.upgrade() {
+            // Registered before the first drain: a message pushed before this is seen by
+            // that drain or, in the narrow window where neither side sees the other, by the
+            // drain after the park timeout.
+            let _ = sh.waker.set(std::thread::current());
+        }
+        loop {
+            let Some(sh) = weak.upgrade() else {
+                return;
+            };
+            while let Ok(msg) = rx.pop() {
+                sh.handle(&engine, msg, &mut found);
+            }
+            // Not held while parked, so the last owner's drop really frees `Shared`.
+            drop(sh);
+            std::thread::park_timeout(timeout);
+        }
+    }))
 }
 
 /// True if `map` reacts to a message with this status byte and data1.
@@ -337,6 +394,7 @@ pub fn range_db_text(target: Target, v: f32) -> String {
 mod tests {
     use super::*;
     use crate::model::PluginDesc;
+    use std::time::Instant;
 
     fn map(msg: [u8; 2], target: Target, min: f32, max: f32) -> Map {
         Map { msg, target, min, max }
@@ -344,6 +402,18 @@ mod tests {
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-4
+    }
+
+    /// Everything in the ring, oldest first (no mapping thread runs).
+    fn ring(sh: &Shared) -> Vec<[u8; 3]> {
+        let mut rx = sh.rx.lock();
+        let rx = rx.as_mut().unwrap();
+        std::iter::from_fn(|| rx.pop().ok()).collect()
+    }
+
+    /// Message number `i`: a CC whose two data bytes carry `i`.
+    fn seq_msg(i: u32) -> [u8; 3] {
+        [0xB0, (i >> 7 & 0x7F) as u8, (i & 0x7F) as u8]
     }
 
     #[test]
@@ -369,7 +439,7 @@ mod tests {
         // System messages: nowhere.
         assert!(!sh.from_audio([0xF8, 0, 0]));
         assert!(!sh.from_audio([0xF0, 1, 2]));
-        let got: Vec<[u8; 3]> = sh.rx.try_iter().collect();
+        let got: Vec<[u8; 3]> = ring(&sh);
         assert_eq!(
             got,
             vec![
@@ -392,12 +462,96 @@ mod tests {
     }
 
     #[test]
-    fn full_channel_drops() {
+    fn full_ring_drops_the_newest() {
         let sh = Shared::new();
-        for _ in 0..2000 {
-            sh.from_audio([0x90, 1, 1]);
+        for i in 0..2000u32 {
+            sh.from_audio(seq_msg(i));
         }
-        assert_eq!(sh.rx.len(), 1024);
+        let got = ring(&sh);
+        assert_eq!(got.len(), RING_CAP);
+        assert!(got.iter().zip(0..).all(|(&m, i)| m == seq_msg(i)));
+    }
+
+    #[test]
+    fn busy_producer_drops_instead_of_waiting() {
+        let sh = Shared::new();
+        let held = sh.tx.lock();
+        // Another callback holds the producer: the message is dropped, the call returns.
+        assert!(sh.from_audio([0x90, 60, 100]));
+        drop(held);
+        assert!(sh.from_audio([0x90, 61, 100]));
+        assert_eq!(ring(&sh), vec![[0x90, 61, 100]]);
+    }
+
+    #[test]
+    fn messages_from_another_thread_reach_the_ui_in_order() {
+        let sh = Shared::new();
+        spawn(sh.clone(), EngineHandle::new());
+        let n = 3000u32;
+        let producer = sh.clone();
+        std::thread::spawn(move || {
+            for i in 0..n {
+                producer.from_audio(seq_msg(i));
+            }
+        })
+        .join()
+        .unwrap();
+        // The ring may drop when the mapping thread falls behind, never reorder. Done when
+        // nothing new came for 200 ms.
+        let mut got = Vec::new();
+        let (t0, mut last) = (Instant::now(), Instant::now());
+        while last.elapsed() < Duration::from_millis(200) && t0.elapsed() < Duration::from_secs(10) {
+            let new = sh.take_ui();
+            if !new.is_empty() {
+                last = Instant::now();
+            }
+            got.extend(new);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let seqs: Vec<u32> = got.iter().map(|m| u32::from(m[1]) << 7 | u32::from(m[2])).collect();
+        assert!(seqs.len() >= RING_CAP, "{}", seqs.len());
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(seqs[..RING_CAP], (0..RING_CAP as u32).collect::<Vec<_>>()[..]);
+    }
+
+    #[test]
+    fn parked_thread_wakes_on_a_push() {
+        let sh = Shared::new();
+        // A park timeout far above the bound below: only the unpark can wake it in time.
+        start(&sh, EngineHandle::new(), Duration::from_secs(30))
+            .unwrap()
+            .unwrap();
+        let t = Instant::now();
+        while sh.waker.get().is_none() && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for i in 0..3 {
+            // Long enough for the thread to drain and park again.
+            std::thread::sleep(Duration::from_millis(50));
+            let t = Instant::now();
+            sh.from_audio([0xB0, 7, i]);
+            while sh.ui_queue.lock().is_empty() && t.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            assert_eq!(sh.take_ui(), vec![[0xB0, 7, i]], "woken after {:?}", t.elapsed());
+        }
+    }
+
+    #[test]
+    fn thread_ends_with_the_last_owner() {
+        let sh = Shared::new();
+        let h = start(&sh, EngineHandle::new(), Duration::from_millis(10))
+            .unwrap()
+            .unwrap();
+        sh.from_audio([0x90, 60, 100]);
+        assert!(start(&sh, EngineHandle::new(), Duration::from_millis(10)).is_none());
+        drop(sh);
+        let t = Instant::now();
+        while !h.is_finished() && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(h.is_finished());
+        h.join().unwrap();
     }
 
     #[test]
