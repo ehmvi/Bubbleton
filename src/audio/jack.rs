@@ -224,6 +224,9 @@ struct Status {
     block: AtomicU32,
     /// Another client registered ports or itself (after settling); taken by `devices_changed`.
     changed: AtomicBool,
+    /// Set when the [`Backend`] goes. Another thread may hold the client a moment longer: its
+    /// callback must not run the engine beside the next backend.
+    stopped: AtomicBool,
 }
 
 impl Status {
@@ -237,6 +240,7 @@ impl Status {
             sr: AtomicU32::new(0),
             block: AtomicU32::new(0),
             changed: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
         }
     }
 
@@ -293,6 +297,16 @@ impl ProcessHandler for Proc {
         let frames = n as usize;
         self.st.frames.store(n, Ordering::Relaxed);
         self.st.cycles.fetch_add(1, Ordering::Relaxed);
+        if self.st.stopped.load(Ordering::Acquire) {
+            for p in self.cur.outs.iter().flatten() {
+                // SAFETY: as below.
+                let b = unsafe { p.buffer(n) };
+                if !b.is_null() {
+                    unsafe { std::slice::from_raw_parts_mut(b as *mut f32, frames) }.fill(0.0);
+                }
+            }
+            return Control::Continue;
+        }
 
         // Covariance turns the stored `'static` lists into lists of this cycle's lifetime.
         let mut ins: Vec<&[f32]> = std::mem::take(&mut self.ins);
@@ -408,6 +422,9 @@ fn spawn_reconnector(
                 std::thread::sleep(Duration::from_millis(100));
                 while rx.try_recv().is_ok() {}
                 let Some(live) = live.upgrade() else { break };
+                if st.stopped.load(Ordering::Acquire) {
+                    break;
+                }
                 let links = links.lock().clone();
                 let c = live.ac.as_client();
                 for (a, b) in &links {
@@ -891,11 +908,20 @@ impl Backend {
 
 impl Drop for Backend {
     fn drop(&mut self) {
-        let mut l = LIVE.lock();
-        if l.as_ref()
-            .is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&self.live)))
+        self.st.stopped.store(true, Ordering::Release);
         {
-            *l = None;
+            let mut l = LIVE.lock();
+            if l.as_ref()
+                .is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&self.live)))
+            {
+                *l = None;
+            }
+        }
+        // The reconnect thread or a listing may still hold the client a moment. Let it
+        // close before the next backend registers a client of the same name.
+        let t0 = Instant::now();
+        while Arc::strong_count(&self.live) > 1 && t0.elapsed() < Duration::from_millis(200) {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
