@@ -105,7 +105,7 @@ impl IrCapture {
     }
 
     /// UI thread: the "Capture IR" click on this device. Ignored while a capture is armed or
-    /// running.
+    /// running, and while a finished one waits for the next [`ui_tick`] to save it.
     pub fn start_capture(&self) {
         start_at(self, Instant::now());
     }
@@ -142,8 +142,13 @@ impl IrCapture {
 }
 
 fn start_at(dev: &IrCapture, now: Instant) {
-    let st = STATE.load(Ordering::Acquire);
-    if st == ARMED || st == CAPTURING {
+    // Starting replaces the record buffers and the session's save settings, so it may only
+    // leave states that hold nothing to keep: IDLE, or ONLY_ONE (a failed session with no
+    // recording). DONE holds a finished recording until `tick` saves it (at most a frame later),
+    // so a click then is refused rather than throwing the recording away. The audio thread
+    // never leaves IDLE, DONE or ONLY_ONE, so this check cannot go stale before the store
+    // below; every other transition is a compare-exchange or happens on this thread.
+    if matches!(STATE.load(Ordering::Acquire), ARMED | CAPTURING | DONE) {
         return;
     }
     let fe = dev.engine_rate();
@@ -783,5 +788,59 @@ mod tests {
         std::fs::write(dir.join("Captured IR 003.wav"), b"").unwrap();
         assert_eq!(free_name(&dir), dir.join("Captured IR 002.wav"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn click_while_done_keeps_the_finished_capture() {
+        let _g = SERIAL.lock();
+        reset();
+        let a = dev(48000.0, 0.1);
+        {
+            let mut rec = REC.lock();
+            rec.l = vec![0.0; 4800];
+            rec.r = vec![0.0; 4800];
+            rec.l[3] = 0.25;
+            rec.r[3] = 0.25;
+            rec.pos = 4800;
+        }
+        CAP_RATE.store(48000f64.to_bits(), Ordering::Relaxed);
+        STATE.store(DONE, Ordering::Release);
+        a.start_capture();
+        let dir = temp_dir("done-click");
+        tick(|| dir.clone(), Instant::now());
+        let saved = dir.join("Captured IR 001.wav").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        reset();
+        assert!(saved, "the finished capture was discarded by the click");
+    }
+
+    #[test]
+    fn a_click_starts_again_once_nothing_is_left_to_keep() {
+        let _g = SERIAL.lock();
+        reset();
+        let a = dev(48000.0, 0.1);
+        // ONLY_ONE holds no recording: a click starts a new capture straight away.
+        STATE.store(ONLY_ONE, Ordering::Release);
+        a.start_capture();
+        assert_eq!(STATE.load(Ordering::Acquire), ARMED);
+        assert_eq!(REC.lock().l.len(), 4800);
+        // DONE: the click is refused, the recording stays; after the save a click starts.
+        REC.lock().l[3] = 0.25;
+        STATE.store(DONE, Ordering::Release);
+        a.params[0].set(1.0);
+        a.start_capture();
+        assert_eq!(STATE.load(Ordering::Acquire), DONE);
+        let rec = REC.lock();
+        assert_eq!((rec.l.len(), rec.l[3]), (4800, 0.25));
+        drop(rec);
+        let dir = temp_dir("done-then-click");
+        tick(|| dir.clone(), Instant::now());
+        let saved = dir.join("Captured IR 001.wav").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(saved && status().starts_with("Saved"), "{}", status());
+        a.start_capture();
+        assert_eq!(STATE.load(Ordering::Acquire), ARMED);
+        assert_eq!(REC.lock().l.len(), 48000);
+        reset();
     }
 }
