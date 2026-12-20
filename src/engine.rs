@@ -7,7 +7,7 @@
 //! [`Engine::apply_map`]. Everything that allocates is done outside the lock.
 use crate::device::DeviceRef;
 use crate::dsp::gain::{FADER_UNITY, db_to_lin, fader_db, pan_gains, ramp};
-use crate::model::{DB_OFF, Input, Kind, Map, Out, Target};
+use crate::model::{DB_OFF, Input, Kind, Map, Out, SEND_MAX, Target, VOL_MAX};
 use crate::util::AtomicF32;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -1512,11 +1512,16 @@ impl Engine {
         let Some(s) = self.b.strips.iter_mut().find(|s| s.id == id) else {
             return;
         };
-        let x = map.min + (map.max - map.min) * d2 as f32 / 127.0;
+        let x = map.position(d2);
         let toggle_db = |db: f32| if db > DB_OFF { DB_OFF } else { 0.0 };
         match map.target {
             Target::Vol(_) => {
-                s.vol = if note { toggle_db(s.vol) } else { fader_db(x) };
+                // `min`: the fader curve can overshoot its top by an ulp.
+                s.vol = if note {
+                    toggle_db(s.vol)
+                } else {
+                    fader_db(x).min(VOL_MAX)
+                };
                 s.fader_lin = stereo_gain(s.vol, s.pan);
             }
             Target::Pan(_) => {
@@ -1525,7 +1530,11 @@ impl Engine {
             }
             Target::Send(_, i) => {
                 if let Some(v) = s.sends.get_mut(i as usize) {
-                    *v = if note { toggle_db(*v) } else { fader_db(FADER_UNITY * x) };
+                    *v = if note {
+                        toggle_db(*v)
+                    } else {
+                        fader_db(FADER_UNITY * x).min(SEND_MAX)
+                    };
                     if let Some(lin) = s.send_lin.get_mut(i as usize) {
                         *lin = db_to_lin(*v);
                     }
@@ -2713,5 +2722,24 @@ mod tests {
         run(&mut e, &[0.0, 0.0], 2, 64, &[]);
         let v = cpu.get();
         assert!(v > 0.0 && v < 0.05, "{v}");
+    }
+    #[test]
+    fn out_of_range_map_does_not_silence_other_strips() {
+        let mut e = engine(vec![track(1), track(2), master(3)], 64);
+        steady(&mut e, &[0.25, 0.25], 2);
+        let m = Map {
+            msg: [0xB0, 7],
+            target: Target::Vol(1),
+            min: 100.0,
+            max: 100.0,
+        };
+        e.apply_map(&m, 0xB0, 64);
+        let o = steady(&mut e, &[0.25, 0.25], 2);
+        assert!(o[0] >= 0.25 && o[1] >= 0.25, "{o:?}");
+        assert!(
+            e.b.strips[0].fader_lin.iter().all(|g| g.is_finite()),
+            "{:?}",
+            e.b.strips[0].fader_lin
+        );
     }
 }

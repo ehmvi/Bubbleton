@@ -199,6 +199,19 @@ pub struct Map {
     pub max: f32,
 }
 
+impl Map {
+    /// Control position (0..=1, fader or pan scale) for data byte `d2` (0..=127), scaled
+    /// into `min..=max`. Always finite and inside 0..=1, whatever `min` and `max` hold: they
+    /// come from files, and a value past the control's ends would give an unbounded gain.
+    /// A NaN `min` reads as 0, a NaN `max` as 1.
+    pub fn position(&self, d2: u8) -> f32 {
+        let unit = |v: f32, nan: f32| if v.is_nan() { nan } else { v.clamp(0.0, 1.0) };
+        let (lo, hi) = (unit(self.min, 0.0), unit(self.max, 1.0));
+        // The clamp catches rounding past an end and a data byte above 127.
+        (lo + (hi - lo) * f32::from(d2) / 127.0).clamp(0.0, 1.0)
+    }
+}
+
 fn one() -> f32 {
     1.0
 }

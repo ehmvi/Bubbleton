@@ -177,10 +177,15 @@ pub fn apply_to_strip(strip: &mut Strip, map: &Map, status: u8, d2: u8) -> Appli
         0x90 if d2 > 0 => true,
         _ => return Applied::Nothing,
     };
-    let x = map.min + (map.max - map.min) * d2 as f32 / 127.0;
+    let x = map.position(d2);
     match map.target {
         Target::Vol(_) => {
-            strip.vol = if note { toggled_db(strip.vol) } else { fader_db(x) };
+            // `min`: the fader curve can overshoot its top by an ulp.
+            strip.vol = if note {
+                toggled_db(strip.vol)
+            } else {
+                fader_db(x).min(crate::model::VOL_MAX)
+            };
         }
         Target::Pan(_) => {
             strip.pan = if note { 0.0 } else { (2.0 * x - 1.0).clamp(-1.0, 1.0) };
@@ -192,7 +197,7 @@ pub fn apply_to_strip(strip: &mut Strip, map: &Map, status: u8, d2: u8) -> Appli
             *s = if note {
                 toggled_db(*s)
             } else {
-                fader_db(FADER_UNITY * x)
+                fader_db(FADER_UNITY * x).min(crate::model::SEND_MAX)
             };
         }
         _ if d2 == 0 => return Applied::Nothing,
@@ -664,5 +669,33 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert_eq!(got, vec![[0xB0, 7, 64], [0x90, 60, 100], [0x80, 60, 0], [0xB0, 7, 1]]);
+    }
+    #[test]
+    fn cc_scaling_never_passes_the_control_tops() {
+        let mut s = track();
+        apply_to_strip(&mut s, &map([0xB0, 7], Target::Vol(1), 0.132, 1.0), 0xB0, 127);
+        assert!(s.vol <= crate::model::VOL_MAX, "{}", s.vol);
+        apply_to_strip(&mut s, &map([0xB0, 7], Target::Send(1, 0), 0.132, 1.0), 0xB0, 127);
+        assert!(s.sends[0] <= crate::model::SEND_MAX, "{}", s.sends[0]);
+        // Ranges a file can hold: out of 0..=1, reversed, NaN, infinite.
+        let (nan, inf) = (f32::NAN, f32::INFINITY);
+        for (min, max) in [
+            (100.0, 100.0),
+            (-5.0, 2.0),
+            (1.0, 0.0),
+            (nan, nan),
+            (-inf, inf),
+            (inf, -inf),
+        ] {
+            for d2 in 0..=127 {
+                for t in [Target::Vol(1), Target::Pan(1), Target::Send(1, 0)] {
+                    apply_to_strip(&mut s, &map([0xB0, 7], t, min, max), 0xB0, d2);
+                }
+                let ok = (-70.0..=crate::model::VOL_MAX).contains(&s.vol)
+                    && (-1.0..=1.0).contains(&s.pan)
+                    && (-70.0..=crate::model::SEND_MAX).contains(&s.sends[0]);
+                assert!(ok, "{min} {max} {d2}: {} {} {}", s.vol, s.pan, s.sends[0]);
+            }
+        }
     }
 }
