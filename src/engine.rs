@@ -1559,7 +1559,9 @@ impl Engine {
             }
         }
 
-        master.process_devices(fr + rets.len(), taps, m, master.alive());
+        // The Master ignores `active` and always plays, so its devices always run: `alive()`
+        // would skip them while its ramp state is still 0, letting the dry mix through.
+        master.process_devices(fr + rets.len(), taps, m, true);
         master.fader(m, 1.0);
         master.write_ext(outs, off, m);
     }
@@ -3022,5 +3024,21 @@ mod tests {
         let o = run(&mut e, &[0.5, 0.5], 4, 4, &[]);
         assert_eq!(o[2], vec![0.0; 4], "return B receives a send that is off");
         assert_eq!(o[0], vec![0.5; 4], "return A's send restarted its ramp");
+    }
+
+    #[test]
+    fn inactive_master_still_runs_its_devices_from_the_first_block() {
+        let g = gain(0.0);
+        let mut m = master(2);
+        m.active = false;
+        m.slots = vec![Slot::Dev(g.clone())];
+        let mut e = engine(vec![track(1), m], 64);
+        let o = run(&mut e, &[1.0, 1.0], 2, 64, &[]);
+        assert!(
+            o.iter().flatten().all(|&v| v == 0.0),
+            "dry signal past a muting Master device: {:?}",
+            &o[0][..4]
+        );
+        assert_eq!(calls(&g), 1);
     }
 }
