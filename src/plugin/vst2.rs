@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use std::any::Any;
 use std::ffi::{CStr, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 /// Set when a plugin reports a parameter change (`audioMasterAutomate`). The app polls it to
 /// save the session later (plugins-vst2-scan section 5) and clears it after saving.
@@ -45,6 +45,22 @@ fn param_count(n: i32) -> usize {
     usize::try_from(n).unwrap_or(0).min(MAX_PARAMS)
 }
 
+/// `AEffect::user`, the one field the host owns, as an atomic: the host writes it on the
+/// plugin thread while `host_callback` may read it on any thread.
+///
+/// # Safety
+/// `eff` must point to a live effect.
+unsafe fn user_slot<'a>(eff: *mut AEffect) -> &'a AtomicPtr<c_void> {
+    // SAFETY: `eff` is live, and `user` is a pointer-sized, pointer-aligned field of the
+    // `#[repr(C)]` AEffect (`AtomicPtr` has the size and alignment of a pointer). The VST2 ABI
+    // reserves it for the host, so the plugin never touches it, and the host reaches it only
+    // through this function once the entry point has returned the effect. Every concurrent
+    // access is therefore atomic, which is what `AtomicPtr::from_ptr` requires.
+    unsafe { AtomicPtr::from_ptr(&raw mut (*eff).user) }
+}
+// `AtomicPtr::from_ptr` needs its own alignment, which some platforms make larger.
+const _: () = assert!(align_of::<AtomicPtr<c_void>>() == align_of::<*mut c_void>());
+
 /// Host callback. May be called from any thread, also during the entry point while `effect`
 /// is still NULL, so it uses no per-instance data except `effect.user` (the editor, owned by
 /// the host). Lock-free and allocation-free: the audio thread may call it.
@@ -67,7 +83,7 @@ unsafe extern "C" fn host_callback(
                 return 0;
             }
             // SAFETY: a non-NULL effect passed back to us is the plugin's own live AEffect.
-            let user = unsafe { (*effect).user };
+            let user = unsafe { user_slot(effect) }.load(Ordering::Acquire);
             if user.is_null() {
                 return 1;
             }
@@ -367,8 +383,9 @@ impl Vst2 {
         let Ok(win) = editor::create(&self.name, w, h, false, client) else {
             return;
         };
-        // SAFETY: the host owns `user`; audioMasterSizeWindow reads the window id from it.
-        unsafe { (*self.eff).user = win as usize as *mut c_void };
+        // audioMasterSizeWindow reads the window id from the host-owned `user` field.
+        // SAFETY: the effect is live.
+        unsafe { user_slot(self.eff) }.store(win as usize as *mut c_void, Ordering::Release);
         self.dispatch(EFF_EDIT_OPEN, 0, 0, editor::parent(win), 0.0);
         let (w, h) = self.editor_rect();
         editor::resize(win, w, h);
@@ -392,8 +409,8 @@ impl Vst2 {
         self.editor_open.store(false, Ordering::Relaxed);
         host_thread::remove(st.timer);
         self.dispatch(EFF_EDIT_CLOSE, 0, 0, ptr::null_mut(), 0.0);
-        // SAFETY: host-owned field.
-        unsafe { (*self.eff).user = ptr::null_mut() };
+        // SAFETY: the effect is live.
+        unsafe { user_slot(self.eff) }.store(ptr::null_mut(), Ordering::Release);
         editor::destroy(st.win);
     }
 
@@ -792,7 +809,7 @@ fn elf_exports(path: &std::path::Path, names: &[&[u8]]) -> Option<bool> {
 mod tests {
     use super::*;
     use std::path::Path;
-    use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicPtr};
+    use std::sync::atomic::{AtomicI32, AtomicIsize};
 
     const FIX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/plugins");
     fn zam(name: &str) -> String {
