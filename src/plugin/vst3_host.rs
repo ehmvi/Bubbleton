@@ -115,6 +115,10 @@ fn on_plugin_thread<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -
     }
 }
 
+/// Longest IRunLoop timer interval, one day; longer requests run at this interval.
+#[cfg(target_os = "linux")]
+const MAX_TIMER_MS: u64 = 24 * 3600 * 1000;
+
 #[cfg(target_os = "linux")]
 struct Reg {
     /// The handler pointer as the plugin gave it; identifies it for unregistering.
@@ -224,7 +228,8 @@ impl RunLoopCore {
             }
             let (hp, fired) = (h.to_com_ptr(), rl.fired.clone());
             let token = host_thread::add_timer(
-                ms,
+                // Any interval the plugin asks for must leave `Instant + interval` in range.
+                ms.min(MAX_TIMER_MS),
                 Box::new(move || {
                     fired.fetch_add(1, Ordering::Relaxed);
                     // SAFETY: the callback holds a reference on the handler.
@@ -938,6 +943,9 @@ impl IAttributeListTrait for AttributeList {
     unsafe fn setBinary(&self, id: *const c_char, data: *const c_void, size: uint32) -> tresult {
         let bytes = if data.is_null() || size == 0 {
             Vec::new()
+        } else if size as usize > MAX_STREAM {
+            // The same bound as a state stream: a copy this large is refused, not attempted.
+            return kInvalidArgument;
         } else {
             // SAFETY: the plugin gives `size` readable bytes.
             unsafe { std::slice::from_raw_parts(data as *const u8, size as usize) }.to_vec()
@@ -1401,5 +1409,35 @@ mod tests {
         assert_eq!(view_size(&rect(-10, i32::MIN, i32::MAX, 10)), (max, max));
         assert_eq!(view_size(&rect(i32::MAX, 0, i32::MIN, 0)), (1, 1));
         assert_eq!(view_size(&rect(10, 20, 310, 220)), (300, 200));
+    }
+
+    /// Extreme sizes from a plugin are refused or bounded instead of panicking: a binary
+    /// attribute over MAX_STREAM, a timer interval that would overflow `Instant`.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn vst3_host_callbacks_bound_plugin_sizes() {
+        let a = AttributeList::new();
+        let l = a.as_com_ref::<IAttributeList>().unwrap();
+        let byte = 1u8;
+        // Refused before anything is read, so a one-byte buffer is enough.
+        unsafe {
+            assert_eq!(
+                l.setBinary(c"b".as_ptr(), (&byte as *const u8).cast(), u32::MAX),
+                kInvalidArgument
+            );
+            let (mut p, mut n): (*const c_void, u32) = (std::ptr::null(), 0);
+            assert_eq!(l.getBinary(c"b".as_ptr(), &mut p, &mut n), kResultFalse);
+        }
+
+        let th = ComWrapper::new(TestHandler {
+            fd_hits: Arc::new(AtomicU64::new(0)),
+            timer_hits: Arc::new(AtomicU64::new(0)),
+            dropped: Arc::new(AtomicBool::new(false)),
+        });
+        let tp = th.as_com_ref::<ITimerHandler>().unwrap().as_ptr();
+        let rl = RunLoopCore::new();
+        assert_eq!(rl.add_timer(tp, u64::MAX), kResultOk);
+        assert_eq!(rl.len(), 1);
+        rl.close();
     }
 }
