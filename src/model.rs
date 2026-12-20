@@ -534,7 +534,8 @@ pub const SEND_MAX: f32 = 0.0;
 /// (`parent`) is cleared. Otherwise nothing changes. Also gives tracks and groups exactly one
 /// send per return (short lists are padded with -70 dB, the surplus of long ones is dropped:
 /// the UI keeps one send per return, and a stale surplus level would be inherited by the next
-/// return inserted), empties the `sends` of returns and the master, and brings values from
+/// return inserted), empties the `sends` of returns and the master, clears the `parent` of
+/// returns, of the master and of any strip whose parent names no Group, and brings values from
 /// the file into the ranges the controls offer (see [`clamp_ranges`]).
 ///
 /// Returns true when the ids were renumbered: MIDI maps stored with these strips name strip
@@ -548,6 +549,15 @@ pub fn repair(strips: &mut [Strip]) -> bool {
     if renumber {
         for (i, s) in strips.iter_mut().enumerate() {
             s.id = i as u32 + 1;
+            s.parent = 0;
+        }
+    }
+    // The UI only ever puts tracks and groups in a Group. The engine already ignores any other
+    // link, but the UI's block and sibling tests would follow one.
+    let groups: std::collections::HashSet<u32> =
+        strips.iter().filter(|s| s.kind == Kind::Group).map(|s| s.id).collect();
+    for s in strips.iter_mut() {
+        if matches!(s.kind, Kind::Return | Kind::Master) || !groups.contains(&s.parent) {
             s.parent = 0;
         }
     }
@@ -791,12 +801,38 @@ mod tests {
         assert_eq!(v[1].sends, vec![-3.0, -70.0]);
         assert_eq!(v[2].sends, vec![-1.0, -2.0]);
         assert!(v[3].sends.is_empty());
-        // Unique ids: nothing renumbered, links kept (even a link to a strip that is no group).
+        // Unique ids: nothing renumbered, links to a group kept, a link to no group cleared.
         let mut w = v.clone();
         w[2].parent = 1;
         w[1].parent = 99;
         repair(&mut w);
-        assert_eq!((w[1].parent, w[2].parent), (99, 1));
+        assert_eq!((w[1].parent, w[2].parent), (0, 1));
+    }
+
+    #[test]
+    fn repair_clears_parents_the_ui_never_makes() {
+        let mut v = Session::default().strips;
+        v.insert(0, Strip::new(Kind::Group, "G", 0, 2));
+        repair(&mut v);
+        // Ids 1..=6: G, two tracks, two returns, master.
+        let valid = {
+            let mut v = v.clone();
+            v[1].parent = 1;
+            v[2].parent = 1;
+            v
+        };
+        let mut w = valid.clone();
+        assert!(!repair(&mut w));
+        assert_eq!(w, valid, "links to a group are kept");
+        w[3].parent = 1;
+        w[5].parent = 1;
+        w[2].parent = 4;
+        w[0].parent = 77;
+        assert!(!repair(&mut w));
+        assert_eq!(w.iter().map(|s| s.parent).collect::<Vec<_>>(), vec![0, 1, 0, 0, 0, 0]);
+        let once = w.clone();
+        repair(&mut w);
+        assert_eq!(w, once, "idempotent");
     }
 
     #[test]
