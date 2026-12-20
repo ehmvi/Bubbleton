@@ -24,7 +24,7 @@ use jack::{
     Port, PortFlags, PortId, ProcessHandler, ProcessScope, Unowned,
 };
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -354,6 +354,7 @@ impl ProcessHandler for Proc {
     }
 
     fn buffer_size(&mut self, _: &Client, size: Frames) -> Control {
+        fence(Ordering::SeqCst);
         let known = self.st.block.load(Ordering::Relaxed);
         if known != 0 && known != size {
             self.st.restart.store(true, Ordering::Relaxed);
@@ -374,6 +375,7 @@ impl NotificationHandler for Notif {
     }
 
     fn sample_rate(&mut self, _: &Client, srate: Frames) -> Control {
+        fence(Ordering::SeqCst);
         let known = self.st.sr.load(Ordering::Relaxed);
         if known != 0 && known != srate {
             self.st.restart.store(true, Ordering::Relaxed);
@@ -617,10 +619,17 @@ impl Backend {
             }
         }
         let sr = c.sample_rate();
+        let quantum = c.buffer_size();
         let seen = st.frames.load(Ordering::Relaxed);
-        let block = if seen != 0 { seen } else { c.buffer_size() };
+        let block = if seen != 0 { seen } else { quantum };
         st.sr.store(sr, Ordering::Relaxed);
         st.block.store(block, Ordering::Relaxed);
+        // A change notified before these stores found 0 and was ignored: look once more. With
+        // the fences in the handlers, either they see the stores or this sees the change.
+        fence(Ordering::SeqCst);
+        if c.sample_rate() != sr || c.buffer_size() != quantum {
+            st.restart.store(true, Ordering::Relaxed);
+        }
         let info = make_info(sr, block as usize, main_in.ports.len(), main_out.ports.len(), &out_dev);
 
         let links = Arc::new(Mutex::new(Vec::new()));
