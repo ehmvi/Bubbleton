@@ -1639,7 +1639,8 @@ impl Engine {
                 }
             }
             Target::Active(_) => {
-                if d2 > 0 {
+                // The Master always plays and has no activator: it stays on.
+                if d2 > 0 && s.kind != Kind::Master {
                     s.active = !s.active;
                 }
             }
@@ -2790,6 +2791,8 @@ mod tests {
         assert!(!e.b.strips[0].active);
         e.apply_map(&map(Target::Active(1)), on, 1);
         assert!(e.b.strips[0].active);
+        e.apply_map(&map(Target::Active(3)), cc, 1);
+        assert!(e.b.strips[2].active, "the Master has no activator");
 
         e.apply_map(&map(Target::Solo(1)), cc, 0);
         assert!(!e.any_solo);

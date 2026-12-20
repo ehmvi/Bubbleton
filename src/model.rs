@@ -604,6 +604,11 @@ fn clamp_ranges(s: &mut Strip) {
     if s.midi.is_some_and(|c| c > 16) {
         s.midi = Some(0);
     }
+    // The Master always plays and has no activator. Left off by a file, its devices would
+    // stay unloaded while the engine plays it: the mix would pass them dry.
+    if s.kind == Kind::Master {
+        s.active = true;
+    }
     clamp_chains(&mut s.plugins);
 }
 
@@ -883,6 +888,11 @@ mod tests {
         assert_eq!(v[0].midi, Some(0));
         let c = &v[0].plugins[0].chains.as_ref().unwrap()[0];
         assert_eq!((c.vol, c.pan), (6.0, 1.0));
+        // A Master switched off in a file is on again; other strips keep their state.
+        v[0].active = false;
+        v[3].active = false;
+        repair(&mut v);
+        assert!(!v[0].active && v[3].active);
         // Values inside the ranges are left exactly as they are.
         let mut d = Session::default().strips;
         d[0].vol = -12.670585;

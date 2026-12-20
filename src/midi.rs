@@ -278,7 +278,12 @@ pub fn apply_to_strip(strip: &mut Strip, map: &Map, status: u8, d2: u8) -> Appli
             };
         }
         _ if d2 == 0 => return Applied::Nothing,
-        Target::Active(_) => strip.active = !strip.active,
+        Target::Active(_) => match strip.kind {
+            // The Master always plays and has no activator: switched off, the UI would
+            // unload the devices the engine still runs.
+            Kind::Master => return Applied::Nothing,
+            _ => strip.active = !strip.active,
+        },
         Target::Solo(_) => match strip.kind {
             Kind::Master => strip.solo = false,
             // Choice: the engine never solos a Return by MIDI, so the model does not either.
@@ -747,6 +752,10 @@ mod tests {
         assert!(!s.active);
         apply_to_strip(&mut s, &act, 0x90, 64);
         assert!(s.active);
+        // The Master has no activator: a map from a file cannot switch it off.
+        let mut m = Strip::new(Kind::Master, "M", 0, 0);
+        assert_eq!(apply_to_strip(&mut m, &act, 0xB0, 1), Applied::Nothing);
+        assert!(m.active);
 
         let solo = map([0xB0, 2], Target::Solo(1), 0.0, 1.0);
         apply_to_strip(&mut s, &solo, 0xB0, 127);
