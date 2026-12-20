@@ -237,11 +237,22 @@ fn set_selected(app: &mut App, field: fn(&mut Strip) -> &mut bool) {
 
 // ---- tree helpers (strip-ops terms) ---------------------------------------------------------
 
+/// The id of the group strip `s` sits in, 0 for none. Only tracks and groups can be inside a
+/// group: a `parent` on a Return or the Master (a file may carry one) is ignored, so no group
+/// operation takes them along or reaches past the track section.
+fn parent_of(s: &Strip) -> u32 {
+    if matches!(s.kind, Kind::Track | Kind::Group) {
+        s.parent
+    } else {
+        0
+    }
+}
+
 /// True if following `parent` links from `j` reaches `g` (the ancestor test of strip-ops).
 fn descends(ch: &[Channel], j: usize, g: usize) -> bool {
     let mut at = j;
     for _ in 0..ch.len() {
-        let p = ch[at].s.parent;
+        let p = parent_of(&ch[at].s);
         let Some(a) = ch.iter().position(|c| c.s.id == p && c.s.kind == Kind::Group) else {
             return false;
         };
@@ -272,7 +283,7 @@ fn siblings(ch: &[Channel], c: usize) -> Vec<(usize, usize)> {
     (0..ch.len())
         .filter(|&s| {
             let k = ch[s].s.kind;
-            k != Kind::Master && (k == Kind::Return) == fam && ch[s].s.parent == me.s.parent
+            k != Kind::Master && (k == Kind::Return) == fam && parent_of(&ch[s].s) == parent_of(&me.s)
         })
         .map(|s| (s, block_end(ch, s)))
         .collect()
@@ -675,7 +686,7 @@ pub fn ungroup(app: &mut App, i: usize) {
     }
     let (g, gp) = (ch.s.id, ch.s.parent);
     for c in &mut app.chans {
-        if c.s.parent == g {
+        if parent_of(&c.s) == g {
             c.s.parent = gp;
         }
     }

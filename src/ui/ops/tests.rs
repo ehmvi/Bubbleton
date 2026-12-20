@@ -1474,3 +1474,65 @@ fn repair_reports_renumbered_ids() {
     assert_eq!(s.iter().map(|s| s.id).collect::<Vec<_>>(), vec![1, 2, 3]);
     assert!(!crate::model::repair(&mut s));
 }
+
+/// A Return whose `parent` names a group: the loader keeps such a file, so it reaches the ops.
+fn return_in_a_group() -> App {
+    mk(vec![
+        st(Kind::Track, "T", 1, 0),
+        st(Kind::Group, "G", 2, 0),
+        st(Kind::Track, "x", 3, 2),
+        st(Kind::Return, "R", 4, 2),
+        st(Kind::Return, "R2", 5, 0),
+        st(Kind::Master, "M", 6, 0),
+    ])
+}
+
+#[test]
+fn deleting_a_group_never_takes_a_return_with_it_silently() {
+    let mut app = return_in_a_group();
+    app.chans[0].s.sends = vec![-1.0, -2.0];
+    exec(&mut app, Cmd::DeleteStrip(1));
+    assert_eq!(names(&app), ["T", "R", "R2", "M"]);
+    let r2 = app.chans.iter().position(|c| c.s.name == "R2").unwrap() - app.n_tracks();
+    assert_eq!(app.chans[0].s.sends.get(r2), Some(&-2.0));
+}
+
+#[test]
+fn group_ops_leave_a_return_with_a_stale_parent_in_place() {
+    let mut app = return_in_a_group();
+    // Ungroup lifts only the group's tracks and groups.
+    exec(&mut app, Cmd::UngroupStrip(1));
+    assert_eq!(names(&app), ["T", "x", "R", "R2", "M"]);
+    assert_eq!(app.chans[2].s.parent, 2);
+
+    let mut app = return_in_a_group();
+    exec(&mut app, Cmd::DragDrop(1, 0.0));
+    assert_eq!(names(&app), ["G", "x", "T", "R", "R2", "M"]);
+    // The Returns are siblings of each other whatever their `parent` says.
+    exec(&mut app, Cmd::DragDrop(3, 4.0));
+    assert_eq!(names(&app), ["G", "x", "T", "R2", "R", "M"]);
+}
+
+#[test]
+fn return_move_after_duplicating_a_group_that_holds_a_return_does_not_panic() {
+    let mut app = mk(vec![
+        st(Kind::Group, "G", 1, 0),
+        st(Kind::Track, "x", 2, 1),
+        st(Kind::Return, "R1", 3, 1),
+        st(Kind::Return, "R2", 4, 0),
+        st(Kind::Return, "R3", 5, 0),
+        st(Kind::Return, "R4", 6, 0),
+        st(Kind::Master, "M", 7, 0),
+    ]);
+    assert!(crate::model::valid_layout(
+        &app.chans.iter().map(|c| c.s.clone()).collect::<Vec<_>>()
+    ));
+    act(&mut app, Action::Duplicate);
+    // The block of G is G and x: R1 is not copied into the track section.
+    assert_eq!(names(&app), ["G", "x", "G", "x", "R1", "R2", "R3", "R4", "M"]);
+    assert_eq!(app.cur, 2);
+    act(&mut app, Action::InsertAudio);
+    app.cur = names(&app).iter().position(|&n| n == "R2").unwrap();
+    exec(&mut app, Cmd::Action(Action::Move, 1));
+    assert_eq!(names(&app)[5..], ["R1", "R3", "R2", "R4", "M"]);
+}
