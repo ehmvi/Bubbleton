@@ -60,6 +60,18 @@ const LOAD_BLOCK: usize = 1024;
 const AUDIO_RUNNING: Duration = Duration::from_millis(200);
 /// Longest wait of `flush_edits` for the audio thread to take queued edits.
 const DRAIN_WAIT: Duration = Duration::from_millis(500);
+/// Most audio buses a plugin may have per direction; more fail the load.
+const MAX_BUSES: usize = 64;
+/// Most channels per audio bus, the 64 speakers a VST3 speaker arrangement can name; more fail
+/// the load.
+const MAX_BUS_CHANNELS: usize = 64;
+
+/// A bus or channel count the plugin reported: a negative count reads as 0, a count above
+/// `max` is refused (`None`).
+fn plugin_count(n: i32, max: usize) -> Option<usize> {
+    let n = n.max(0) as usize;
+    (n <= max).then_some(n)
+}
 
 /// Monotonic milliseconds, never 0. Realtime-safe (`clock_gettime` through the vDSO).
 fn now_ms() -> u64 {
@@ -1088,8 +1100,31 @@ fn load_here(path: &str, cid: &str) -> Result<Loaded, String> {
 
         // Buses (spec 2.3 step 8).
         let (audio, input, output) = (kAudio as i32, kInput as i32, kOutput as i32);
-        let n_in = component.getBusCount(audio, input).max(0);
-        let n_out = component.getBusCount(audio, output).max(0);
+        // Too many buses or channels fail the load, undone as `Shared::drop` would: a smaller
+        // layout than the plugin reports would leave it writing past the buffers it is given.
+        let abandon = || -> Result<Loaded, String> {
+            host.close();
+            if let Some((c, e)) = &cps {
+                c.disconnect(e.as_ptr());
+                e.disconnect(c.as_ptr());
+            }
+            if let Some(ctl) = &controller {
+                ctl.setComponentHandler(std::ptr::null_mut());
+                if separate {
+                    ctl.terminate();
+                }
+            }
+            component.terminate();
+            Err("Plugin has too many audio buses or channels".into())
+        };
+        let (Some(n_in), Some(n_out)) = (
+            plugin_count(component.getBusCount(audio, input), MAX_BUSES),
+            plugin_count(component.getBusCount(audio, output), MAX_BUSES),
+        ) else {
+            return abandon();
+        };
+        // Within MAX_BUSES, so these fit the i32 of the VST3 calls.
+        let (n_in, n_out) = (n_in as i32, n_out as i32);
         let arrangement = |dir, n| -> Vec<SpeakerArrangement> {
             (0..n)
                 .map(|i| {
@@ -1115,20 +1150,23 @@ fn load_here(path: &str, cid: &str) -> Result<Loaded, String> {
         if component.getBusCount(kEvent as i32, input) > 0 {
             component.activateBus(kEvent as i32, input, 0, 1);
         }
-        let channels = |dir, n| -> Vec<usize> {
+        // Every buffer, pointer array, bus description and the sidechain test derive from these
+        // checked counts.
+        let channels = |dir, n| -> Option<Vec<usize>> {
             (0..n)
                 .map(|i| {
                     let mut info: BusInfo = std::mem::zeroed();
                     if component.getBusInfo(audio, dir, i, &mut info) == kResultOk {
-                        info.channelCount.max(0) as usize
+                        plugin_count(info.channelCount, MAX_BUS_CHANNELS)
                     } else {
-                        0
+                        Some(0)
                     }
                 })
                 .collect()
         };
-        let in_ch = channels(input, n_in);
-        let out_ch = channels(output, n_out);
+        let (Some(in_ch), Some(out_ch)) = (channels(input, n_in), channels(output, n_out)) else {
+            return abandon();
+        };
 
         // MIDI mapping table (spec 2.3 step 9), read here so the audio thread never asks.
         let mut midi_map = vec![NO_PARAM; 16 * MAP_CTRLS];
@@ -1206,6 +1244,17 @@ mod cid_tests {
         assert_eq!(swap_com_order("short"), None);
         let tuid: TUID = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, -1];
         assert_eq!(cid_hex(&tuid), "0102030405060708090A0B0C0D0E0FFF");
+    }
+
+    /// Bus and channel counts from a plugin: negative is 0, the limit is kept, above is refused.
+    #[test]
+    fn vst3_plugin_counts_bounded() {
+        assert_eq!(plugin_count(-5, MAX_BUSES), Some(0));
+        assert_eq!(plugin_count(i32::MIN, MAX_BUSES), Some(0));
+        assert_eq!(plugin_count(2, MAX_BUS_CHANNELS), Some(2));
+        assert_eq!(plugin_count(64, MAX_BUS_CHANNELS), Some(64));
+        assert_eq!(plugin_count(65, MAX_BUS_CHANNELS), None);
+        assert_eq!(plugin_count(i32::MAX, MAX_BUSES), None);
     }
 
     /// An exact class id wins over an earlier class matching in the other byte order.
