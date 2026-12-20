@@ -197,8 +197,13 @@ pub fn save_rack(name: &str, rack: &PluginDesc) -> Result<PathBuf, String> {
 pub fn load_rack_desc(path: &Path) -> Result<PluginDesc, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("Could not load rack: {e}"))?;
     let mut rack: PluginDesc = serde_json::from_str(&text).map_err(|e| format!("Could not load rack: {e}"))?;
-    let chains = rack.chains.as_mut().ok_or("Not a Bubbleton rack")?;
-    for chain in chains {
+    if rack.chains.is_none() {
+        return Err("Not a Bubbleton rack".into());
+    }
+    // The rack goes into a strip unchecked: its gains must be in range and finite, or the next
+    // session save writes `null` and the session after it no longer loads.
+    model::clamp_chains(std::slice::from_mut(&mut rack));
+    for chain in rack.chains.iter_mut().flatten() {
         for plugin in &mut chain.plugins {
             if plugin.sidechain != Some(0) {
                 plugin.sidechain = None;
@@ -366,6 +371,26 @@ mod tests {
         assert_eq!(load_rack_desc(&path).unwrap().name, "Drums");
         std::fs::write(&path, format!("{rack}x")).unwrap();
         assert!(load_rack_desc(&path).unwrap_err().contains("trailing characters"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rack_gains_from_files_are_finite_and_in_range() {
+        // 1e39 is beyond f32: serde reads it as an infinity, which would be saved as `null`.
+        let d = tmp_dir("rack-floats");
+        let path = d.join("Wide.bubbletonrack");
+        let inner = r#"{"path":"","cid":"","name":"In","enabled":true,"state":"","chains":[{"name":"C","vol":1e39,"pan":0.5,"active":true,"plugins":[]}]}"#;
+        let rack = format!(
+            r#"{{"path":"","cid":"","name":"Out","enabled":true,"state":"","chains":[{{"name":"C","vol":-1e39,"pan":-1e39,"active":true,"plugins":[{inner}]}}]}}"#
+        );
+        std::fs::write(&path, rack).unwrap();
+        let r = load_rack_desc(&path).unwrap();
+        let outer = &r.chains.as_ref().unwrap()[0];
+        let inner = &outer.plugins[0].chains.as_ref().unwrap()[0];
+        assert_eq!((outer.vol, outer.pan), (model::DB_OFF, -1.0));
+        assert_eq!((inner.vol, inner.pan), (model::VOL_MAX, 0.5));
+        let text = serde_json::to_string(&r).unwrap();
+        assert_eq!(serde_json::from_str::<PluginDesc>(&text).unwrap(), r);
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -563,25 +563,46 @@ pub fn repair(strips: &mut [Strip]) -> bool {
 /// clamped to -1..=1, and a MIDI channel above 16 becomes 0 ("All Channels"). A hand-edited
 /// or damaged file can then not drive the outputs at an unbounded gain. Values below -70 dB
 /// already mean silence and are kept.
+///
+/// No float stays non-finite: a number beyond f32's range in the file is read as an infinity,
+/// and serde_json writes an infinity as `null`, which no later load accepts (the whole session
+/// would be reset). -inf (and NaN) gains become [`DB_OFF`], NaN pans become centre.
 fn clamp_ranges(s: &mut Strip) {
-    s.vol = s.vol.min(VOL_MAX);
-    s.pan = s.pan.clamp(-1.0, 1.0);
+    s.vol = gain(s.vol, VOL_MAX);
+    s.pan = pan(s.pan);
     for v in &mut s.sends {
-        *v = v.min(SEND_MAX);
+        *v = gain(*v, SEND_MAX);
     }
     if s.midi.is_some_and(|c| c > 16) {
         s.midi = Some(0);
     }
-    fn chains(descs: &mut [PluginDesc]) {
-        for d in descs {
-            for c in d.chains.iter_mut().flatten() {
-                c.vol = c.vol.min(VOL_MAX);
-                c.pan = c.pan.clamp(-1.0, 1.0);
-                chains(&mut c.plugins);
-            }
+    clamp_chains(&mut s.plugins);
+}
+
+/// [`clamp_ranges`] for the rack chains in `descs` (nested racks included): a rack file is
+/// read without a strip around it.
+pub fn clamp_chains(descs: &mut [PluginDesc]) {
+    for d in descs {
+        for c in d.chains.iter_mut().flatten() {
+            c.vol = gain(c.vol, VOL_MAX);
+            c.pan = pan(c.pan);
+            clamp_chains(&mut c.plugins);
         }
     }
-    chains(&mut s.plugins);
+}
+
+/// A dB gain at most `max`. Finite values below [`DB_OFF`] are kept (they mean silence too).
+fn gain(db: f32, max: f32) -> f32 {
+    if db.is_nan() || db == f32::NEG_INFINITY {
+        DB_OFF
+    } else {
+        db.min(max)
+    }
+}
+
+/// A pan in -1..=1.
+fn pan(p: f32) -> f32 {
+    if p.is_nan() { 0.0 } else { p.clamp(-1.0, 1.0) }
 }
 
 /// True for a path written by the Windows program (`C:\...`, `\\server\...`, any backslash):
@@ -783,6 +804,53 @@ mod tests {
         for (a, b) in d.iter().zip(&before) {
             assert_eq!((a.vol, a.pan, &a.sends, a.midi), (b.vol, b.pan, &b.sends, b.midi));
         }
+    }
+
+    #[test]
+    fn repair_leaves_no_float_non_finite() {
+        // What a number beyond f32's range in a file becomes; NaN for good measure.
+        let (inf, nan) = (f32::INFINITY, f32::NAN);
+        let mut s = Strip::new(Kind::Track, "T", 0, 3);
+        s.id = 1;
+        s.vol = -inf;
+        s.pan = nan;
+        s.sends = vec![-inf, inf, nan];
+        let mut rack = PluginDesc::rack();
+        let mut inner = PluginDesc::rack();
+        if let Some(c) = inner.chains.as_mut() {
+            (c[0].vol, c[0].pan) = (nan, -inf);
+        }
+        if let Some(c) = rack.chains.as_mut() {
+            (c[0].vol, c[0].pan) = (inf, inf);
+            c[0].plugins.push(inner);
+        }
+        s.plugins.push(rack);
+        let mut m = Strip::new(Kind::Master, "M", 0, 0);
+        m.id = 5;
+        m.vol = nan;
+        let mut v = vec![
+            s,
+            Strip::new(Kind::Return, "R", 0, 0),
+            Strip::new(Kind::Return, "R", 0, 0),
+        ];
+        v[1].id = 2;
+        v[2].id = 3;
+        v[1].sends = vec![];
+        v.push(Strip::new(Kind::Return, "R", 0, 0));
+        v[3].id = 4;
+        v.push(m);
+        assert!(!repair(&mut v));
+        assert_eq!((v[0].vol, v[0].pan), (DB_OFF, 0.0));
+        assert_eq!(v[0].sends, vec![DB_OFF, SEND_MAX, DB_OFF]);
+        let c = &v[0].plugins[0].chains.as_ref().unwrap()[0];
+        assert_eq!((c.vol, c.pan), (VOL_MAX, 1.0));
+        let c = &c.plugins[0].chains.as_ref().unwrap()[0];
+        assert_eq!((c.vol, c.pan), (DB_OFF, -1.0));
+        assert_eq!(v[4].vol, DB_OFF);
+        // Finite low values still mean silence and are kept.
+        v[0].vol = -1e30;
+        repair(&mut v);
+        assert_eq!(v[0].vol, -1e30);
     }
 
     #[test]

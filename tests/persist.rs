@@ -628,3 +628,22 @@ fn failed_writes_keep_the_old_file() {
     assert_eq!(std::fs::read(&t).unwrap(), before);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn out_of_range_floats_survive_a_save_and_reload() {
+    let mut s = Session::default();
+    model::repair(&mut s.strips);
+    let mut v = serde_json::to_value(&s).unwrap();
+    v["strips"][0]["vol"] = serde_json::json!(-1e39);
+    v["strips"][0]["sends"][0] = serde_json::json!(-1e39);
+    v["preset"] = serde_json::json!("Keep");
+    let (loaded, _, d) = load_value("inf-floats", &v);
+    assert_eq!(loaded.preset, "Keep");
+    let f = d.join("session.json");
+    persist::save_session_to(&f, &loaded).unwrap();
+    let (again, _) = persist::load_session_from(&f);
+    let bad = d.join("session.json.bad").exists();
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(!bad, "the saved session could not be read back");
+    assert_eq!(again.preset, "Keep");
+}
