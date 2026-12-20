@@ -94,6 +94,20 @@ fn swap_com_order(cid: &str) -> Option<String> {
     Some(order.iter().map(|&i| p[i]).collect())
 }
 
+/// The index of the class `cid` names among `classes`, or of the first class when `cid` is
+/// empty. An exact match wins; only when there is none does the id in the other byte order
+/// (spec 2.16) match, so a class whose plain id equals another's swapped id is never shadowed.
+fn pick_class(classes: &[TUID], cid: &str) -> Option<usize> {
+    if cid.is_empty() {
+        return (!classes.is_empty()).then_some(0);
+    }
+    let hex: Vec<String> = classes.iter().map(cid_hex).collect();
+    hex.iter().position(|h| h == cid).or_else(|| {
+        let com = swap_com_order(cid)?;
+        hex.iter().position(|h| *h == com)
+    })
+}
+
 #[cfg(target_os = "macos")]
 pub use super::bundle::module_path;
 
@@ -1004,16 +1018,8 @@ fn load_here(path: &str, cid: &str) -> Result<Loaded, String> {
     let module = open_module(Path::new(path))?;
     let factory: &ComPtr<IPluginFactory> = &module.factory;
     let classes = audio_classes(factory);
-    let chosen = if cid.is_empty() {
-        classes.first()
-    } else {
-        let com = swap_com_order(cid);
-        classes.iter().find(|(c, _)| {
-            let hex = cid_hex(c);
-            hex == cid || com.as_deref() == Some(hex.as_str())
-        })
-    };
-    let Some((class_cid, name)) = chosen.cloned() else {
+    let ids: Vec<TUID> = classes.iter().map(|(c, _)| *c).collect();
+    let Some((class_cid, name)) = pick_class(&ids, cid).map(|i| classes[i].clone()) else {
         return Err("No audio effect in this plugin".into());
     };
 
@@ -1200,6 +1206,21 @@ mod cid_tests {
         assert_eq!(swap_com_order("short"), None);
         let tuid: TUID = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, -1];
         assert_eq!(cid_hex(&tuid), "0102030405060708090A0B0C0D0E0FFF");
+    }
+
+    /// An exact class id wins over an earlier class matching in the other byte order.
+    #[test]
+    fn vst3_cid_exact_match_wins() {
+        let plain: TUID = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let swapped: TUID = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
+        let (p, s) = (cid_hex(&plain), cid_hex(&swapped));
+        assert_eq!(pick_class(&[swapped, plain], &p), Some(1));
+        assert_eq!(pick_class(&[plain, swapped], &s), Some(1));
+        // With no exact match, the other byte order is taken.
+        assert_eq!(pick_class(&[swapped], &p), Some(0));
+        assert_eq!(pick_class(&[plain], "FF"), None);
+        assert_eq!(pick_class(&[plain, swapped], ""), Some(0));
+        assert_eq!(pick_class(&[], ""), None);
     }
 }
 
