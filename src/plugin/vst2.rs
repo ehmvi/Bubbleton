@@ -762,16 +762,24 @@ pub fn looks_like_vst2(path: &std::path::Path) -> bool {
     elf_exports(path, &[b"VSTPluginMain", b"main"]).unwrap_or(false)
 }
 
-/// Reads `len` bytes at `off`, refusing absurd sizes.
+/// Reads `len` bytes at `off`, refusing absurd sizes and ranges past the end of the file, so
+/// that header fields never make a small file reserve a large buffer.
 #[cfg(target_os = "linux")]
 fn read_at(f: &std::fs::File, off: u64, len: u64) -> Option<Vec<u8>> {
     use std::os::unix::fs::FileExt;
-    if len > 256 << 20 {
+    if !in_file(off, len, f.metadata().ok()?.len()) {
         return None;
     }
     let mut v = vec![0u8; len as usize];
     f.read_exact_at(&mut v, off).ok()?;
     Some(v)
+}
+
+/// True if `len` bytes at `off` lie inside a file of `file_len` bytes and `len` is at most
+/// 256 MiB.
+#[cfg(target_os = "linux")]
+fn in_file(off: u64, len: u64, file_len: u64) -> bool {
+    len <= 256 << 20 && off.checked_add(len).is_some_and(|end| end <= file_len)
 }
 
 #[cfg(target_os = "linux")]
@@ -1166,6 +1174,19 @@ mod tests {
             "/Cargo.toml"
         ))));
         assert!(!looks_like_vst2(Path::new("/nonexistent/x.so")));
+    }
+
+    /// Header fields of a 64-byte file used to make the symbol check reserve up to 768 MiB:
+    /// reads are now bounded by the file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vst2_elf_reads_stay_inside_the_file() {
+        assert!(in_file(0, 64, 64));
+        assert!(in_file(64, 0, 64));
+        assert!(!in_file(0, 65, 64));
+        assert!(!in_file(1, 64, 64));
+        assert!(!in_file(u64::MAX, 2, u64::MAX));
+        assert!(!in_file(0, (256 << 20) + 1, u64::MAX));
     }
 
     #[test]
