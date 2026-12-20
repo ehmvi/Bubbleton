@@ -167,6 +167,8 @@ pub struct Built {
     has_sidechains: bool,
     /// Index of the first Return or Master strip; `None` = no return section, so silence.
     first_ret: Option<usize>,
+    /// Ids of the returns, in send order: send k of a strip feeds the return `ret_ids[k]`.
+    ret_ids: Vec<u32>,
     sr: f64,
     max_block: usize,
 }
@@ -515,10 +517,13 @@ impl RtStrip {
 
     /// Takes over the running state of the same strip in the previous list (see
     /// [`Engine::install`]). Allocation-free: only fixed-size values are copied.
-    fn carry_state(&mut self, o: &RtStrip, same_rate: bool) {
+    fn carry_state(&mut self, o: &RtStrip, same_rate: bool, rets: &[u32], old_rets: &[u32]) {
         self.cur = o.cur;
-        for (c, p) in self.cur_send.iter_mut().zip(&o.cur_send) {
-            *c = *p;
+        // Send k feeds return k; its ramp state follows the Return's id, so that it survives
+        // a reorder of the Returns.
+        for (c, id) in self.cur_send.iter_mut().zip(rets) {
+            let old = old_rets.iter().position(|x| x == id);
+            *c = old.and_then(|k| o.cur_send.get(k)).copied().unwrap_or(0.0);
         }
         if same_rate {
             self.lufs.clone_from(&o.lufs);
@@ -1256,6 +1261,7 @@ impl Built {
             order: Vec::new(),
             has_sidechains: false,
             first_ret: None,
+            ret_ids: Vec::new(),
             sr: 48000.0,
             max_block: 0,
         }
@@ -1366,12 +1372,17 @@ impl Engine {
         let first_ret = strips
             .iter()
             .position(|s| matches!(s.kind, Kind::Return | Kind::Master));
+        // The strips `sub_block` treats as returns: from `first_ret` up to, without, the last.
+        let ret_ids = first_ret
+            .and_then(|fr| strips.get(fr..strips.len() - 1))
+            .map_or(Vec::new(), |r| r.iter().map(|s| s.id).collect());
         let mut b = Built {
             taps: (0..strips.len()).map(|_| Taps::default()).collect(),
             order: Vec::with_capacity(strips.len()),
             has_sidechains: false,
             strips,
             first_ret,
+            ret_ids,
             sr,
             max_block,
         };
@@ -1396,7 +1407,7 @@ impl Engine {
         for (i, s) in self.b.strips.iter_mut().enumerate() {
             match old.strips.iter().position(|o| o.id == s.id && o.kind == s.kind) {
                 Some(j) => {
-                    s.carry_state(&old.strips[j], same_rate);
+                    s.carry_state(&old.strips[j], same_rate, &self.b.ret_ids, &old.ret_ids);
                     if same_rate {
                         let a = &mut self.b.taps[i];
                         let b = &mut old.taps[j];
@@ -2986,5 +2997,30 @@ mod tests {
         e.install(Engine::build(vec![t, master(2)], SR, 4));
         let o = run(&mut e, &[0.5, 0.5], 2, 4, &[]);
         assert_eq!(o[0], vec![0.5; 4]);
+    }
+
+    #[test]
+    fn send_ramp_state_follows_the_return_when_returns_are_reordered() {
+        let mk = |sends: Vec<f32>, swap: bool| {
+            let mut t = track(1);
+            t.out = Out::SendsOnly;
+            t.sends = sends;
+            let mut a = cfg(2, Kind::Return);
+            a.out = Out::Ext(Input::Stereo(0));
+            a.out_ports = Ports { off: 0, n: 4 };
+            let mut b = cfg(3, Kind::Return);
+            b.out = Out::Ext(Input::Stereo(1));
+            b.out_ports = Ports { off: 0, n: 4 };
+            let mut m = master(4);
+            m.out = Out::Ext(Input::None);
+            if swap { vec![t, b, a, m] } else { vec![t, a, b, m] }
+        };
+        let mut e = engine(mk(vec![0.0, DB_OFF], false), 4);
+        run(&mut e, &[0.5, 0.5], 4, 4, &[]);
+        run(&mut e, &[0.5, 0.5], 4, 4, &[]);
+        e.install(Engine::build(mk(vec![DB_OFF, 0.0], true), SR, 4));
+        let o = run(&mut e, &[0.5, 0.5], 4, 4, &[]);
+        assert_eq!(o[2], vec![0.0; 4], "return B receives a send that is off");
+        assert_eq!(o[0], vec![0.5; 4], "return A's send restarted its ramp");
     }
 }
