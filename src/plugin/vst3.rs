@@ -6,7 +6,9 @@
 //! audio-side state behind `Shared::audio` and the preallocated host lists.
 use super::editor::{self, WinId};
 use super::host_thread;
-use super::vst3_host::{ComponentHandler, EditQueue, EventList, Frame, HostApp, MAX_EVENTS, MemStream, ParamChanges};
+use super::vst3_host::{
+    ComponentHandler, EditQueue, EventList, Frame, HostApp, MAX_EVENTS, MemStream, ParamChanges, view_size,
+};
 use crate::device::{Loaded, Processor};
 use crate::model::Entry;
 use parking_lot::Mutex;
@@ -761,10 +763,7 @@ impl Shared {
                 bottom: 0,
             };
             view.getSize(&mut rect);
-            let (mut w, mut h) = (
-                (rect.right - rect.left).max(0) as u32,
-                (rect.bottom - rect.top).max(0) as u32,
-            );
+            let (mut w, mut h) = view_size(&rect);
             if let Some((pw, ph)) = frame.take_pending() {
                 (w, h) = (pw, ph);
             }
@@ -835,10 +834,7 @@ impl Shared {
         // SAFETY: plugin thread; `view` holds a reference for the calls.
         unsafe {
             if resizable && view.checkSizeConstraint(&mut rect) == kResultOk {
-                let (cw, ch) = (
-                    (rect.right - rect.left).max(1) as u32,
-                    (rect.bottom - rect.top).max(1) as u32,
-                );
+                let (cw, ch) = view_size(&rect);
                 if (cw, ch) != (w, h) {
                     editor::resize(win, cw, ch);
                 }

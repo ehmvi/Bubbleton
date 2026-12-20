@@ -282,6 +282,13 @@ impl RunLoopCore {
 // ---------------------------------------------------------------------------------------------
 // IPlugFrame
 
+/// The window size for a view rect from the plugin: each side at least 1 and at most
+/// `i32::MAX`, whatever the corners (an inverted or huge rect cannot overflow).
+pub fn view_size(rect: &ViewRect) -> (u32, u32) {
+    let side = |lo: i32, hi: i32| (i64::from(hi) - i64::from(lo)).clamp(1, i64::from(i32::MAX)) as u32;
+    (side(rect.left, rect.right), side(rect.top, rect.bottom))
+}
+
 /// The frame of one editor view: resizes its window and answers IRunLoop for the view.
 pub struct Frame {
     #[cfg(target_os = "linux")]
@@ -327,8 +334,7 @@ impl Frame {
     /// Plugin thread. Spec 2.11: resize the window to the rect, then `view.onSize(rect)`.
     /// No lock is held while the view runs, so it may call back in.
     fn resize_here(&self, view: *mut IPlugView, mut rect: ViewRect) -> tresult {
-        let w = (rect.right - rect.left).max(1) as u32;
-        let h = (rect.bottom - rect.top).max(1) as u32;
+        let (w, h) = view_size(&rect);
         match self.win.load(Ordering::Relaxed) {
             0 => *self.pending.lock() = Some((w, h)),
             win => editor::resize(win, w, h),
@@ -1365,5 +1371,35 @@ mod tests {
             assert_eq!(m.write(buf.as_mut_ptr().cast(), i32::MAX, &mut done), kResultFalse);
             assert_eq!(done, 0);
         }
+    }
+
+    /// Any rect a view asks for gives a positive size without overflowing.
+    #[test]
+    fn vst3_host_resize_view_extreme_rect() {
+        let f = Frame::new();
+        let mut r = ViewRect {
+            left: -10,
+            top: i32::MIN,
+            right: i32::MAX,
+            bottom: 10,
+        };
+        unsafe {
+            assert_eq!(
+                IPlugFrameTrait::resizeView(&*f, std::ptr::null_mut(), &mut r),
+                kResultOk
+            )
+        };
+        let (w, h) = f.take_pending().expect("pending size");
+        assert!(w >= 1 && h >= 1);
+        let rect = |left, top, right, bottom| ViewRect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let max = i32::MAX as u32;
+        assert_eq!(view_size(&rect(-10, i32::MIN, i32::MAX, 10)), (max, max));
+        assert_eq!(view_size(&rect(i32::MAX, 0, i32::MIN, 0)), (1, 1));
+        assert_eq!(view_size(&rect(10, 20, 310, 220)), (300, 200));
     }
 }
