@@ -7,4 +7,5 @@ pub mod lufs;
 pub mod resample;
 pub mod tuner;
 pub mod utility;
+pub mod voice;
 pub mod wav;

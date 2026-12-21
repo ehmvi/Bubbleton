@@ -1902,6 +1902,26 @@ mod tests {
     }
 
     #[test]
+    fn voice_lookahead_edit_realigns_the_next_devices_key() {
+        let mut t = track(1);
+        let voice = dev(crate::builtin::voice::VoiceCleaner::new());
+        t.slots = vec![Slot::Dev(voice.clone()), listen(0)];
+        let configs = [t, master(2)];
+        let mut e = engine(copies(&configs), 32);
+        assert_eq!(e.b.taps[0].pre.l.len(), 32 + 384);
+        assert!(e.sync(&configs));
+        voice.imp.params()[crate::builtin::voice::LOOKAHEAD].set(1.5);
+        assert!(!e.sync(&configs));
+        e.install(Engine::build(copies(&configs), SR, 32));
+        assert_eq!(e.b.taps[0].pre.l.len(), 32 + 72);
+        run(&mut e, &[0., 0.], 2, 32, &[]);
+        let mut impulse = vec![0.; 83];
+        impulse[3] = 0.25;
+        let output = run_bufs(&mut e, &[impulse], 2, 83, &[]);
+        assert_eq!(output[0][75], 0.25);
+    }
+
+    #[test]
     fn limiter_aligns_track_input_across_partial_sub_blocks() {
         let mut t = track(1);
         let lim = limiter();

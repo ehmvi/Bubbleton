@@ -22,6 +22,7 @@ pub const RACK_NAME: &str = "Audio Effect Rack";
 pub const BUILTIN_LIMITER: &str = "builtin:limiter";
 pub const BUILTIN_UTILITY: &str = "builtin:utility";
 pub const BUILTIN_GATE: &str = "builtin:gate";
+pub const BUILTIN_VOICE: &str = "builtin:voice";
 pub const BUILTIN_IRLOADER: &str = "builtin:irloader";
 pub const BUILTIN_IRCAPTURE: &str = "builtin:ircapture";
 pub const BUILTIN_TUNER: &str = "builtin:tuner";
@@ -31,6 +32,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
     (BUILTIN_LIMITER, "Limiter"),
     (BUILTIN_UTILITY, "Utility"),
     (BUILTIN_GATE, "Adaptive Gate"),
+    (BUILTIN_VOICE, "Voice Cleaner"),
     (BUILTIN_IRLOADER, "IR Loader"),
     (BUILTIN_IRCAPTURE, "IR Capture"),
     (BUILTIN_TUNER, "Strobe Tuner"),

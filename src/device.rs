@@ -56,6 +56,7 @@ pub enum DevKind {
     Limiter,
     Utility,
     Gate,
+    Voice,
     Tuner,
     IrLoader,
     IrCapture,

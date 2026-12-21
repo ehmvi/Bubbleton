@@ -69,6 +69,34 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
+// Exercise the real callback paths with no server or hardware.
+#[test]
+fn voice_capture_and_engine_exchange_do_not_allocate_or_free() {
+    let v = bubbleton::builtin::voice::VoiceCleaner::new();
+    v.prepare(8000., 257);
+    v.start_learn();
+    let tone = std::array::from_fn::<_, 257, _>(|i| 0.02 * (std::f32::consts::TAU * i as f32 / 64.).sin());
+    let counts = || (RT_ALLOCS.load(Ordering::Relaxed), RT_FREES.load(Ordering::Relaxed));
+    let before = counts();
+    RT.set(true);
+    for _ in 0..94 {
+        let (mut l, mut r) = (tone, tone);
+        v.process(&mut l, &mut r);
+    }
+    RT.set(false);
+    assert!(v.poll_learn());
+    assert!(!v.profile_tones().unwrap().is_empty());
+    let (mut l, mut r) = (tone, tone);
+    RT.set(true);
+    v.process(&mut l, &mut r);
+    RT.set(false);
+    v.forget_noise();
+    RT.set(true);
+    v.process(&mut l, &mut r);
+    RT.set(false);
+    assert_eq!(counts(), before);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Safety: never the real server.
 
