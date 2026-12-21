@@ -1,5 +1,6 @@
 //! Signal processing building blocks. No dependency on the engine, the UI or the plugins.
 pub mod convolver;
+pub mod eq;
 pub mod gain;
 pub mod gate;
 pub mod limiter;

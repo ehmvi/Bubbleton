@@ -479,6 +479,7 @@ dependencies = [
 name = "bubbleton"
 version = "0.1.0"
 dependencies = [
+ "arrayvec",
  "core-foundation 0.10.1",
  "cpal",
  "crossbeam-channel",
