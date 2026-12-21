@@ -1,5 +1,6 @@
 use super::{
     Filter, MAX_BANDS, Place, Settings,
+    dynamics::{Control, Envelope, Key, pick},
     filter::{Biquad, Sections, amp},
 };
 use std::f64::consts::{FRAC_PI_4, SQRT_2};
@@ -79,6 +80,8 @@ pub struct Prepared {
     sr: f64,
     output: Frame,
     alpha: f64,
+    controls: Vec<Control>,
+    listen: Option<usize>,
 }
 
 impl Prepared {
@@ -89,6 +92,8 @@ impl Prepared {
         let alpha = 1. - (-(CHUNK as f64) / (sr * 0.012)).exp();
         Self {
             output: output(&settings),
+            controls: settings.bands.iter().map(|b| Control::new(b, sr)).collect(),
+            listen: settings.bands.iter().position(|b| b.on && b.solo),
             settings,
             sr,
             alpha,
@@ -99,6 +104,10 @@ impl Prepared {
 #[derive(Default)]
 struct Runtime {
     cascade: Cascade,
+    detector: Key,
+    listen: [Key; 2],
+    env: Envelope,
+    live: f64,
 }
 
 /// Audio-thread state. Create a fresh instance when the sample rate changes.
@@ -141,16 +150,36 @@ impl Engine {
         let s = &self.plan.settings;
         for (b, state) in s.bands.iter().zip(&mut self.bands) {
             if b.on {
-                state.cascade.update(b.scaled(s.scale), self.plan.alpha, self.plan.sr);
+                let mut f = b.scaled(s.scale);
+                state.live = if b.is_dynamic() && !b.spectral {
+                    state.env.read(b, self.plan.sr, 1.)
+                } else {
+                    0.
+                };
+                f.gain += state.live;
+                state.cascade.update(f, self.plan.alpha, self.plan.sr);
             }
         }
     }
 
-    fn filter(&mut self, mut x: Frame) -> Frame {
+    fn filter(&mut self, mut x: Frame, sc: Option<f64>) -> Frame {
+        let input = x;
         let mut ms = false;
-        for (b, state) in self.plan.settings.bands.iter().zip(&mut self.bands) {
+        for ((b, state), c) in self
+            .plan
+            .settings
+            .bands
+            .iter()
+            .zip(&mut self.bands)
+            .zip(&self.plan.controls)
+        {
             if !b.on {
                 continue;
+            }
+            if b.is_dynamic() && !b.spectral {
+                let key = if b.external { sc } else { None }.unwrap_or_else(|| pick(b.place, input));
+                let y = state.detector.run(c, key);
+                state.env.feed(c.times, y);
             }
             let next = matches!(b.place, Place::Mid | Place::Side);
             if ms != next {
@@ -170,13 +199,32 @@ impl Engine {
 
     /// Process any block size, preserving the control clock across callback boundaries.
     pub fn process(&mut self, l: &mut [f32], r: &mut [f32]) {
-        for (left, right) in l.iter_mut().zip(r) {
+        self.process_with_sidechain(l, r, None);
+    }
+
+    /// Metered offset in dB. Missing bands read zero.
+    pub fn live_gain(&self, index: usize) -> f32 {
+        if index >= self.plan.settings.bands.len() {
+            return 0.;
+        }
+        self.bands[index].live as f32
+    }
+
+    /// Process with an optional stereo detector source.
+    pub fn process_with_sidechain(&mut self, l: &mut [f32], r: &mut [f32], sc: Option<(&[f32], &[f32])>) {
+        for (i, (left, right)) in l.iter_mut().zip(r).enumerate() {
+            let sc = sc.and_then(|(l, r)| Some((clean(*l.get(i)?) as f64 + clean(*r.get(i)?) as f64) * 0.5));
             let dry = [clean(*left) as f64, clean(*right) as f64];
             if self.phase == 0 {
                 self.update();
             }
             self.phase = (self.phase + 1) % CHUNK;
-            let mut y = self.filter(dry);
+            let mut y = self.filter(dry, sc);
+            if let Some(i) = self.plan.listen {
+                let c = &self.plan.controls[i];
+                let keys = &mut self.bands[i].listen;
+                y = [keys[0].run(c, dry[0]), keys[1].run(c, dry[1])];
+            }
             for (i, v) in y.iter_mut().enumerate() {
                 self.gain[i] += (self.plan.output[i] - self.gain[i]) * 0.002;
                 *v *= self.gain[i];
