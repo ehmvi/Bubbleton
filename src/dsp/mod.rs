@@ -2,6 +2,7 @@
 pub mod convolver;
 pub mod gain;
 pub mod gate;
+pub mod leveler;
 pub mod limiter;
 pub mod lufs;
 pub mod resample;
