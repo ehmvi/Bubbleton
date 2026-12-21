@@ -53,6 +53,7 @@ impl Param {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DevKind {
+    Leveler,
     Limiter,
     Utility,
     Gate,
