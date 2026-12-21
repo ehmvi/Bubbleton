@@ -49,7 +49,7 @@ struct Svf {
 }
 
 #[derive(Debug)]
-struct Notch {
+pub(super) struct Notch {
     left: Svf,
     right: Svf,
     a1: f32,
@@ -60,6 +60,8 @@ struct Notch {
     x0: f32,
     x: f32,
     e: f32,
+    sums: [f32; 2],
+    partial: usize,
 }
 
 impl Notch {
@@ -81,16 +83,24 @@ impl Notch {
             x0: tone.amp,
             x: tone.amp,
             e: 0.0,
+            sums: [0.0; 2],
+            partial: 0,
         }
     }
 
-    fn process(&mut self, l: &mut [f32], r: &mut [f32]) {
-        let mut right = r.chunks_mut(16);
-        for left in l.chunks_mut(16) {
+    // The gate finishes a partial chunk at the callback boundary. Voice follows
+    // its own 16-sample detector clock even across odd-sized callbacks.
+    pub(super) fn process(&mut self, l: &mut [f32], r: &mut [f32], continuous: bool) {
+        let mut start = 0;
+        while start < l.len() {
+            let end = (start + 16 - self.partial).min(l.len());
+            let left = &mut l[start..end];
+            let nr = r.len();
+            let right = &mut r[start.min(nr)..end.min(nr)];
+            start = end;
             let depth = (2.0 * self.x / self.e.sqrt().max(1e-9)).min(1.0);
             let gk = depth * self.k;
-            let filter = |state: &mut Svf, buf: &mut [f32]| {
-                let mut sum = 0.0;
+            let filter = |state: &mut Svf, buf: &mut [f32], mut sum: f32| {
                 for sample in buf {
                     let input = finite(*sample);
                     let v3 = input - state.ic2eq;
@@ -108,13 +118,27 @@ impl Notch {
                 }
                 sum
             };
-            let sum_l = filter(&mut self.left, left);
-            let sum_r = right.next().map_or(0.0, |buf| filter(&mut self.right, buf));
-            // The louder channel controls the depth of both notches in the next chunk.
-            let energy = sum_l.max(sum_r) * 2.0 * self.k * self.k / left.len() as f32;
-            self.e += (finite(energy) - self.e) * self.c;
+            self.sums[0] = filter(&mut self.left, left, self.sums[0]);
+            self.sums[1] = filter(&mut self.right, right, self.sums[1]);
+            self.partial += left.len();
+            if !continuous || self.partial == 16 {
+                // The louder channel controls the depth of both notches in the next chunk.
+                let energy = self.sums[0].max(self.sums[1]) * 2.0 * self.k * self.k / self.partial as f32;
+                self.e += (finite(energy) - self.e) * self.c;
+                self.sums = [0.0; 2];
+                self.partial = 0;
+            }
         }
     }
+}
+
+pub(super) fn build_notches(tones: &[Tone], sr: f32) -> Vec<Notch> {
+    tones
+        .iter()
+        .filter(|t| t.amp.is_finite() && t.amp > 0.0 && t.freq_hz > 0.0 && t.freq_hz < 0.45 * sr)
+        .take(MAX_TONES)
+        .map(|t| Notch::new(t, sr))
+        .collect()
 }
 
 /// Stereo adaptive notches and floor estimates for one sample rate.
@@ -134,17 +158,14 @@ impl ToneBank {
         if !profile.is_learned() || !profile.floor.is_finite() {
             return None;
         }
-        let mut notches = Vec::with_capacity(profile.tones.len().min(MAX_TONES));
-        let mut ring_boost_t = 0.0;
-        for tone in &profile.tones {
-            if tone.amp.is_finite() && tone.amp > 0.0 {
-                // Even tones above the filter cutoff contribute to the initial threshold.
-                ring_boost_t += tone.amp;
-                if tone.freq_hz > 0.0 && tone.freq_hz < 0.45 * sr && notches.len() < MAX_TONES {
-                    notches.push(Notch::new(tone, sr));
-                }
-            }
-        }
+        let notches = build_notches(&profile.tones, sr);
+        // Even tones above the filter cutoff contribute to the initial threshold.
+        let ring_boost_t = profile
+            .tones
+            .iter()
+            .map(|t| t.amp)
+            .filter(|a| a.is_finite() && *a > 0.0)
+            .sum();
         let key_floor = finite(profile.key_floor).max(0.0);
         Some(Box::new(Self {
             notches,
@@ -158,7 +179,7 @@ impl ToneBank {
 
     fn filter(&mut self, l: &mut [f32], r: &mut [f32]) {
         for notch in &mut self.notches {
-            notch.process(l, r);
+            notch.process(l, r, false);
         }
     }
 
@@ -437,7 +458,7 @@ fn median_spectrum(mono: &[f32], n: usize) -> Vec<f32> {
         .collect()
 }
 
-fn find_tones(mono: &[f32], sr: f64) -> Vec<Tone> {
+pub(super) fn find_tones(mono: &[f32], sr: f64) -> Vec<Tone> {
     let Some(n) = ((0.25 * sr) as usize).checked_next_power_of_two() else {
         return Vec::new();
     };
