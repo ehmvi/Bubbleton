@@ -1,0 +1,280 @@
+use super::{
+    Filter, MAX_BANDS, Place, Settings,
+    filter::{Biquad, Sections, amp},
+};
+use std::f64::consts::{FRAC_PI_4, SQRT_2};
+use std::mem::swap;
+
+pub(super) const CHUNK: usize = 32;
+pub(super) type Frame = [f64; 2];
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct State([f64; 2]);
+
+impl State {
+    #[inline]
+    pub fn run(&mut self, c: Biquad, x: f64) -> f64 {
+        let [a1, a2] = c.a;
+        let [b0, b1, b2] = c.b;
+        let y = b0 * x + self.0[0];
+        self.0 = [b1 * x - a1 * y + self.0[1], b2 * x - a2 * y];
+        if !y.is_finite() {
+            self.0 = [0.; 2];
+            return 0.;
+        }
+        y
+    }
+}
+
+#[derive(Default)]
+struct Cascade {
+    filter: Option<Filter>,
+    sections: Sections,
+    state: [[State; 9]; 2],
+}
+
+impl Cascade {
+    fn update(&mut self, mut target: Filter, alpha: f64, sr: f64) {
+        if let Some(old) = self.filter {
+            if old == target {
+                return;
+            }
+            if old.shape == target.shape && old.slope == target.slope {
+                let hz = old.hz * (target.hz / old.hz).powf(alpha);
+                let q = old.q * (target.q / old.q).powf(alpha);
+                let gain = old.gain + (target.gain - old.gain) * alpha;
+                if (hz / target.hz - 1.).abs() >= 1e-4
+                    || (q / target.q - 1.).abs() >= 1e-4
+                    || (gain - target.gain).abs() >= 1e-3
+                {
+                    target = Filter { hz, q, gain, ..target };
+                }
+            }
+        }
+        let sections = target.design(sr);
+        if self.sections.len() != sections.len() {
+            self.state = Default::default();
+        }
+        self.sections = sections;
+        self.filter = Some(target);
+    }
+
+    fn run(&mut self, slot: usize, mut x: f64) -> f64 {
+        for (&c, state) in self.sections.iter().zip(&mut self.state[slot]) {
+            x = state.run(c, x);
+        }
+        x
+    }
+}
+
+fn output(settings: &Settings) -> Frame {
+    let g = amp(settings.output + settings.auto_gain_db()) * if settings.invert { -1. } else { 1. };
+    let (r, l) = ((settings.pan + 1.) * FRAC_PI_4).sin_cos();
+    [l, r].map(|v| g * (SQRT_2 * v).min(1.))
+}
+
+/// Built on the control thread. Values exchanged by install are reclaimed there too.
+pub struct Prepared {
+    settings: Settings,
+    sr: f64,
+    output: Frame,
+    alpha: f64,
+}
+
+impl Prepared {
+    /// Build a complete parameter change for one sample rate.
+    pub fn new(mut settings: Settings, sr: f64) -> Self {
+        settings.sanitize();
+        let sr = if sr.is_finite() { sr.clamp(1000., 1e6) } else { 48000. };
+        let alpha = 1. - (-(CHUNK as f64) / (sr * 0.012)).exp();
+        Self {
+            output: output(&settings),
+            settings,
+            sr,
+            alpha,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Runtime {
+    cascade: Cascade,
+}
+
+/// Audio-thread state. Create a fresh instance when the sample rate changes.
+pub struct Engine {
+    plan: Prepared,
+    bands: Vec<Runtime>,
+    phase: usize,
+    gain: Frame,
+}
+
+fn clean(x: f32) -> f32 {
+    if x.is_normal() { x } else { 0. }
+}
+
+impl Engine {
+    /// Allocate once before starting the stream.
+    pub fn new(plan: Prepared) -> Self {
+        Self {
+            plan,
+            bands: (0..MAX_BANDS).map(|_| Runtime::default()).collect(),
+            phase: 0,
+            gain: [1.; 2],
+        }
+    }
+
+    /// Swap a prepared edit with the current plan. Leave the old storage with the caller.
+    pub fn install(&mut self, next: &mut Prepared) {
+        if self.plan.sr != next.sr {
+            return;
+        }
+        for (i, state) in self.bands.iter_mut().enumerate() {
+            if !next.settings.bands.get(i).is_some_and(|b| b.on) {
+                *state = Runtime::default();
+            }
+        }
+        swap(&mut self.plan, next);
+    }
+
+    fn update(&mut self) {
+        let s = &self.plan.settings;
+        for (b, state) in s.bands.iter().zip(&mut self.bands) {
+            if b.on {
+                state.cascade.update(b.scaled(s.scale), self.plan.alpha, self.plan.sr);
+            }
+        }
+    }
+
+    fn filter(&mut self, mut x: Frame) -> Frame {
+        let mut ms = false;
+        for (b, state) in self.plan.settings.bands.iter().zip(&mut self.bands) {
+            if !b.on {
+                continue;
+            }
+            let next = matches!(b.place, Place::Mid | Place::Side);
+            if ms != next {
+                let scale = if next { 0.5 } else { 1. };
+                x = [(x[0] + x[1]) * scale, (x[0] - x[1]) * scale];
+                ms = next;
+            }
+            if !matches!(b.place, Place::Right | Place::Side) {
+                x[0] = state.cascade.run(0, x[0]);
+            }
+            if !matches!(b.place, Place::Left | Place::Mid) {
+                x[1] = state.cascade.run(1, x[1]);
+            }
+        }
+        if ms { [x[0] + x[1], x[0] - x[1]] } else { x }
+    }
+
+    /// Process any block size, preserving the control clock across callback boundaries.
+    pub fn process(&mut self, l: &mut [f32], r: &mut [f32]) {
+        for (left, right) in l.iter_mut().zip(r) {
+            let dry = [clean(*left) as f64, clean(*right) as f64];
+            if self.phase == 0 {
+                self.update();
+            }
+            self.phase = (self.phase + 1) % CHUNK;
+            let mut y = self.filter(dry);
+            for (i, v) in y.iter_mut().enumerate() {
+                self.gain[i] += (self.plan.output[i] - self.gain[i]) * 0.002;
+                *v *= self.gain[i];
+            }
+            if self.plan.settings.bypass {
+                y = dry;
+            }
+            *left = clean(y[0] as f32);
+            *right = clean(y[1] as f32);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsp::eq::{Band, Mode, Shape};
+
+    fn plan(place: Place, gain: f64) -> Prepared {
+        let f = Filter {
+            gain,
+            ..Filter::default()
+        };
+        Prepared::new(
+            Settings {
+                bands: vec![Band {
+                    place,
+                    f,
+                    ..Band::default()
+                }],
+                ..Settings::default()
+            },
+            48000.,
+        )
+    }
+
+    #[test]
+    fn routing() {
+        for place in [Place::Left, Place::Right, Place::Mid, Place::Side] {
+            let mut e = Engine::new(plan(place, 12.));
+            let (mut l, mut r) = ([0.; 256], [0.; 256]);
+            l[0] = 1.;
+            r[0] = 0.5;
+            e.process(&mut l, &mut r);
+            let mut energy = 0.;
+            for (&l, &r) in l[1..].iter().zip(&r[1..]) {
+                let unaffected = match place {
+                    Place::Left => r,
+                    Place::Right => l,
+                    Place::Mid => l - r,
+                    Place::Side => l + r,
+                    _ => unreachable!(),
+                };
+                assert!(unaffected.abs() < 1e-6);
+                energy += l * l + r * r;
+            }
+            assert!(energy > 0.01);
+        }
+    }
+
+    #[test]
+    fn glide_and_jump() {
+        let mut e = Engine::new(plan(Place::Stereo, 0.));
+        e.process(&mut [0.; 32], &mut [0.; 32]);
+        let mut p = plan(Place::Stereo, 12.);
+        p.settings.bands[0].f.hz = 4000.;
+        p.settings.bands[0].f.q = 4.;
+        e.install(&mut p);
+        let mut prev = 0.;
+        for i in 1..=200 {
+            e.process(&mut [0.; 32], &mut [0.; 32]);
+            let f = e.bands[0].cascade.filter.unwrap();
+            assert!((prev..=prev + 0.65).contains(&f.gain));
+            if i == 18 {
+                let t = 1. - (-1f64).exp();
+                assert!((f.gain - 12. * t).abs() < 1e-10);
+                assert!((f.q - 4f64.powf(t)).abs() < 1e-10);
+                assert!((f.hz - 1000. * f.q).abs() < 1e-8);
+            }
+            prev = f.gain;
+        }
+        assert_eq!(prev, 12.);
+        p.settings.bands[0].f.shape = Shape::Notch;
+        e.install(&mut p);
+        e.process(&mut [0.], &mut [0.]);
+        assert_eq!(e.bands[0].cascade.filter.unwrap().gain, 0.);
+    }
+
+    #[test]
+    fn natural_phase_is_identical_and_bad_samples_are_silent() {
+        let mut p = plan(Place::Stereo, 6.);
+        p.settings.mode = Mode::NaturalPhase;
+        let mut e = Engine::new(p);
+        let mut a = [f32::NAN, f32::INFINITY, f32::from_bits(1), 1., 0.];
+        let mut b = a;
+        e.process(&mut a, &mut [0.; 5]);
+        Engine::new(plan(Place::Stereo, 6.)).process(&mut b, &mut [0.; 5]);
+        assert_eq!(a, b);
+        assert_eq!(a[..3], [0.; 3]);
+    }
+}
