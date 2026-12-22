@@ -24,6 +24,8 @@ pub const W_SMALL: f32 = 170.0;
 pub const W_FOLDED: f32 = 24.0;
 /// Width of the Adaptive Gate panel.
 pub const W_GATE: f32 = 230.0;
+/// Two columns of labels and 72 px value bars.
+pub const W_VOICE: f32 = 330.0;
 /// Width of the Strobe Tuner panel.
 pub const W_TUNER: f32 = 330.0;
 /// Width of the "+ Add to <chain>" zone.
@@ -334,6 +336,7 @@ impl DevView {
             Body::Rack => W_RACK,
             Body::Plugin(_) => W_DEV,
             Body::Builtin(dev) if dev.kind == DevKind::Gate => W_GATE,
+            Body::Builtin(dev) if dev.kind == DevKind::Voice => W_VOICE,
             Body::Builtin(dev) if dev.kind == DevKind::Tuner => W_TUNER,
             _ => W_SMALL,
         }
