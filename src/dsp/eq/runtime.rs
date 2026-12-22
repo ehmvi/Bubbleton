@@ -189,6 +189,11 @@ impl Engine {
                 *state = Runtime::default();
             }
         }
+        if self.plan.listen != next.listen
+            && let Some(i) = next.listen
+        {
+            self.bands[i].listen = Default::default();
+        }
         if let (Some(a), Some(b)) = (&mut next.linear, &mut self.plan.linear) {
             a.inherit(b);
         }
@@ -394,6 +399,67 @@ mod tests {
         let target = output(&s);
         assert!((target[0] - amp(-6.)).abs() < 1e-10);
         assert_eq!(target[1], 0.);
+    }
+
+    #[test]
+    fn listen_uses_first_active_key_on_delayed_dry_audio() {
+        let disabled = Band {
+            on: false,
+            solo: true,
+            ..Band::default()
+        };
+        let band = Band {
+            on: true,
+            sc_free: true,
+            sc_lo: 400.,
+            sc_hi: 4000.,
+            ..disabled
+        };
+        let second = Band {
+            on: true,
+            f: Filter {
+                shape: Shape::TiltShelf,
+                gain: 24.,
+                ..Filter::default()
+            },
+            ..disabled
+        };
+        let s = Settings {
+            bands: vec![disabled, band, second],
+            mode: Mode::LinearPhase,
+            resolution: 0,
+            ..Settings::default()
+        };
+        let mut e = Engine::new(Prepared::new(s, 48000.));
+        let mut l = [0.; 2304];
+        l[0] = 1.;
+        let mut r = [0.; 2304];
+        e.process(&mut l, &mut r);
+        assert!(l[..2048].iter().chain(&r).all(|x| *x == 0.));
+        let mut a = Cascade::default();
+        let mut b = Cascade::default();
+        a.update(
+            Filter {
+                shape: Shape::LowCut,
+                hz: 400.,
+                ..Filter::default()
+            },
+            1.,
+            48000.,
+        );
+        b.update(
+            Filter {
+                shape: Shape::HighCut,
+                hz: 4000.,
+                ..Filter::default()
+            },
+            1.,
+            48000.,
+        );
+        for (i, y) in l[2048..].iter().enumerate() {
+            let input = if i == 0 { 1. } else { 0. };
+            assert_eq!(b.run(0, a.run(0, input)) as f32, *y);
+        }
     }
 
     #[test]
