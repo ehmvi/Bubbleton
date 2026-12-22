@@ -125,6 +125,9 @@ What changed in each version of Bubbleton. The format follows
   shortening them ("Zero Lat.", "Spec. HQ") instead of shrinking the text.
 - "Click to open" on an RL-EQ tile sits in its own strip under the miniature curve, and is
   left out when the tile is too short for both, so the curve never runs through it.
+- The RL-EQ Gain Scale and Density fields show their level as a bar along the bottom edge in
+  the theme's accent colour, so the caption is never split across the fill and the level
+  stays visible in the light theme.
 
 - Send letters now sit beside the knobs in the expanded mixer so the arcs stay clear of the labels.
 - A NaN or infinite sample from a plugin no longer becomes full-scale DC in the Limiter, and

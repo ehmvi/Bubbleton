@@ -1,5 +1,8 @@
 //! Numeric controls keep knob positions in the model and type in displayed units.
-use crate::ui::style::{col, mono, theme};
+use crate::{
+    model::Theme,
+    ui::style::{col, mono, theme},
+};
 use eframe::egui::{
     self, Align2, Id, Key, Modifiers, PointerButton, Rect, Sense, Stroke, StrokeKind, TextEdit, Ui, text::CCursorRange,
 };
@@ -269,19 +272,11 @@ impl Entry {
             return None;
         }
         let response = ui.interact(r, id, Sense::click_and_drag());
-        if matches!(field, Density | Scale) {
-            let mut fill = r;
-            fill.max.x = r.left() + field.fraction(v) as f32 * r.width();
-            if fill.is_positive() {
-                p.rect_filled(fill, 1., col(t.teal));
-            }
-        }
         if response.dragged() || response.hovered() {
             p.rect_stroke(r, 1., Stroke::new(1., col(t.dim)), StrokeKind::Inside);
         }
-        let label = field.label(v, small);
-        let size = 10.5f32.min((r.width() - 2.) / (label.chars().count() as f32 * 0.61));
-        p.text(r.center(), Align2::CENTER_CENTER, label, mono(size), col(t.text));
+        let level = matches!(field, Density | Scale).then(|| field.fraction(v) as f32);
+        caption(&p, &t, r, &field.label(v, small), level);
         if response.double_clicked() {
             return Some(field.reset());
         }
@@ -292,6 +287,30 @@ impl Entry {
             .dragged()
             .then(|| field.drag(v, response.drag_delta().y, ui.input(|i| i.modifiers.shift)))
     }
+}
+
+/// Height of the level bar under a Density or Gain Scale caption.
+const LEVEL: f32 = 3.;
+
+/// Draws a field's caption and, for a level field, its bar. The bar runs along the
+/// bottom edge under the caption, never behind it: a fill behind the text cut the
+/// caption in two halves on two backgrounds, and in a light theme its pale colour
+/// hid where the level ends. The bar takes the theme's accent, which stands out on
+/// the field in every theme.
+fn caption(p: &egui::Painter, t: &Theme, r: Rect, label: &str, level: Option<f32>) {
+    let mut text = r;
+    if let Some(level) = level {
+        text.max.y -= LEVEL;
+        let bar = Rect::from_min_max(
+            egui::pos2(r.left(), r.bottom() - LEVEL),
+            egui::pos2(r.left() + level.clamp(0., 1.) * r.width(), r.bottom()),
+        );
+        if bar.is_positive() {
+            p.rect_filled(bar, 0., col(t.cyan));
+        }
+    }
+    let size = 10.5f32.min((r.width() - 2.) / (label.chars().count() as f32 * 0.61));
+    p.text(text.center(), Align2::CENTER_CENTER, label, mono(size), col(t.text));
 }
 
 #[cfg(test)]
@@ -401,6 +420,46 @@ mod tests {
         ] {
             let v = f.reset();
             assert!((f.typed(&f.displayed(v).to_string()).unwrap() - v).abs() < 1e-8);
+        }
+    }
+    /// Gain Scale in the bottom bar and Density in the band bar, at their real
+    /// size, in every built-in theme: the caption is whole on the field and the bar
+    /// shows the level beneath it.
+    #[test]
+    fn a_level_caption_never_sits_on_its_bar() {
+        use crate::ui::{eq::graph::contrast, style::PRESETS};
+        use egui::{Shape, pos2, vec2};
+        let ctx = egui::Context::default();
+        for (name, t) in PRESETS {
+            for level in [0.25, 0.5, 1.] {
+                for (label, width) in [("Gain Scale 100%", 110.), ("Density 50%", 100.), ("50%", 40.)] {
+                    let r = Rect::from_min_size(pos2(20., 20.), vec2(width, 18.));
+                    let mut out = ctx.run_ui(Default::default(), |ui| {
+                        caption(ui.painter(), &t, r, label, Some(level));
+                    });
+                    out.textures_delta.clear();
+                    let (mut bars, mut texts) = (vec![], vec![]);
+                    for c in &out.shapes {
+                        match &c.shape {
+                            Shape::Rect(s) => bars.push((s.rect, s.fill)),
+                            Shape::Text(s) => texts.push(Rect::from_min_size(s.pos, s.galley.size())),
+                            _ => {}
+                        }
+                    }
+                    let [(bar, fill)] = bars[..] else {
+                        panic!("{name}: one bar, got {bars:?}")
+                    };
+                    let [text] = texts[..] else {
+                        panic!("{name}: one caption, got {texts:?}")
+                    };
+                    let where_ = format!("{name}, {label} at {level}");
+                    assert!(!text.intersects(bar), "{where_}: caption {text:?} on bar {bar:?}");
+                    assert!(r.contains_rect(text) && r.contains_rect(bar), "{where_}");
+                    assert!((bar.width() - level * width).abs() < 0.01, "{where_}: {bar:?}");
+                    assert!(contrast(col(t.text), col(t.field)) >= 4.5, "{where_}: caption");
+                    assert!(contrast(fill, col(t.field)) >= 3., "{where_}: bar {fill:?}");
+                }
+            }
         }
     }
 }

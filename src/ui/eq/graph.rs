@@ -7,7 +7,7 @@ use crate::{
 };
 use eframe::egui::{Align2, Color32, Mesh, Painter, Pos2, Rect, Rgba, Shape, Stroke, Ui, pos2, vec2};
 
-fn contrast(a: Color32, b: Color32) -> f32 {
+pub(super) fn contrast(a: Color32, b: Color32) -> f32 {
     let luminance = |c| {
         let c = Rgba::from(c);
         0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
