@@ -2150,12 +2150,14 @@ fn repeated_strip_paste_gets_fresh_ids_devices_and_group_membership() {
     act(&mut a, Action::Copy);
     assert_eq!(a.chans.len(), 6);
     a.devsel = None;
+    a.chans[0].s.win = 77;
     act(&mut a, Action::Copy);
     assert_eq!(a.status, "Copied A");
     act(&mut a, Action::Paste);
     act(&mut a, Action::Paste);
     assert_eq!(names(&a)[..5], ["A", "A", "A", "B", "C"]);
     assert_eq!(ids(&a)[..3], [1, 7, 8]);
+    assert_eq!(a.chans[..3].iter().map(|ch| ch.s.win).collect::<Vec<_>>(), [77, 0, 0]);
     let uids: std::collections::HashSet<u64> = a.chans[..3]
         .iter()
         .flat_map(|ch| ch.s.plugins.iter().map(|p| p.uid))

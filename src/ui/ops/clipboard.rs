@@ -154,6 +154,8 @@ fn insert_strips(app: &mut App, mut strips: Vec<Strip>, at: usize, parent: u32, 
         let Some(&id) = mapping.get(&s.id) else { return };
         s.id = id;
         s.parent = mapping.get(&s.parent).copied().unwrap_or(parent);
+        // A copy is a new strip: it never shares the device identity of its source.
+        s.win = 0;
         if s.sends.len() < returns {
             s.sends.resize(returns, model::DB_OFF);
         }
