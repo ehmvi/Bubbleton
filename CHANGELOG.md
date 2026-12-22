@@ -29,6 +29,7 @@ What changed in each version of Bubbleton. The format follows
 
 ### Fixed
 
+- RL-EQ bands set near or above half the sample rate no longer add peaks or dips lower down.
 - CLAP plugins no longer drop notes, or let dry audio through, when their editor changes parameters
   during playback.
 - Silent strips wake when you enable or edit a device, so generators can start without input.

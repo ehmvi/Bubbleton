@@ -190,6 +190,20 @@ impl Filter {
                         b: b.map(|v| v * g),
                     };
                 }
+                // Poles past the clamp cannot be matched, the zeros of a gain
+                // shape still can: map the zeros and fit the poles instead.
+                if p[0].im.abs() * w >= 0.98 * PI
+                    && self.shape.has_gain()
+                    && assigned[i].len() == 2
+                    && assigned[i][0].im.abs() * w < 0.98 * PI
+                {
+                    let inv = fit(&assigned[i], poly(p), w, false);
+                    let scale = num[2] / inv.b[0];
+                    return Biquad {
+                        a: [inv.b[1] / inv.b[0], inv.b[2] / inv.b[0]],
+                        b: [scale, inv.a[0] * scale, inv.a[1] * scale],
+                    };
+                }
                 fit(p, num, w, self.shape == Shape::AllPass)
             })
             .collect();
@@ -275,8 +289,11 @@ fn fit(p: &Pair, n: [f64; 3], w: f64, all_pass: bool) -> Biquad {
             },
         };
     }
-    let z1 = (p[0] * w).exp();
-    let z2 = (p[1] * w).exp();
+    // A transformed pole can exceed Nyquist even for an in-band centre.
+    // Scale both coordinates to retain its damping ratio.
+    let map = |r: C| (r * w.min(0.98 * PI / r.im.abs())).exp();
+    let z1 = map(p[0]);
+    let z2 = map(p[1]);
     let a1 = -(z1 + z2).re;
     let a2 = (z1 * z2).re;
     let dc = (1. + a1 + a2).powi(2);
@@ -296,13 +313,19 @@ fn fit(p: &Pair, n: [f64; 3], w: f64, all_pass: bool) -> Biquad {
         let g = target(x).sqrt() / (4. * (x * 0.5).sin().powi(2));
         [g, -2. * g, g]
     } else if n[0] > 0. && n[1] == 0. && n[2] > 0. && wz < 0.999 * PI {
-        let mut sum = 0.;
-        let mut count = 0usize;
-        for x in grid(PI).filter(|x| (x / wz).ln().abs() > 0.1) {
-            sum += 0.5 * target(x).max(1e-300).ln() - (2. * (x.cos() - wz.cos())).abs().max(1e-300).ln();
-            count += 1;
-        }
-        let g = (sum / count.max(1) as f64).exp();
+        // Above a quarter of the rate much of the log grid clamps at Nyquist
+        // and the fit drifts at low frequencies. Match the DC level instead.
+        let g = if wz > 0.5 * PI {
+            target(0.).sqrt() / (2. * (1. - wz.cos()))
+        } else {
+            let mut sum = 0.;
+            let mut count = 0usize;
+            for x in grid(PI).filter(|x| (x / wz).ln().abs() > 0.1) {
+                sum += 0.5 * target(x).max(1e-300).ln() - (2. * (x.cos() - wz.cos())).abs().max(1e-300).ln();
+                count += 1;
+            }
+            (sum / count.max(1) as f64).exp()
+        };
         [g, -2. * wz.cos() * g, g]
     } else {
         // DC and Nyquist fix two terms of the squared magnitude. Fit the
@@ -424,6 +447,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ultrasonic_bands_never_fold_into_the_passband() {
+        let error = |f: Filter, sr: f64, at: f64| 20. * (digital(f, sr, at) / f.prototype().magnitude(at)).log10();
+        let filter = |shape, hz, gain, q, slope| Filter {
+            shape,
+            hz,
+            gain,
+            q,
+            slope,
+        };
+        let bell = filter(Shape::Bell, 30000., 18., 40., 12.);
+        let brick = filter(Shape::HighCut, 25000., 0., 1., f64::INFINITY);
+        let cut = filter(Shape::HighCut, 30000., 0., 40., 12.);
+        let shelf = filter(Shape::HighShelf, 19000., 12., 16., 12.);
+        // Folded, these were -26.7, +11, +11, +16.4, -26 and +5.6 dB off. The
+        // cuts keep a cramped edge near Nyquist, but nothing folds back.
+        for (f, sr, at, tolerance) in [
+            (bell, 44100., 14050., 0.5),
+            (brick, 44100., 18900., 3.2),
+            (brick, 48000., 18900., 3.2),
+            (cut, 44100., 14300., 2.5),
+            (shelf, 44100., 11400., 0.5),
+            (bell, 48000., 18000., 0.5),
+        ] {
+            let e = error(f, sr, at);
+            assert!(e.abs() < tolerance, "{f:?} at {sr}: {e} dB at {at} Hz");
+        }
+        // A folded resonance shows up well inside the band. Below 65% of
+        // Nyquist, no band may boost beyond its analog curve (or unity) by 3 dB.
+        let mut worst = 0f64;
+        for sr in [44100., 48000.] {
+            for shape in Shape::ALL {
+                for hz in [0.45 * sr, 0.5 * sr, 25000., 30000.] {
+                    for slope in [12., 48., 96., f64::INFINITY] {
+                        for q in [1., 16., 40.] {
+                            for gain in [-12., 18.] {
+                                let f = filter(shape, hz, gain, q, slope);
+                                assert!(
+                                    f.design(sr)
+                                        .iter()
+                                        .all(|b| b.a.iter().chain(&b.b).all(|v| v.is_finite()))
+                                );
+                                for at in (1..).map(|i| i as f64 * 100.).take_while(|&at| at < 0.65 * sr / 2.) {
+                                    let boost = digital(f, sr, at) / f.prototype().magnitude(at).max(1.);
+                                    let db = 20. * boost.log10();
+                                    worst = worst.max(db);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(worst < 3., "{worst} dB");
     }
 
     #[test]
