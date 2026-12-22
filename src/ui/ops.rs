@@ -91,11 +91,15 @@ pub fn exec(app: &mut App, cmd: Cmd) {
             }
         }
         Cmd::LoadRack(strip, path) => app.load_rack(strip, &path),
-        Cmd::MoveDevTo { from, to } => move_dev_to(app, from, to),
+        Cmd::MoveDevTo { from, to } => move_block_to(app, from, to),
         Cmd::DeleteDev(loc) => delete_dev(app, loc),
-        Cmd::MoveDev(loc, d) => move_dev(app, loc, d),
-        Cmd::DuplicateDev(loc) => duplicate_dev(app, loc),
-        Cmd::GroupIntoRack(loc) => group_into_rack(app, loc),
+        Cmd::DeleteBlock(loc) => match app.selection() {
+            Some(b) if b.contains(loc) => delete_block(app, b, false),
+            _ => delete_dev(app, loc),
+        },
+        Cmd::MoveDev(loc, d) => move_block(app, loc, d),
+        Cmd::DuplicateDev(loc) => duplicate_block(app, loc),
+        Cmd::GroupIntoRack(loc) => group_block(app, loc),
         Cmd::AddChain(s, r) => add_chain(app, s, r),
         Cmd::DeleteChain(s, r, c) => delete_chain(app, s, r, c),
         Cmd::InsertDev(t, desc) => insert_devices(app, t, None, [desc]),
@@ -204,12 +208,12 @@ fn action(app: &mut App, a: Action, p: i32) {
         Action::Copy => clipboard::copy(app, false),
         Action::Paste => clipboard::paste(app),
         Action::Duplicate => match app.devsel {
-            Some(loc) => duplicate_dev(app, loc),
+            Some(loc) => duplicate_block(app, loc),
             None => clipboard::duplicate_selected(app),
         },
         Action::Group => match app.devsel {
-            Some(loc) if loc.chain.is_none() => group_into_rack(app, loc),
-            _ => group_selected(app),
+            Some(loc) => group_block(app, loc),
+            None => group_selected(app),
         },
         Action::Ungroup => ungroup(app, app.cur),
         Action::SelectAll => app.sel = (0..app.n_tracks()).collect(),
@@ -255,7 +259,7 @@ fn action(app: &mut App, a: Action, p: i32) {
             }
         }
         Action::Move => match app.devsel {
-            Some(loc) => move_dev(app, loc, p),
+            Some(loc) => move_block(app, loc, p),
             None => move_strip(app, p),
         },
     }
@@ -882,17 +886,13 @@ fn toggle_dev(app: &mut App, loc: DevLoc) {
     app.touch();
 }
 
+/// Deletes block `b` and, for Delete from the keyboard or the Edit menu (`include_extras`),
+/// the Ctrl-toggled devices of its list, from the highest index down so that the indices
+/// still to delete stay valid. The device selection ends (select-edits 2.2).
 fn delete_block(app: &mut App, b: Block, include_extras: bool) {
     let mut indices: Vec<_> = (b.first.index()..b.end()).collect();
     if include_extras {
-        indices.extend(
-            app.dev_ui
-                .selection
-                .extras
-                .iter()
-                .filter(|&&d| d.same_list(b.first) && dev_exists(app, d))
-                .map(|d| d.index()),
-        );
+        indices.extend(app.extra_indices());
         indices.sort_unstable();
         indices.dedup();
     }
@@ -961,37 +961,123 @@ fn move_dev(app: &mut App, loc: DevLoc, delta: i32) {
     app.touch_structure();
 }
 
-/// Drop positions are gaps in the original lists, before the source has been removed.
-fn move_dev_to(app: &mut App, from: DevLoc, mut to: DevLoc) {
-    let strip = from.strip;
-    let Some(desc) = desc_at(app, from) else { return };
-    if strip != to.strip || (desc.is_rack() && to.chain.is_some()) {
+/// Move Left / Right of the block at `loc` (select-edits 2.2): the neighbour on that side
+/// jumps over the block; at either end of the list nothing happens. A moved range stays
+/// selected (a choice: the spec infers it); the Ctrl set is cleared, as the original does.
+fn move_block(app: &mut App, loc: DevLoc, delta: i32) {
+    let Some(b) = app.block_at(loc) else { return };
+    let Some(n) = b.first.list(app).map(<[PluginDesc]>::len) else {
         return;
+    };
+    let (s, e) = (b.first.index(), b.end());
+    let (neighbour, first) = match delta.signum() {
+        -1 if s > 0 => (s - 1, s - 1),
+        1 if e < n => (e, s + 1),
+        _ => return,
+    };
+    let range = app.selection() == Some(b);
+    app.dev_ui.selection.extras.clear();
+    let jump = if neighbour < s {
+        b.count as i32
+    } else {
+        -(b.count as i32)
+    };
+    move_dev(app, b.first.at(neighbour), jump);
+    if range {
+        app.select_block(Block {
+            first: b.first.at(first),
+            count: b.count,
+        });
+    }
+}
+
+/// Where the device with runtime id `uid` sits in strip `strip`.
+fn find_uid(app: &App, strip: usize, uid: u64) -> Option<DevLoc> {
+    let top = &app.chans.get(strip)?.s.plugins;
+    top.iter().enumerate().find_map(|(dev, d)| {
+        if d.uid == uid {
+            return Some(DevLoc {
+                strip,
+                dev,
+                chain: None,
+            });
+        }
+        d.chains.iter().flatten().enumerate().find_map(|(c, chain)| {
+            let j = chain.plugins.iter().position(|p| p.uid == uid)?;
+            Some(DevLoc {
+                strip,
+                dev,
+                chain: Some((c, j)),
+            })
+        })
+    })
+}
+
+/// Drop of a dragged device at gap `to` (select-edits 2.2): the block of `from` moves in list
+/// order, device by device through the single move. Each move shifts indices, so the next
+/// device is found by its uid, and goes right after the one moved before it. The moved block
+/// ends up selected.
+fn move_block_to(app: &mut App, from: DevLoc, to: DevLoc) {
+    let Some(b) = app.block_at(from) else { return };
+    let (target, at) = split(to);
+    if from.strip != to.strip
+        || (b.has_rack(app) && target.is_some())
+        || (b.first.same_list(to) && (b.first.index()..=b.end()).contains(&at))
+    {
+        return;
+    }
+    app.identify_devices();
+    let Some(uids) = b.devices(app).map(|d| d.iter().map(|p| p.uid).collect::<Vec<_>>()) else {
+        return;
+    };
+    let mut gap = to;
+    let mut last = None;
+    let mut moved = 0;
+    for uid in uids {
+        let Some(loc) = find_uid(app, from.strip, uid) else {
+            break;
+        };
+        let Some(end) = move_dev_to(app, loc, gap) else { break };
+        gap = end.at(end.index() + 1);
+        last = Some(end);
+        moved += 1;
+    }
+    if let Some(last) = last {
+        app.select_block(Block {
+            first: last.at(last.index() + 1 - moved),
+            count: moved,
+        });
+    }
+}
+
+/// Drop positions are gaps in the original lists, before the source has been removed.
+/// Returns where the device landed.
+fn move_dev_to(app: &mut App, from: DevLoc, mut to: DevLoc) -> Option<DevLoc> {
+    let strip = from.strip;
+    let desc = desc_at(app, from)?;
+    if strip != to.strip || (desc.is_rack() && to.chain.is_some()) {
+        return None;
     }
     let missing = app.missing_plugins.contains(&desc.path);
     let (source, old) = split(from);
     let (target, mut new) = split(to);
-    let Some((dest, dest_live)) = list_mut(app, strip, target) else {
-        return;
-    };
+    let (dest, dest_live) = list_mut(app, strip, target)?;
     if target.is_none() && source.is_some() {
         new = new.min(dest.len());
         to.dev = new;
     } else if new > dest.len() {
-        return;
+        return None;
     }
     let dest_unloaded = matches!(dest_live, LiveList::None);
-    let Some((descs, mut live)) = list_mut(app, strip, source) else {
-        return;
-    };
+    let (descs, mut live) = list_mut(app, strip, source)?;
     // Never discard an instance if only one of the lists has a valid live mirror.
     if dest_unloaded != matches!(live, LiveList::None) {
-        return;
+        return None;
     }
     if source == target {
         new -= usize::from(old < new);
         if new == old {
-            return;
+            return None;
         }
         move_item(descs, old, new);
         live.move_item(old, new);
@@ -1021,9 +1107,7 @@ fn move_dev_to(app: &mut App, from: DevLoc, mut to: DevLoc) {
         } else if target.is_none() {
             top_devs_moved(app, strip, |j| Some(j + usize::from(j >= new)));
         }
-        let Some((dest, mut dest_live)) = list_mut(app, strip, split(to).0) else {
-            return;
-        };
+        let (dest, mut dest_live) = list_mut(app, strip, split(to).0)?;
         dest.insert(new, desc);
         dest_live.insert(new, instance);
     }
@@ -1050,6 +1134,7 @@ fn move_dev_to(app: &mut App, from: DevLoc, mut to: DevLoc) {
     }
     app.devsel = Some(to);
     app.touch_structure();
+    Some(to)
 }
 
 fn list_active(ch: &Channel, chain: Option<(usize, usize)>) -> bool {
@@ -1066,79 +1151,68 @@ fn list_active(ch: &Channel, chain: Option<(usize, usize)>) -> bool {
             .is_some_and(|c| c.active)
 }
 
-fn duplicate_dev(app: &mut App, loc: DevLoc) {
-    let (sr, block) = rate(app);
+/// Duplicate of the block at `loc` (select-edits 2.2): current plugin states are read, the
+/// copies go right after the block in the same list and become the selection. A copy that
+/// cannot be instantiated is kept (as a missing device) and named in the status bar, as
+/// Duplicate does for strips.
+fn duplicate_block(app: &mut App, loc: DevLoc) {
+    let Some(b) = app.block_at(loc) else { return };
     if let Some(ch) = app.chans.get_mut(loc.strip)
         && live_aligned(ch)
     {
         device::sync_states(&mut ch.s.plugins, &ch.live);
     }
-    let Some(desc) = desc_at(app, loc).cloned() else { return };
-    let mut errs = Vec::new();
-    let (chain, i) = split(loc);
-    let active = list_active(&app.chans[loc.strip], chain);
-    let plugins = std::slice::from_ref(&desc);
-    let live = device::load_chain_active(plugins, active, sr, block, &mut errs);
-    let mut failed = Vec::new();
-    super::app::record_failures(plugins, &live, active, &mut app.missing_plugins, &mut failed);
-    let Some((descs, mut ll)) = list_mut(app, loc.strip, chain) else {
+    let Some(copies) = b.devices(app).map(<[PluginDesc]>::to_vec) else {
         return;
     };
-    if chain.is_some() && desc.is_rack() {
-        return;
-    }
-    descs.insert(i + 1, desc);
-    if let Some(l) = live.into_iter().next() {
-        ll.insert(i + 1, l);
-    }
-    if chain.is_none() {
-        top_devs_moved(app, loc.strip, |j| Some(if j > i { j + 1 } else { j }));
-        shift_rack_devsel(app, loc.strip, |j| Some(if j > i { j + 1 } else { j }));
-    }
-    close_browser_after_dev_edit(app, loc.strip, chain, None);
-    if let Some(j) = devsel_in(app, loc.strip, chain)
-        && j > i
-    {
-        set_devsel_index(app, j + 1);
-    }
-    // A choice: a copy that cannot be instantiated is kept (as a missing device) and named
-    // in the status bar, as Duplicate does for strips.
-    if !failed.is_empty() {
-        app.status = format!("Could not load: {}", failed.join(", "));
-    }
-    app.touch_structure();
+    clipboard::paste_devices(app, b.first.at(b.end()), copies);
 }
 
-fn group_into_rack(app: &mut App, loc: DevLoc) {
+pub(super) const ALREADY_IN_RACK: &str = "Already in a rack";
+pub(super) const NO_NESTED_RACK: &str = "A rack can't go inside another rack. Select only plugins to group them.";
+
+/// Group into Rack (Ctrl+G) of the block at `loc` (select-edits 2.2): a new "Audio Effect
+/// Rack" with one "Chain 1" takes the block's place, the running instances move into it
+/// without a reload, and the rack becomes the selection.
+fn group_block(app: &mut App, loc: DevLoc) {
     if loc.chain.is_some() {
+        if dev_exists(app, loc) {
+            app.status = ALREADY_IN_RACK.into();
+        }
         return;
     }
+    let Some(b) = app.block_at(loc) else { return };
+    if b.has_rack(app) {
+        app.status = NO_NESTED_RACK.into();
+        return;
+    }
+    let (s, e) = (b.first.index(), b.end());
     let Some(ch) = app.chans.get_mut(loc.strip) else { return };
     let aligned = live_aligned(ch);
-    let Some(d) = ch.s.plugins.get_mut(loc.dev) else { return };
-    if d.is_rack() {
-        return;
-    }
     let mut rack = PluginDesc::rack();
-    let dev = std::mem::replace(d, PluginDesc::builtin("", ""));
     if let Some(cs) = rack.chains.as_mut() {
-        cs[0].plugins.push(dev);
+        cs[0].plugins = ch.s.plugins.drain(s..e).collect();
     }
-    *d = rack;
+    ch.s.plugins.insert(s, rack);
     if aligned {
-        let old = std::mem::replace(&mut ch.live[loc.dev], Live::Missing(String::new()));
-        let inner = if let Live::Dev(dv) = old { Some(dv) } else { None };
-        ch.live[loc.dev] = Live::Rack(vec![vec![inner]]);
+        let inner = ch
+            .live
+            .drain(s..e)
+            .map(|l| if let Live::Dev(d) = l { Some(d) } else { None })
+            .collect();
+        ch.live.insert(s, Live::Rack(vec![inner]));
     }
-    // The device is now inside the rack, where it cannot be a `DevOn` target.
-    top_devs_moved(app, loc.strip, |j| (j != loc.dev).then_some(j));
-    // The selected device keeps its selection inside the new rack (a choice).
-    if app.devsel == Some(loc) {
-        app.devsel = Some(DevLoc {
-            chain: Some((0, 0)),
-            ..loc
-        });
-    }
+    // The grouped devices are inside the rack now, where they cannot be `DevOn` targets.
+    top_devs_moved(app, loc.strip, |j| match j {
+        j if j < s => Some(j),
+        j if j < e => None,
+        j => Some(j + 1 - (e - s)),
+    });
+    close_browser_after_dev_edit(app, loc.strip, None, None);
+    app.select_block(Block {
+        first: loc.at(s),
+        count: 1,
+    });
     app.touch_structure();
 }
 

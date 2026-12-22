@@ -132,7 +132,11 @@ pub enum Cmd {
     CopyDev(DevLoc),
     PasteDev(DevLoc),
     Cut,
+    /// The tile's "x": this device alone.
     DeleteDev(DevLoc),
+    /// The context menu's Delete: the selected range when the device lies in it.
+    DeleteBlock(DevLoc),
+    /// Move, Duplicate and Group act on the selected range when the device lies in it.
     MoveDev(DevLoc, i32),
     DuplicateDev(DevLoc),
     GroupIntoRack(DevLoc),

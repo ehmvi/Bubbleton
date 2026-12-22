@@ -33,6 +33,9 @@ What changed in each version of Bubbleton. The format follows
 - Copy, Cut and Paste devices or tracks with Ctrl+C, Ctrl+X and Ctrl+V, from the Edit menu,
   or from the device and track right-click menus. Pasted tracks keep their group members and
   get send levels for every Return; pasted devices land after the selected ones.
+- Select several devices: Shift+click selects a range, Ctrl+click (Cmd+click on macOS) adds or
+  removes single devices. Delete removes them all. Move, Duplicate, Copy and drag act on the
+  range, and Ctrl+G groups it into one rack.
 
 ### Changed
 

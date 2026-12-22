@@ -179,7 +179,7 @@ pub(super) fn duplicate_selected(app: &mut App) {
     report(app, failed);
 }
 
-fn paste_devices(app: &mut App, at: DevLoc, mut plugins: Vec<PluginDesc>) {
+pub(super) fn paste_devices(app: &mut App, at: DevLoc, mut plugins: Vec<PluginDesc>) {
     let (chain, i) = split(at);
     if plugins.is_empty()
         || at.list(app).is_none_or(|list| i > list.len())

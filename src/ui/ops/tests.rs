@@ -942,7 +942,8 @@ fn device_duplicate_inserts_after() {
     // The copy got the synced state.
     assert_eq!(dev_of(&app, 1).imp.params()[0].get(), -6.0);
     assert_eq!(app.chans[0].s.plugins[0].state, app.chans[0].s.plugins[1].state);
-    assert_eq!(app.devsel, Some(top(0, 0)));
+    // The copy becomes the selection (select-edits 2.2).
+    assert_eq!(app.devsel, Some(top(0, 1)));
     assert_eq!(app.chans.len(), 6);
 }
 
@@ -963,29 +964,25 @@ fn group_into_rack_in_place() {
         Live::Rack(lc) => assert!(Arc::ptr_eq(lc[0][0].as_ref().unwrap(), &lim)),
         _ => panic!("not a rack"),
     }
-    assert_eq!(
-        app.devsel,
-        Some(DevLoc {
-            strip: 0,
-            dev: 1,
-            chain: Some((0, 0))
-        })
-    );
-    // A rack, or a device inside a chain, is not grouped again; Ctrl+G with a chain device
-    // selected groups strips.
+    // The new rack becomes the selection (select-edits 2.2).
+    assert_eq!(app.devsel, Some(top(0, 1)));
+    // A rack, or a device inside a chain, is not grouped again, each with its message; Ctrl+G
+    // with a chain device selected does not group strips.
     exec(&mut app, Cmd::GroupIntoRack(top(0, 1)));
-    exec(
-        &mut app,
-        Cmd::GroupIntoRack(DevLoc {
-            strip: 0,
-            dev: 1,
-            chain: Some((0, 0)),
-        }),
-    );
+    assert_eq!(app.status, NO_NESTED_RACK);
+    app.status.clear();
+    exec(&mut app, Cmd::GroupIntoRack(inside(1, 0, 0)));
+    assert_eq!(app.status, ALREADY_IN_RACK);
     assert_eq!(
         app.chans[0].s.plugins[1].chains.as_ref().unwrap()[0].plugins[0].name,
         "Limiter"
     );
+    app.status.clear();
+    app.devsel = Some(inside(1, 0, 0));
+    act(&mut app, Action::Group);
+    assert_eq!(app.status, ALREADY_IN_RACK);
+    assert_eq!(app.chans[0].s.kind, Kind::Track);
+    app.devsel = None;
     act(&mut app, Action::Group);
     assert_eq!(app.chans[0].s.kind, Kind::Group);
 }
@@ -1408,34 +1405,14 @@ fn selection_inside_a_rack_follows_top_level_edits() {
     );
     assert_eq!(app.devsel, Some(sel(0)));
     assert_eq!(name(&app), "in2");
-    exec(
-        &mut app,
-        Cmd::DuplicateDev(DevLoc {
-            strip: 0,
-            dev: 1,
-            chain: None,
-        }),
+    // A copy of a rack goes after it and becomes the selection (select-edits 2.2).
+    exec(&mut app, Cmd::DuplicateDev(top(0, 0)));
+    assert_eq!(app.devsel, Some(top(0, 1)));
+    assert_eq!(
+        app.chans[0].s.plugins[1].chains.as_ref().unwrap()[0].plugins[0].name,
+        "in2"
     );
-    assert_eq!(name(&app), "in2");
-    // A copy of the rack goes after it; the selection stays on the original.
-    exec(
-        &mut app,
-        Cmd::DuplicateDev(DevLoc {
-            strip: 0,
-            dev: 0,
-            chain: None,
-        }),
-    );
-    assert_eq!(app.devsel, Some(sel(0)));
-    exec(
-        &mut app,
-        Cmd::DuplicateDev(DevLoc {
-            strip: 0,
-            dev: 2,
-            chain: None,
-        }),
-    );
-    assert_eq!(app.devsel, Some(sel(0)));
+    app.devsel = Some(sel(0));
     // Deleting the rack itself drops the selection.
     exec(
         &mut app,
@@ -2202,4 +2179,335 @@ fn repeated_strip_paste_gets_fresh_ids_devices_and_group_membership() {
     assert_eq!(names(&n)[..6], ["G", "N", "x", "y", "N", "x"]);
     assert_eq!(parents(&n)[4..6], [1, 8]);
     assert_eq!((n.cur, n.sel.as_slice()), (4, &[4][..]));
+}
+
+#[test]
+fn range_moves_one_place_and_stays_selected() {
+    let mut a = plugins(&["A", "B", "C", "D", "E"]);
+    let b = dev_of(&a, 1);
+    range(&mut a, top(0, 1), top(0, 2));
+    exec(&mut a, Cmd::ToggleSelection(top(0, 4)));
+    round_trip(&mut a, |a| {
+        act_p(a, Action::Move, 1);
+        assert_eq!(
+            a.selection(),
+            Some(Block {
+                first: top(0, 2),
+                count: 2
+            })
+        );
+        assert!(!a.selected(top(0, 4)), "Move clears the Ctrl set");
+    });
+    assert_eq!(dev_names(&a), ["A", "D", "B", "C", "E"]);
+    range(&mut a, top(0, 2), top(0, 3));
+    assert!(Arc::ptr_eq(&b, &dev_of(&a, 2)));
+    exec(&mut a, Cmd::MoveDev(top(0, 3), -1));
+    exec(&mut a, Cmd::MoveDev(top(0, 2), -1));
+    assert_eq!(dev_names(&a), ["B", "C", "A", "D", "E"]);
+    assert_eq!(
+        a.selection(),
+        Some(Block {
+            first: top(0, 0),
+            count: 2
+        })
+    );
+    // At an end nothing happens; a device outside the range moves alone.
+    act_p(&mut a, Action::Move, -1);
+    assert_eq!(dev_names(&a), ["B", "C", "A", "D", "E"]);
+    exec(&mut a, Cmd::MoveDev(top(0, 4), -1));
+    assert_eq!(dev_names(&a), ["B", "C", "A", "E", "D"]);
+    assert_eq!(
+        a.selection(),
+        Some(Block {
+            first: top(0, 0),
+            count: 2
+        })
+    );
+}
+
+fn act_p(app: &mut App, a: Action, p: i32) {
+    exec(app, Cmd::Action(a, p));
+}
+
+#[test]
+fn range_duplicate_selects_the_copies() {
+    let mut a = plugins(&["A", "B", "C", "D"]);
+    dev_of(&a, 2).imp.params()[0].set(-5.);
+    range(&mut a, top(0, 1), top(0, 2));
+    round_trip(&mut a, |a| {
+        act(a, Action::Duplicate);
+        assert_eq!(a.devsel, Some(top(0, 4)));
+        assert_eq!(
+            a.selection(),
+            Some(Block {
+                first: top(0, 3),
+                count: 2
+            })
+        );
+    });
+    assert_eq!(dev_names(&a), ["A", "B", "C", "B", "C", "D"]);
+    assert_eq!(dev_of(&a, 4).imp.params()[0].get(), -5.);
+    assert!(!Arc::ptr_eq(&dev_of(&a, 2), &dev_of(&a, 4)));
+    let uids: std::collections::HashSet<_> = a.chans[0].s.plugins.iter().map(|p| p.uid).collect();
+    assert_eq!(uids.len(), 6);
+}
+
+#[test]
+fn range_groups_into_one_rack_and_refuses_racks() {
+    let mut a = plugins(&["A", "B", "C", "D"]);
+    let c = dev_of(&a, 2);
+    a.sess.maps = vec![map_to(Target::DevOn(1, 1), 1), map_to(Target::DevOn(1, 3), 2)];
+    range(&mut a, top(0, 1), top(0, 2));
+    round_trip(&mut a, |a| {
+        act(a, Action::Group);
+        assert_eq!(
+            a.selection(),
+            Some(Block {
+                first: top(0, 1),
+                count: 1
+            })
+        );
+    });
+    assert_eq!(dev_names(&a), ["A", "Audio Effect Rack", "D"]);
+    let chain = &a.chans[0].s.plugins[1].chains.as_ref().unwrap()[0];
+    assert_eq!((chain.name.as_str(), chain.vol, chain.active), ("Chain 1", 0.0, true));
+    assert_eq!(
+        chain.plugins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        ["B", "C"]
+    );
+    match &a.chans[0].live[1] {
+        Live::Rack(lc) => assert!(Arc::ptr_eq(lc[0][1].as_ref().unwrap(), &c)),
+        _ => panic!("not a rack"),
+    }
+    assert_eq!(
+        a.selection(),
+        Some(Block {
+            first: top(0, 1),
+            count: 1
+        })
+    );
+    // The map of a grouped device goes, the one of D follows it.
+    assert_eq!(a.sess.maps.len(), 1);
+    assert_eq!(a.sess.maps[0].target, Target::DevOn(1, 2));
+    // A range that holds a rack is refused, from the keyboard and from the context menu.
+    range(&mut a, top(0, 0), top(0, 1));
+    let before = dev_names(&a).join(",");
+    act(&mut a, Action::Group);
+    assert_eq!(a.status, NO_NESTED_RACK);
+    exec(&mut a, Cmd::GroupIntoRack(top(0, 0)));
+    assert_eq!(dev_names(&a).join(","), before);
+    // The context menu on a device outside the range groups that device alone.
+    exec(&mut a, Cmd::GroupIntoRack(top(0, 2)));
+    assert_eq!(dev_names(&a), ["A", "Audio Effect Rack", "Audio Effect Rack"]);
+}
+
+#[test]
+fn context_delete_takes_the_range_and_x_one_device() {
+    let mut a = plugins(&["A", "B", "C", "D", "E"]);
+    range(&mut a, top(0, 1), top(0, 2));
+    exec(&mut a, Cmd::ToggleSelection(top(0, 4)));
+    round_trip(&mut a, |a| exec(a, Cmd::DeleteBlock(top(0, 2))));
+    assert_eq!(dev_names(&a), ["A", "D", "E"], "the Ctrl set is only for Del");
+    assert_eq!(a.devsel, None);
+    range(&mut a, top(0, 1), top(0, 2));
+    exec(&mut a, Cmd::DeleteBlock(top(0, 0)));
+    assert_eq!(dev_names(&a), ["D", "E"]);
+    exec(&mut a, Cmd::DeleteDev(top(0, 1)));
+    assert_eq!(dev_names(&a), ["D"]);
+}
+
+#[test]
+fn ctrl_set_follows_its_devices_through_index_shifts() {
+    let mut a = plugins(&["A", "B", "C"]);
+    exec(&mut a, Cmd::SelectDev(top(0, 0)));
+    exec(&mut a, Cmd::ToggleSelection(top(0, 2)));
+    exec(
+        &mut a,
+        Cmd::InsertDev(
+            BrowserTarget { strip: 0, chain: None },
+            PluginDesc::builtin(BUILTIN_UTILITY, "New"),
+        ),
+    );
+    exec(&mut a, Cmd::DeleteDev(top(0, 1)));
+    assert_eq!(dev_names(&a), ["A", "C", "New"]);
+    assert!(a.selected(top(0, 1)) && !a.selected(top(0, 2)));
+    act(&mut a, Action::Delete);
+    assert_eq!(dev_names(&a), ["New"]);
+}
+
+#[test]
+fn dragging_a_range_moves_it_in_order_into_and_out_of_racks() {
+    let mut a = plugins(&["A", "B", "C", "D", "E"]);
+    range(&mut a, top(0, 1), top(0, 2));
+    // Gaps inside the range or at its ends change nothing.
+    for gap in 1..=3 {
+        exec(
+            &mut a,
+            Cmd::MoveDevTo {
+                from: top(0, 1),
+                to: top(0, gap),
+            },
+        );
+    }
+    assert_eq!(dev_names(&a), ["A", "B", "C", "D", "E"]);
+    round_trip(&mut a, |a| {
+        exec(
+            a,
+            Cmd::MoveDevTo {
+                from: top(0, 2),
+                to: top(0, 5),
+            },
+        );
+        assert_eq!(
+            a.selection(),
+            Some(Block {
+                first: top(0, 3),
+                count: 2
+            })
+        );
+    });
+    assert_eq!(dev_names(&a), ["A", "D", "E", "B", "C"]);
+    range(&mut a, top(0, 3), top(0, 4));
+    exec(
+        &mut a,
+        Cmd::MoveDevTo {
+            from: top(0, 3),
+            to: top(0, 0),
+        },
+    );
+    assert_eq!(dev_names(&a), ["B", "C", "A", "D", "E"]);
+    assert_eq!(
+        a.selection(),
+        Some(Block {
+            first: top(0, 0),
+            count: 2
+        })
+    );
+
+    // Into the chain of a rack, after its device.
+    exec(&mut a, Cmd::GroupIntoRack(top(0, 4)));
+    range(&mut a, top(0, 0), top(0, 1));
+    let b = dev_of(&a, 0);
+    round_trip(&mut a, |a| {
+        exec(
+            a,
+            Cmd::MoveDevTo {
+                from: top(0, 0),
+                to: inside(4, 0, 1),
+            },
+        );
+        assert_eq!(
+            a.selection(),
+            Some(Block {
+                first: inside(2, 0, 1),
+                count: 2
+            })
+        );
+    });
+    assert_eq!(dev_names(&a), ["A", "D", "Audio Effect Rack"]);
+    let chain = |a: &App| -> Vec<String> {
+        a.chans[0].s.plugins[2].chains.as_ref().unwrap()[0]
+            .plugins
+            .iter()
+            .map(|p| p.name.clone())
+            .collect()
+    };
+    assert_eq!(chain(&a), ["E", "B", "C"]);
+    assert!(Arc::ptr_eq(&b, &live_dev(&a, inside(2, 0, 1)).unwrap()));
+    range(&mut a, inside(2, 0, 1), inside(2, 0, 2));
+
+    // Out to the top level again; when the last device leaves, the rack goes.
+    exec(
+        &mut a,
+        Cmd::MoveDevTo {
+            from: inside(2, 0, 2),
+            to: top(0, 0),
+        },
+    );
+    assert_eq!(dev_names(&a), ["B", "C", "A", "D", "Audio Effect Rack"]);
+    assert_eq!(chain_at(&a, 4), ["E"]);
+    range(&mut a, top(0, 0), top(0, 1));
+    exec(&mut a, Cmd::ToggleSelection(top(0, 3)));
+    exec(&mut a, Cmd::SelectDev(inside(4, 0, 0)));
+    exec(
+        &mut a,
+        Cmd::MoveDevTo {
+            from: inside(4, 0, 0),
+            to: top(0, 0),
+        },
+    );
+    assert_eq!(dev_names(&a), ["E", "B", "C", "A", "D"]);
+    assert_eq!(
+        a.selection(),
+        Some(Block {
+            first: top(0, 0),
+            count: 1
+        })
+    );
+
+    // A range with a rack never enters a chain; nothing moves.
+    exec(&mut a, Cmd::GroupIntoRack(top(0, 4)));
+    range(&mut a, top(0, 3), top(0, 4));
+    exec(
+        &mut a,
+        Cmd::MoveDevTo {
+            from: top(0, 3),
+            to: inside(4, 0, 0),
+        },
+    );
+    assert_eq!(dev_names(&a), ["E", "B", "C", "A", "Audio Effect Rack"]);
+}
+
+fn chain_at(a: &App, rack: usize) -> Vec<String> {
+    a.chans[0].s.plugins[rack].chains.as_ref().unwrap()[0]
+        .plugins
+        .iter()
+        .map(|p| p.name.clone())
+        .collect()
+}
+
+#[test]
+fn range_edits_with_stale_or_empty_locations_do_nothing() {
+    let mut a = abc();
+    let far = DevLoc {
+        strip: 99,
+        dev: 3,
+        chain: Some((2, 7)),
+    };
+    for cmd in [
+        Cmd::DeleteBlock(top(0, 0)),
+        Cmd::MoveDev(top(0, 0), 1),
+        Cmd::DuplicateDev(top(0, 0)),
+        Cmd::GroupIntoRack(top(0, 0)),
+        Cmd::MoveDevTo {
+            from: top(0, 0),
+            to: top(0, 1),
+        },
+        Cmd::DeleteBlock(far),
+        Cmd::MoveDev(far, -1),
+        Cmd::DuplicateDev(far),
+        Cmd::GroupIntoRack(far),
+        Cmd::MoveDevTo { from: far, to: far },
+        Cmd::ExtendDev(far),
+        Cmd::ToggleSelection(far),
+        Cmd::CopyDev(far),
+        Cmd::PasteDev(far),
+        Cmd::Cut,
+    ] {
+        exec(&mut a, cmd);
+    }
+    // A focus left on a device that no longer exists resolves to no range.
+    for action in [
+        Action::Move,
+        Action::Duplicate,
+        Action::Group,
+        Action::Delete,
+        Action::Copy,
+    ] {
+        a.devsel = Some(top(0, 4));
+        act(&mut a, action);
+    }
+    assert_eq!(a.chans.len(), 6);
+    assert!(a.chans.iter().all(|ch| ch.s.plugins.is_empty()));
+    assert!(a.status.is_empty());
 }

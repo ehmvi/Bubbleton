@@ -1,10 +1,15 @@
-//! A selection never crosses the boundary of a strip, rack or chain.
-use super::{App, DevLoc, PluginDesc, dev_exists, split};
+//! Device selection of the panel: a focus, a Shift range in the focus's list and a set of
+//! Ctrl-toggled devices (select-edits 2.1). A selection never crosses the boundary of a
+//! strip, rack or chain.
+use super::{App, DevLoc, PluginDesc, desc_at, dev_exists, split};
 
 #[derive(Default)]
 pub(in crate::ui) struct Selection {
+    /// The range record: the focus it belongs to and the index of its far end.
     anchor: Option<(DevLoc, usize)>,
-    pub(super) extras: Vec<DevLoc>,
+    /// Ctrl-toggled devices, by device uid: an edit that shifts indices can never make the set
+    /// name another device.
+    pub(super) extras: Vec<u64>,
 }
 
 impl DevLoc {
@@ -52,9 +57,14 @@ impl Block {
     pub(in crate::ui) fn devices(self, app: &App) -> Option<&[PluginDesc]> {
         self.first.list(app)?.get(self.first.index()..self.end())
     }
+
+    pub(in crate::ui) fn has_rack(self, app: &App) -> bool {
+        self.devices(app).is_some_and(|d| d.iter().any(PluginDesc::is_rack))
+    }
 }
 
 impl App {
+    /// The resolved range: the focus and the range end in its list, clipped to the list.
     pub(in crate::ui) fn selection(&self) -> Option<Block> {
         let focus = self.devsel?;
         let i = focus.index();
@@ -74,6 +84,8 @@ impl App {
         })
     }
 
+    /// The block an edit aimed at `loc` works on (select-edits 2.2): the range when `loc`
+    /// lies inside it, else `loc` alone.
     pub(in crate::ui) fn block_at(&self, loc: DevLoc) -> Option<Block> {
         if let Some(b) = self.selection().filter(|b| b.contains(loc)) {
             return Some(b);
@@ -81,11 +93,26 @@ impl App {
         dev_exists(self, loc).then_some(Block { first: loc, count: 1 })
     }
 
-    pub(in crate::ui) fn selected(&self, loc: DevLoc) -> bool {
-        self.selection()
-            .is_some_and(|b| b.contains(loc) || (b.first.same_list(loc) && self.dev_ui.selection.extras.contains(&loc)))
+    /// Indices in the focus's list of the Ctrl-toggled devices that still exist there.
+    pub(super) fn extra_indices(&self) -> Vec<usize> {
+        let Some(focus) = self.devsel else { return Vec::new() };
+        let extras = &self.dev_ui.selection.extras;
+        focus.list(self).map_or_else(Vec::new, |list| {
+            (0..list.len()).filter(|&i| extras.contains(&list[i].uid)).collect()
+        })
     }
 
+    /// Drawn as selected: inside the range, or Ctrl-toggled in the focus's list.
+    pub(in crate::ui) fn selected(&self, loc: DevLoc) -> bool {
+        self.selection().is_some_and(|b| {
+            b.contains(loc)
+                || (b.first.same_list(loc)
+                    && desc_at(self, loc).is_some_and(|d| self.dev_ui.selection.extras.contains(&d.uid)))
+        })
+    }
+
+    /// Selects block `b` with the focus on its last device and the range end on its first,
+    /// and shows the chain it sits in.
     pub(in crate::ui) fn select_block(&mut self, b: Block) {
         let focus = b.first.at(b.end() - 1);
         self.devsel = Some(focus);
@@ -100,20 +127,29 @@ impl App {
         }
     }
 
+    /// A click on a device title: plain, with Shift (extend the range from its anchor) or
+    /// with Ctrl/Cmd (toggle in the set). Shift wins over Ctrl.
     pub(super) fn select_device(&mut self, loc: DevLoc, shift: bool, command: bool) {
         if !dev_exists(self, loc) {
             return;
         }
         let old = self.devsel.filter(|&d| d.same_list(loc) && dev_exists(self, d));
-        let sel = &mut self.dev_ui.selection;
         if !shift && command && old.is_some_and(|d| d != loc) {
-            if let Some(i) = sel.extras.iter().position(|&d| d == loc) {
-                sel.extras.remove(i);
-            } else {
-                sel.extras.push(loc);
+            // A device inserted since the last checkpoint may still have no uid.
+            self.identify_devices();
+            let Some(uid) = desc_at(self, loc).map(|d| d.uid) else {
+                return;
+            };
+            let extras = &mut self.dev_ui.selection.extras;
+            match extras.iter().position(|&u| u == uid) {
+                Some(i) => {
+                    extras.remove(i);
+                }
+                None => extras.push(uid),
             }
             return;
         }
+        let sel = &mut self.dev_ui.selection;
         sel.extras.clear();
         sel.anchor = if shift {
             old.map(|d| {
