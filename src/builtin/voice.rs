@@ -107,6 +107,11 @@ impl VoiceCleaner {
         (!p.bands.is_empty()).then(|| p.tones.iter().map(|t| t.freq_hz).collect())
     }
 
+    /// Bands in the saved profile, 0 when no room is learned.
+    pub fn profile_bands(&self) -> usize {
+        self.profile.lock().bands.len()
+    }
+
     /// Resume minimum-statistics tracking.
     pub fn forget_noise(&self) {
         self.set_profile(Profile::default());
