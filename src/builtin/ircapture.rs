@@ -453,6 +453,30 @@ mod tests {
     }
 
     #[test]
+    fn arming_capture_wakes_an_idle_strip_even_with_silent_output() {
+        use crate::device::Live;
+        use crate::model::{BUILTIN_IRCAPTURE, PluginDesc};
+        let _g = SERIAL.lock();
+        reset();
+        let mut app = crate::ui::App::blank(crate::model::Session::default());
+        let desc = PluginDesc::builtin(BUILTIN_IRCAPTURE, "IR Capture");
+        let source = app.load_device(&desc).unwrap();
+        let sink = app.load_device(&desc).unwrap();
+        app.chans[0].s.plugins = vec![desc.clone(), desc];
+        app.chans[0].live = vec![Live::Dev(source.clone()), Live::Dev(sink)];
+        app.rebuild_engine();
+        let parked = &app.chans[0].meter.parked;
+        let mut engine = app.engine.engine.lock();
+        engine.process(&[], &mut [], 1_440_000, &[]);
+        assert!(parked.load(Ordering::Relaxed));
+        source.imp.as_any().downcast_ref::<IrCapture>().unwrap().start_capture();
+        engine.process(&[], &mut [], 128, &[]);
+        assert!(!parked.load(Ordering::Relaxed));
+        assert_eq!(STATE.load(Ordering::Acquire), CAPTURING);
+        reset();
+    }
+
+    #[test]
     fn two_devices_capture() {
         let _g = SERIAL.lock();
         reset();

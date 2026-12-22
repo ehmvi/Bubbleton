@@ -171,9 +171,9 @@ with a dummy mixer. Three groups of Linux tests are optional:
   data is under `fixtures/` (see `fixtures/README.md`).
 - Tests marked `#[ignore]` in the library need a display: run them under a private X server
   (`Xvfb`), never on a desktop you are using.
-- `tests/audio_server.rs` (all `#[ignore]`) measures the signal path on a private PipeWire
-  server started by `tools/private-pipewire.sh`; the top of that file has the commands. The
-  tests refuse to run against any other server.
+- The ignored tests in `tests/audio_server.rs` measure the signal path on a private PipeWire
+  server started by `tools/private-pipewire.sh`. The top of that file has the commands. The
+  tests refuse to run against any other server. The parking allocation test runs offline.
 
 `tools/run-isolated.sh` starts the built program on a private X server with a private home
 folder and no audio, and runs a script of mouse and keyboard actions against it.
