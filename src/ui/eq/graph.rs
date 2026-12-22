@@ -73,12 +73,16 @@ impl Axes {
                 col(t.dim),
             );
         }
+        // Nyquist is a dashed line: a shade above it covered the dB labels' strip with a colour
+        // of its own, which stood out in light themes. The strip keeps the graph's background.
         if sr < 60000. {
-            p.rect_filled(
-                Rect::from_min_max(pos2(self.x(sr / 2.), r.top()), r.max),
-                0.,
-                col_a(t.win_bg, 153),
-            );
+            let x = self.x(sr / 2.);
+            p.extend(Shape::dashed_line(
+                &[pos2(x, r.top()), pos2(x, r.bottom())],
+                Stroke::new(1., col_a(t.dim, 128)),
+                4.,
+                4.,
+            ));
         }
         let range = self.range as i32;
         let step = match range {

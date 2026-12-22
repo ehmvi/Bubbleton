@@ -781,3 +781,39 @@ fn band_bar_and_band_box_are_opaque() {
         assert_eq!(fill.a(), 255, "{area:?}: {fill:?}");
     }
 }
+
+#[test]
+fn db_labels_sit_on_the_graph_background() {
+    // At 48 kHz the graph runs past Nyquist, under the dB labels.
+    let mut rig = Rig::new(every_kind());
+    let (_, out) = rig.frame_out(0.016, vec![]);
+    let graph = axes().rect;
+    let start = out
+        .shapes
+        .iter()
+        .position(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.rect == graph))
+        .expect("graph background");
+    let labels: Vec<Pos2> = out.shapes[start..]
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Text(t)
+                if t.galley.job.text.len() > 1
+                    && t.galley.job.text.starts_with(['+', '-'])
+                    && t.galley.job.text[1..].chars().all(|c| c.is_ascii_digit()) =>
+            {
+                Some(t.pos + t.galley.rect.center().to_vec2())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(labels.len() >= 5, "{labels:?}");
+    for c in &out.shapes[start + 1..] {
+        if let egui::Shape::Rect(r) = &c.shape
+            && r.fill.a() > 0
+        {
+            for &l in &labels {
+                assert!(!r.rect.contains(l), "a fill {:?} covers the dB label at {l:?}", r.rect);
+            }
+        }
+    }
+}
