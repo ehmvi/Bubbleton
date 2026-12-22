@@ -207,20 +207,29 @@ impl Filter {
                 fit(p, num, w, self.shape == Shape::AllPass)
             })
             .collect();
-        if matched && self.shape == Shape::Bell {
-            // The broad upper skirt can reach the first image. Restore the
-            // analog magnitude at Nyquist and 80% of Nyquist with a shelf.
-            let ratio =
-                |x: f64| h.magnitude(x * sr / 2.) / sections.iter().map(|b| b.magnitude(x * PI)).product::<f64>();
-            let g = ratio(1.);
-            let v = ratio(0.8).powi(2);
-            let t = ((v - 1.) / (g * g - v)).sqrt() / (0.4 * PI).tan();
-            if (1e-6..1e6).contains(&t) && (g - 1.).abs() > 1e-6 {
-                sections.push(Biquad {
-                    a: [(1. - t) / (1. + t), 0.],
-                    b: [(1. + g * t) / (1. + t), (1. - g * t) / (1. + t), 0.],
-                });
+        if self.shape == Shape::Bell && self.slope >= 24. {
+            // Always add the section, unity when unused: a gliding band must
+            // keep its section count, or its filter state would be reset.
+            let mut shelf = Biquad {
+                a: [0., 0.],
+                b: [1., 0., 0.],
+            };
+            if matched {
+                // The broad upper skirt can reach the first image. Restore the
+                // analog magnitude at Nyquist and 80% of Nyquist with a shelf.
+                let ratio =
+                    |x: f64| h.magnitude(x * sr / 2.) / sections.iter().map(|b| b.magnitude(x * PI)).product::<f64>();
+                let g = ratio(1.);
+                let v = ratio(0.8).powi(2);
+                let t = ((v - 1.) / (g * g - v)).sqrt() / (0.4 * PI).tan();
+                if (1e-6..1e6).contains(&t) && (g - 1.).abs() > 1e-6 {
+                    shelf = Biquad {
+                        a: [(1. - t) / (1. + t), 0.],
+                        b: [(1. + g * t) / (1. + t), (1. - g * t) / (1. + t), 0.],
+                    };
+                }
             }
+            sections.push(shelf);
         }
         sections
     }
@@ -417,6 +426,30 @@ mod tests {
         };
         for hz in [8700., 9500., 10000., 10500.] {
             assert!((20. * (digital(resonant, 44100., hz) / resonant.prototype().magnitude(hz)).log10()).abs() < 1.);
+        }
+    }
+
+    #[test]
+    fn gliding_steep_bell_keeps_its_section_count() {
+        // A change of count resets the cascade state mid-glide (runtime.rs).
+        for slope in [24., 48., 96.] {
+            let count = |hz, gain| {
+                Filter {
+                    shape: Shape::Bell,
+                    slope,
+                    hz,
+                    gain,
+                    q: 1.,
+                }
+                .design(48000.)
+                .len()
+            };
+            let first = count(1000., -12.);
+            for hz in [1000., 8000., 16000., 23000.] {
+                for gain in [-12., -0.0001, 0., 0.0001, 6., 18.] {
+                    assert_eq!(count(hz, gain), first, "{slope} dB/oct, {hz} Hz, {gain} dB");
+                }
+            }
         }
     }
 
