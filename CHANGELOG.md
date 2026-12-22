@@ -103,6 +103,8 @@ What changed in each version of Bubbleton. The format follows
   deleted or a plugin is dropped into it, so Delete and Copy never take a device you did not select.
 - Undo and Redo keep the chain each rack shows, and show the chain of the selected device,
   instead of turning every rack back to its first chain.
+- A rack added from the browser is selected alone, so Delete no longer takes the devices that
+  were Ctrl-selected before it along with it.
 
 - Send letters now sit beside the knobs in the expanded mixer so the arcs stay clear of the labels.
 - A NaN or infinite sample from a plugin no longer becomes full-scale DC in the Limiter, and

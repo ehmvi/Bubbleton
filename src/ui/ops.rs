@@ -1298,11 +1298,13 @@ fn insert_devices(app: &mut App, t: BrowserTarget, gap: Option<usize>, devices: 
             continue;
         };
         if desc.is_rack() {
+            // The new rack is the whole selection, as after every other insertion.
             app.devsel = Some(DevLoc {
                 strip: t.strip,
                 dev: at,
                 chain: None,
             });
+            app.dev_ui.selection = Default::default();
         }
         let Some((descs, mut ll)) = list_mut(app, t.strip, chain) else {
             break;

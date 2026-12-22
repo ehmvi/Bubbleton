@@ -1867,6 +1867,21 @@ fn undo_shows_the_chain_of_the_selected_device() {
     );
 }
 
+#[test]
+fn a_rack_from_the_browser_is_the_whole_selection() {
+    let mut a = plugins(&["A", "B", "C"]);
+    exec(&mut a, Cmd::SelectDev(top(0, 0)));
+    exec(&mut a, Cmd::ToggleSelection(top(0, 2)));
+    exec(
+        &mut a,
+        Cmd::InsertDev(BrowserTarget { strip: 0, chain: None }, PluginDesc::rack()),
+    );
+    assert_eq!(a.devsel, Some(top(0, 3)));
+    assert!(!a.selected(top(0, 2)), "C is no longer selected");
+    act(&mut a, Action::Delete);
+    assert_eq!(dev_names(&a), ["A", "B", "C"]);
+}
+
 fn session_json(app: &mut App) -> serde_json::Value {
     app.flush_engine();
     app.checkpoint();
