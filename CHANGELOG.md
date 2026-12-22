@@ -29,6 +29,7 @@ What changed in each version of Bubbleton. The format follows
 
 ### Fixed
 
+- Rescan reports a plugin whose path is not valid UTF-8 as such, without trying to open it.
 - A CLAP plugin reached through two folders or a link now loads from both paths.
 - An RL-EQ state saved while Listen was held no longer loads with the band stuck in Listen.
 - The RL-2A output meter keeps its reading when the processor recovers from invalid input.

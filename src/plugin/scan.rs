@@ -164,8 +164,15 @@ fn scan_with(dirs: &[String], probes: &mut Probes, cache: &mut ScanCache) -> Rep
         failed: vec![],
     };
     for path in walk.modules {
+        // Plugin paths are text in the session and in the probe protocol. A
+        // name that is not UTF-8 cannot be opened under its lossy spelling.
+        let Some(key) = path.to_str().map(str::to_owned) else {
+            report
+                .failed
+                .push(format!("{} (the name is not valid UTF-8)", path.display()));
+            continue;
+        };
         let stamp = stamp(&(probes.module)(&path));
-        let key = path.to_string_lossy().into_owned();
         let entries = match old.remove(&key) {
             Some((m, s, entries)) if stamp != (0, 0) && (m, s) == stamp && !entries.is_empty() => entries,
             _ => (probes.probe)(&key),
@@ -724,6 +731,36 @@ mod tests {
         assert_eq!(list[1].path, vst2.to_string_lossy());
         assert_eq!(fake.count(), 1);
         fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn non_utf8_paths_are_reported_not_probed() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = tmp_dir("utf8");
+        let bad = d.join(std::ffi::OsStr::from_bytes(b"Bad\xff"));
+        fs::create_dir_all(&bad).unwrap();
+        let one = bundle(&bad, "One", b"1234");
+        fs::write(one.join("classes.txt"), "One").unwrap();
+        let f = Fake::new();
+        let mut probe = |p: &str| f.probe(p);
+        let mut probes = Probes {
+            is_vst2: &fake_vst2,
+            probe: &mut probe,
+            module: &fake_module,
+        };
+        let mut cache = ScanCache::new();
+        let report = scan_with(&[d.to_string_lossy().into_owned()], &mut probes, &mut cache);
+        assert_eq!(f.count(), 0);
+        assert!(cache.is_empty());
+        assert_eq!(
+            report.status(),
+            format!(
+                "Found 0 plugins. Could not open: {} (the name is not valid UTF-8)",
+                one.display()
+            )
+        );
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
