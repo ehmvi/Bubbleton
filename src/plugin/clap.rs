@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::mem::ManuallyDrop;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64,
@@ -25,11 +25,15 @@ pub use super::clap_host::PLUGIN_EDITED;
 thread_local! {
     // All factory access is on the one plugin thread. Modules stay resident
     // across device removal, including unload-when-off and undo.
-    static MODULES: RefCell<HashMap<String, &'static Factory>> = RefCell::default();
+    static MODULES: RefCell<HashMap<PathBuf, &'static Factory>> = RefCell::default();
 }
 
 fn module(path: &str) -> Result<&'static Factory, String> {
-    if let Some(factory) = MODULES.with_borrow(|m| m.get(path).copied()) {
+    // The loader hands out the library already loaded for a second path to
+    // the same file (a link, the same store file in two plugin folders), and
+    // its entry must not be initialised twice.
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    if let Some(factory) = MODULES.with_borrow(|m| m.get(&key).copied()) {
         return Ok(factory);
     }
     let c_path = CString::new(path).map_err(|_| "Bad path")?;
@@ -60,7 +64,7 @@ fn module(path: &str) -> Result<&'static Factory, String> {
             .as_ref()
             .ok_or("Plugin has no factory")?
     };
-    MODULES.with_borrow_mut(|m| m.insert(path.to_owned(), factory));
+    MODULES.with_borrow_mut(|m| m.insert(key, factory));
     Ok(factory)
 }
 

@@ -398,5 +398,11 @@ fn clap_audio_state_and_lifecycle() {
     assert_eq!(mono.imp.latency_samples(), 0);
     drop(mono);
     assert_eq!(std::fs::read_to_string(trace).unwrap(), "IASMTDASMTDX\nIASTDADX\n");
+    // Another path to the same file reuses the resident module: the fixture
+    // refuses a second init of its loaded library.
+    let alias = dir.join("alias");
+    std::os::unix::fs::symlink(&dir, &alias).unwrap();
+    desc.path = alias.join("Gain.CLAP").to_string_lossy().into_owned();
+    drop(device::load(&desc, 48000.0, 4).unwrap());
     std::fs::remove_dir_all(dir).unwrap();
 }

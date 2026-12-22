@@ -29,6 +29,7 @@ What changed in each version of Bubbleton. The format follows
 
 ### Fixed
 
+- A CLAP plugin reached through two folders or a link now loads from both paths.
 - An RL-EQ state saved while Listen was held no longer loads with the band stuck in Listen.
 - The RL-2A output meter keeps its reading when the processor recovers from invalid input.
 - A cut-short RL-2A state is ignored as a whole instead of restoring some controls.
