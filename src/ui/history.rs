@@ -29,7 +29,14 @@ struct Entry {
     strips: Vec<Strip>,
     maps: Vec<Map>,
     preset: String,
+    /// States of the plugins this entry brings back, still being read by a helper thread
+    /// (by uid, hex): read on the UI thread, one hung plugin would freeze the window.
+    reading: Option<crossbeam_channel::Receiver<(u64, String)>>,
 }
+
+/// How long a restore waits for each next state the helper thread still has to read. A
+/// plugin that does not answer in time keeps its stored state.
+const STATE_WAIT: Duration = Duration::from_secs(1);
 
 struct Snapshot {
     entry: Entry,
@@ -85,6 +92,7 @@ impl Snapshot {
             strips: app.chans.iter().map(|ch| ch.s.clone()).collect(),
             maps: app.sess.maps.clone(),
             preset: app.sess.preset.clone(),
+            reading: None,
         };
         Self { entry, pool }
     }
@@ -97,6 +105,7 @@ impl Snapshot {
                 present.extend(p.chains.iter().flatten().flat_map(|c| c.plugins.iter().map(|d| d.uid)));
             }
         }
+        let mut removed = Vec::new();
         for s in &mut self.entry.strips {
             visit(&mut s.plugins, &mut |d| {
                 if d.path.starts_with("builtin:") {
@@ -105,12 +114,50 @@ impl Snapshot {
                 if present.contains(&d.uid) {
                     d.state = String::new();
                 } else if let Some(dev) = self.pool.get(&d.uid) {
-                    d.state = model::hex_encode(&dev.imp.state());
+                    removed.push((d.uid, dev.clone()));
                 }
             });
         }
+        self.entry.reading = read_states(&mut self.entry.strips, removed);
         self.entry
     }
+}
+
+/// The states of removed plugins, for an entry that brings them back. On Linux a helper
+/// thread reads them, and the entry's stored states (those of the last save) stand in for
+/// any that never come. On macOS plugin calls run on the main thread, which is this one, so
+/// they are read here.
+#[cfg(target_os = "linux")]
+fn read_states(_: &mut [Strip], removed: Vec<(u64, DeviceRef)>) -> Option<crossbeam_channel::Receiver<(u64, String)>> {
+    if removed.is_empty() {
+        return None;
+    }
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let reader = std::thread::Builder::new().name("undo states".into()).spawn(move || {
+        for (uid, dev) in removed {
+            // The entry is gone (dropped from the history): nobody needs the rest.
+            if tx.send((uid, model::hex_encode(&dev.imp.state()))).is_err() {
+                break;
+            }
+        }
+    });
+    reader.is_ok().then_some(rx)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_states(
+    strips: &mut [Strip],
+    removed: Vec<(u64, DeviceRef)>,
+) -> Option<crossbeam_channel::Receiver<(u64, String)>> {
+    let states: HashMap<u64, Vec<u8>> = removed.into_iter().map(|(uid, dev)| (uid, dev.imp.state())).collect();
+    for s in strips {
+        visit(&mut s.plugins, &mut |d| {
+            if let Some(state) = states.get(&d.uid) {
+                d.state = model::hex_encode(state);
+            }
+        });
+    }
+    None
 }
 
 impl App {
@@ -202,7 +249,21 @@ impl App {
 }
 
 impl Entry {
-    fn restore(self, app: &mut App, pool: &HashMap<u64, DeviceRef>, redo: bool) {
+    fn restore(mut self, app: &mut App, pool: &HashMap<u64, DeviceRef>, redo: bool) {
+        if let Some(rx) = self.reading.take() {
+            let mut states = HashMap::new();
+            // Ends when every state came (the reader is done) or one took too long.
+            while let Ok((uid, state)) = rx.recv_timeout(STATE_WAIT) {
+                states.insert(uid, state);
+            }
+            for s in &mut self.strips {
+                visit(&mut s.plugins, &mut |d| {
+                    if let Some(state) = states.remove(&d.uid) {
+                        d.state = state;
+                    }
+                });
+            }
+        }
         // Racks keep the chain they show by uid, wherever the restored list puts them.
         let shown: HashMap<u64, usize> = app
             .dev_ui

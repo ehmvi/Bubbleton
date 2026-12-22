@@ -2721,6 +2721,78 @@ fn undo_of_built_ins_alone_loads_at_once() {
     assert!(a.chans[0].live.iter().all(|l| matches!(l, Live::Dev(_))));
 }
 
+/// A plugin whose state call waits until `open` is set.
+struct Gated {
+    byte: u8,
+    open: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl device::Processor for Gated {
+    fn prepare(&self, _: f64, _: usize) {}
+    fn process(&self, _: &mut [f32], _: &mut [f32]) {}
+    fn state(&self) -> Vec<u8> {
+        while !self.open.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        vec![self.byte]
+    }
+    fn set_state(&self, _: &[u8]) {}
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// Deleting a plugin reads its state for Undo, and a plugin that never answers must not hold
+/// the window: neither the checkpoint after the delete nor the Undo waits for it for long.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_removed_plugin_state_is_read_off_the_ui_thread() {
+    use std::time::{Duration, Instant};
+    let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gated = |byte| {
+        Arc::new(device::Device {
+            path: "/missing/fx.clap".into(),
+            cid: String::new(),
+            name: "Fx".into(),
+            enabled: std::sync::atomic::AtomicBool::new(true),
+            kind: DevKind::Clap,
+            busy_ns: Default::default(),
+            imp: Box::new(Gated {
+                byte,
+                open: open.clone(),
+            }),
+        })
+    };
+    for answers in [true, false] {
+        let mut a = abc();
+        let mut desc = PluginDesc::builtin("/missing/fx.clap", "Fx");
+        desc.state = "01".into();
+        a.chans[0].s.plugins = vec![desc];
+        a.chans[0].live = vec![Live::Dev(gated(9))];
+        a.touch_structure();
+        a.checkpoint();
+        exec(&mut a, Cmd::DeleteDev(top(0, 0)));
+        let t = Instant::now();
+        a.checkpoint();
+        assert!(
+            t.elapsed() < Duration::from_millis(200),
+            "the checkpoint waited for the plugin"
+        );
+        if answers {
+            // A slow plugin: it answers after the checkpoint, before the Undo needs it.
+            open.store(true, Ordering::Relaxed);
+        }
+        let t = Instant::now();
+        act(&mut a, Action::Undo);
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        let expected = if answers { "09" } else { "01" };
+        assert_eq!(a.chans[0].s.plugins[0].state, expected, "answers: {answers}");
+        open.store(false, Ordering::Relaxed);
+        wait_for_load(&mut a);
+    }
+    open.store(true, Ordering::Relaxed);
+}
+
 #[test]
 fn clipboard_and_undo_carry_vst2_vst3_and_clap_state_alike() {
     for (kind, path) in [
