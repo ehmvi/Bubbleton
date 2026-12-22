@@ -60,9 +60,13 @@ pub fn params_state(params: &[crate::device::Param]) -> Vec<u8> {
     params.iter().flat_map(|p| p.get().to_le_bytes()).collect()
 }
 
-/// Restores parameters from [`params_state`] bytes. Missing values keep their current value.
+/// Restores parameters from [`params_state`] bytes. Fewer than four bytes per parameter restore
+/// nothing, so a state saved before a control existed keeps every current value.
 /// Returns the bytes after the parameters (the IR Loader keeps its path there).
 pub fn set_params_state<'a>(params: &[crate::device::Param], bytes: &'a [u8]) -> &'a [u8] {
+    if bytes.len() / 4 < params.len() {
+        return &[];
+    }
     let mut rest = bytes;
     for p in params {
         let Some((head, tail)) = rest.split_first_chunk::<4>() else {
@@ -78,6 +82,30 @@ pub fn set_params_state<'a>(params: &[crate::device::Param], bytes: &'a [u8]) ->
 mod tests {
     use super::*;
     use crate::device::Param;
+
+    #[test]
+    fn short_states_leave_all_controls_and_tails_alone() {
+        for &(path, _) in LIST {
+            let (_, dev) = create(path).unwrap();
+            let ps = dev.params();
+            for p in ps {
+                p.set(p.max);
+            }
+            let before = dev.state();
+            for len in 0..4 * ps.len() {
+                // Voice Cleaner also accepts older, shorter layouts.
+                if path == BUILTIN_VOICE && matches!(len, 8 | 16 | 24) {
+                    continue;
+                }
+                dev.set_state(&vec![0; len]);
+                assert_eq!(dev.state(), before, "{path}, {len} bytes");
+            }
+        }
+        let ps = [Param::new("Mix", "%", 0.0, 100.0, 100.0)];
+        let bytes = [0, 0, 0, 0, 42, 43, 44];
+        assert_eq!(set_params_state(&ps, &bytes), &[42, 43, 44]);
+        assert_eq!(ps[0].get(), 0.0);
+    }
 
     /// A stored NaN or infinity restores the parameter's default.
     #[test]

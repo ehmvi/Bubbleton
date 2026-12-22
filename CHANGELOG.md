@@ -30,6 +30,8 @@ What changed in each version of Bubbleton. The format follows
 
 ### Fixed
 
+- Incomplete built-in settings no longer restore just some of the controls.
+
 - Rescan retries plugins that failed to open and lists their paths in the status bar.
   A crashed or stalled CLAP or VST3 plugin no longer prevents scanning the next module.
 

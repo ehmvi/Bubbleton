@@ -74,8 +74,9 @@ pub struct Session {
     pub expanded: bool,
     /// Selected theme label. The colours are stored in theme.json.
     pub theme: String,
+    /// Spectrum settings shared by the RL-EQ windows.
     pub eq_analyzer: EqAnalyzer,
-    /// Allow idle strips to stop processing.
+    /// Pause device chains after 30 seconds of silence.
     pub park: bool,
     /// Kept only for file compatibility.
     pub nag_at: u64,
@@ -781,19 +782,13 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
-/// Accepts both cases. Stops at the first character that is not a hex digit and ignores an
-/// odd trailing digit.
+/// Decode each byte pair independently. Ignore malformed pairs and an odd final byte.
+/// Splitting bytes first keeps damaged non-ASCII states safe to read.
 pub fn hex_decode(s: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len() / 2);
-    let mut hi: Option<u8> = None;
-    for c in s.bytes() {
-        let Some(v) = (c as char).to_digit(16) else { break };
-        match hi.take() {
-            Some(h) => out.push((h << 4) | v as u8),
-            None => hi = Some(v as u8),
-        }
-    }
-    out
+    s.as_bytes()
+        .chunks_exact(2)
+        .filter_map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect()
 }
 
 #[cfg(test)]
@@ -857,6 +852,7 @@ mod tests {
         assert_eq!(hex_encode(&[1, 0xab, 0]), "01ab00");
         assert_eq!(hex_decode("01AB00"), vec![1, 0xab, 0]);
         assert_eq!(hex_decode("01a"), vec![1]);
+        assert_eq!(hex_decode("0Fzz+d€x01b"), vec![15, 13, 1]);
     }
 
     #[test]

@@ -71,9 +71,6 @@ impl Processor for Leveler {
 
     fn set_state(&self, bytes: &[u8]) {
         set_params_state(&self.params, bytes);
-        for p in self.params.iter().skip(bytes.len() / 4) {
-            p.set(p.default);
-        }
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -111,7 +108,7 @@ mod tests {
         restored.set_state(&dev.state()[..10]);
         assert_eq!(
             restored.params.each_ref().map(Param::get),
-            [51.0, 44.5, 0.0, 100.0, 0.0, 0.0]
+            [51.0, 44.5, 92.0, 50.0, 1.0, 2.0]
         );
         restored.set_state(
             &[f32::NAN, -5.0, 125.0, 101.0, 2.0, 3.0]
