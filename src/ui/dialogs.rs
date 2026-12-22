@@ -186,7 +186,8 @@ fn save_rack(app: &mut App, strip: usize, dev: usize, clean: String) {
     rack.name.clone_from(&clean);
     app.dirty = true;
     app.status = match crate::persist::save_rack(&clean, rack) {
-        Ok(_) => {
+        Ok(path) => {
+            super::browser::rack_saved(&mut app.sess, &path);
             let _ = open::that_detached(crate::paths::racks_dir());
             format!("Saved rack '{clean}' in Documents/Bubbleton/Racks. Send that file; others drop it on Bubbleton.")
         }

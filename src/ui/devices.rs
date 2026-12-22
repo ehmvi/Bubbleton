@@ -145,6 +145,20 @@ struct DropSlots {
 
 impl DropSlots {
     fn target(&self, from: DevLoc, rack: bool, pointer: Pos2) -> Option<(DevLoc, Rect)> {
+        let (to, marker) = self.gap(rack, pointer)?;
+        let list_index = |loc: DevLoc| match loc.chain {
+            None => (None, loc.dev),
+            Some((chain, idx)) => (Some((loc.dev, chain)), idx),
+        };
+        let (source, old) = list_index(from);
+        let (target, new) = list_index(to);
+        if source == target && (new == old || new == old + 1) {
+            return None;
+        }
+        Some((to, marker))
+    }
+
+    fn gap(&self, rack: bool, pointer: Pos2) -> Option<(DevLoc, Rect)> {
         let first = self.tiles.first()?.1;
         let mut tiles = self.tiles.iter().copied().peekable();
         while let Some((mut to, mut rect)) = tiles.next() {
@@ -165,7 +179,7 @@ impl DropSlots {
                     .iter()
                     .find(|(loc, row)| loc.dev == to.dev && row.contains(pointer))
             {
-                return marker(from, end, row, row.left() + 2.0);
+                return Some((end, marker(row, row.left() + 2.0)));
             }
             let cx = if pointer.x > rect.center().x {
                 match &mut to.chain {
@@ -176,26 +190,14 @@ impl DropSlots {
             } else {
                 (rect.left() - GAP / 2.0).max(first.left() + 2.0)
             };
-            return marker(from, to, rect, cx);
+            return Some((to, marker(rect, cx)));
         }
         None
     }
 }
 
-fn marker(from: DevLoc, to: DevLoc, rect: Rect, cx: f32) -> Option<(DevLoc, Rect)> {
-    let list_index = |loc: DevLoc| match loc.chain {
-        None => (None, loc.dev),
-        Some((chain, idx)) => (Some((loc.dev, chain)), idx),
-    };
-    let (source, old) = list_index(from);
-    let (target, new) = list_index(to);
-    if source == target && (new == old || new == old + 1) {
-        return None;
-    }
-    Some((
-        to,
-        Rect::from_min_max(pos2(cx - 2.0, rect.top()), pos2(cx + 2.0, rect.bottom())),
-    ))
+fn marker(rect: Rect, cx: f32) -> Rect {
+    Rect::from_min_max(pos2(cx - 2.0, rect.top()), pos2(cx + 2.0, rect.bottom()))
 }
 
 /// Body field of a tile.
@@ -510,6 +512,7 @@ fn panel_body(app: &mut App, ui: &mut egui::Ui) {
         .collect();
     let kinds: Vec<TileKind> = views.iter().zip(&shown).map(|(v, s)| v.kind(*s)).collect();
     let row = layout(&kinds, content.width());
+    let browser_pointer = super::browser::drag_pointer(ui, p);
 
     let mut cui = ui.new_child(
         UiBuilder::new()
@@ -532,7 +535,7 @@ fn panel_body(app: &mut App, ui: &mut egui::Ui) {
                 views: &views,
                 shown: &shown,
             };
-            draw_row(app, ui, &ctx);
+            draw_row(app, ui, &ctx, browser_pointer);
         });
     let overflow = out.inner_rect.width() + 1.0 < out.content_size.x;
     if app.dev_ui.overflow != overflow {
@@ -555,6 +558,32 @@ impl RowCtx<'_> {
     fn rect(&self, p: &Placed) -> Rect {
         Rect::from_min_size(pos2(self.origin.x + p.x, self.origin.y), vec2(p.w, self.th))
     }
+
+    /// The two add zones are distinct even when the last rack has an empty chain.
+    fn browser_gap(&self, slots: &DropSlots, pointer: Pos2) -> Option<(DevLoc, Rect)> {
+        for p in self.row {
+            let rect = self.rect(p);
+            if pointer.x > rect.right() + GAP / 2.0 {
+                continue;
+            }
+            let (dev, chain) = match p.slot {
+                Slot::AddTo { rack, chain } => {
+                    let len = self.views.get(rack)?.chains.as_ref()?.get(chain)?.devs.len();
+                    (rack, Some((chain, len)))
+                }
+                Slot::Drop => (self.views.len(), None),
+                _ => return slots.gap(false, pointer),
+            };
+            let to = DevLoc {
+                strip: self.si,
+                dev,
+                chain,
+            };
+            let cx = (rect.left() - GAP / 2.0).max(self.origin.x + 2.0);
+            return Some((to, marker(rect, cx)));
+        }
+        None
+    }
 }
 
 /// A change of a chain's parameters or of the selected chain, applied after drawing.
@@ -565,7 +594,7 @@ enum ChainEdit {
     Pan(f32),
 }
 
-fn draw_row(app: &mut App, ui: &mut egui::Ui, ctx: &RowCtx) {
+fn draw_row(app: &mut App, ui: &mut egui::Ui, ctx: &RowCtx, browser_pointer: Option<Pos2>) {
     let mut edits: Vec<(usize, usize, ChainEdit)> = Vec::new();
     let mut slots = DropSlots::default();
     let mut drag = None;
@@ -668,6 +697,12 @@ fn draw_row(app: &mut App, ui: &mut egui::Ui, ctx: &RowCtx) {
     }
     if let Some((from, view, rect, released)) = drag {
         drag_device(app, ui, &slots, from, view, rect, released);
+    }
+    if let Some(pointer) = browser_pointer
+        && let Some((to, marker)) = ctx.browser_gap(&slots, pointer)
+    {
+        ui.painter().rect_filled(marker, 2.0, style::col(style::theme().orange));
+        super::browser::drop_at(app, ui, to);
     }
     apply_chain_edits(app, ctx, edits);
 }
