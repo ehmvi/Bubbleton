@@ -70,9 +70,10 @@ impl Processor for Leveler {
     }
 
     fn set_state(&self, bytes: &[u8]) {
-        set_params_state(&self.params, bytes);
-        for p in self.params.iter().skip(bytes.len() / 4) {
-            p.set(p.default);
+        // A state shorter than one float per parameter is ignored as a whole
+        // (main-window-misc.md §2.1), never read in part.
+        if bytes.len() >= 4 * self.params.len() {
+            set_params_state(&self.params, bytes);
         }
     }
 
@@ -108,10 +109,14 @@ mod tests {
         let restored = Leveler::default();
         restored.set_state(&dev.state());
         assert_eq!(restored.state(), dev.state());
-        restored.set_state(&dev.state()[..10]);
+        // A cut-short state is ignored as a whole, on a fresh or a used device.
+        restored.set_state(&dev.state()[..23]);
+        assert_eq!(restored.state(), dev.state());
+        let fresh = Leveler::default();
+        fresh.set_state(&dev.state()[..10]);
         assert_eq!(
-            restored.params.each_ref().map(Param::get),
-            [51.0, 44.5, 0.0, 100.0, 0.0, 0.0]
+            fresh.params.each_ref().map(Param::get),
+            [25.0, 30.0, 0.0, 100.0, 0.0, 0.0]
         );
         restored.set_state(
             &[f32::NAN, -5.0, 125.0, 101.0, 2.0, 3.0]
