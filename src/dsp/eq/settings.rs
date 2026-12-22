@@ -46,15 +46,16 @@ impl Shape {
     }
 }
 
-/// Channel selection in signal order.
+/// Channel selection in signal order. A future placement falls back to Stereo.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Place {
-    #[default]
-    Stereo,
-    Left,
+    Left = 1,
     Right,
     Mid,
     Side,
+    #[default]
+    #[serde(other)]
+    Stereo = 0,
 }
 
 impl Place {
@@ -63,13 +64,14 @@ impl Place {
     }
 }
 
-/// Natural Phase shares the Zero Latency signal path.
+/// Natural Phase shares the Zero Latency signal path. A future mode falls back to Zero Latency.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
-    #[default]
-    ZeroLatency,
-    NaturalPhase,
+    NaturalPhase = 1,
     LinearPhase,
+    #[default]
+    #[serde(other)]
+    ZeroLatency = 0,
 }
 
 /// Analog filter parameters. Frequency in Hz, gain in dB and slope in dB/octave.
@@ -301,5 +303,16 @@ mod tests {
         assert_eq!(s, serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap());
         let oversized = serde_json::json!({"bands":vec![Band::default();101]});
         assert_eq!(serde_json::from_value::<Settings>(oversized).unwrap().bands.len(), 100);
+    }
+
+    #[test]
+    fn future_place_and_mode_keep_the_other_bands() {
+        let s: Settings = serde_json::from_str(
+            r#"{"bands":[{"place":"Surround","range":-6.0},{"place":"Side"}],"mode":"FutureMode"}"#,
+        )
+        .unwrap();
+        assert_eq!(s.mode, Mode::ZeroLatency);
+        assert_eq!((s.bands[0].place, s.bands[0].range), (Place::Stereo, -6.));
+        assert_eq!(s.bands[1].place, Place::Side);
     }
 }

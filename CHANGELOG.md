@@ -29,6 +29,8 @@ What changed in each version of Bubbleton. The format follows
 
 ### Fixed
 
+- RL-EQ settings from a newer version load with Stereo or Zero Latency in place of a channel
+  or phase mode it does not know, instead of losing every band.
 - The RL-2A window is titled with its strip's name instead of a number.
 - Voice Cleaner keeps its forget button while it relearns the room.
 - Voice Cleaner's Learn row tooltip states how many bands it actually learned.
