@@ -13,6 +13,9 @@ What changed in each version of Bubbleton. The format follows
   double-click for 440 Hz. Tuners in older sessions keep 440 Hz.
 - The File menu also opens the Racks and Impulse Responses folders.
 - The status bar shows Bubbleton's version at its right end.
+- Drop an Ableton Live theme (.ask, Live 10 and newer) onto the window to use its colours.
+  Text and accents are adjusted where needed to stay readable. The theme is kept in the
+  Themes folder and listed with the other themes.
 - RL-EQ now plays saved settings for up to 100 bands, including dynamic and spectral processing,
   Mid/Side routing and linear phase. The device panel shows a placeholder until the editor is ready.
 - **RL-2A** is a built-in tube-style leveling compressor with Comp and Limit modes,

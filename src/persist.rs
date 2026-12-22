@@ -4,6 +4,8 @@ use crate::paths;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+mod ask;
+
 /// Reads `session.json`. Returns `(session, existed)`: a missing or unreadable file gives the
 /// default session, and `existed` says whether the file was there (used for "What's new").
 /// The strips are passed through `model::repair` and the maps through `model::clamp_maps`.
@@ -286,8 +288,8 @@ pub const THEME_INVALID: &str = "Not a valid theme file";
 /// else is a Bubbleton theme (JSON, missing colours from Classic Dark).
 pub fn read_theme_file(path: &Path) -> Result<Theme, &'static str> {
     if has_extension(path, "ask") {
-        // Live themes are not converted yet.
-        Err(ASK_INVALID)
+        let text = std::fs::read_to_string(path).map_err(|_| ASK_INVALID)?;
+        ask::convert(&text).ok_or(ASK_INVALID)
     } else {
         load_theme_file(path).ok_or(THEME_INVALID)
     }

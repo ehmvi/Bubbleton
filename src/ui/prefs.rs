@@ -415,7 +415,7 @@ fn appearance_section(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     ui.label(style::dim_text(
-        "Make your own: Export Theme, edit the R,G,B values, then Reload. Drop a theme .json onto the window to add it.",
+        "Make your own: Export Theme, edit the R,G,B values, then Reload. Drop a Bubbleton theme (.json) or an Ableton Live theme (.ask) onto the window to add it.",
     ));
     ui.horizontal(|ui| {
         if ui

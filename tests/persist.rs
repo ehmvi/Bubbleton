@@ -278,6 +278,21 @@ fn imported_themes(d: &Path) {
     assert_eq!(persist::import_theme_file(&src).unwrap_err(), "Not a valid theme file");
     assert_eq!(persist::import_theme_file(&live).unwrap_err(), persist::ASK_INVALID);
     assert_eq!(persist::read_theme_file(&live), Err(persist::ASK_INVALID));
+    std::fs::write(&live, b"<SurfaceBackground Value=\"#20\xff\"/>").unwrap();
+    assert_eq!(persist::read_theme_file(&live), Err(persist::ASK_INVALID));
+
+    // A Live theme is converted, and the file is copied as it is.
+    let night = src.with_file_name("Night.ask");
+    let ask = "<Ableton><Theme>\n<SurfaceBackground Value=\"#303030\" />\n\
+               <ControlForeground Value=\"#c0c0c0\" />\n</Theme></Ableton>\n";
+    std::fs::write(&night, ask).unwrap();
+    let (name, converted) = persist::import_theme_file(&night).unwrap();
+    assert_eq!(name, "Night");
+    assert_eq!(converted.strip_bg, [48, 48, 48]);
+    assert_eq!(converted.text, [192, 192, 192]);
+    assert_eq!(converted.scanlines, 0);
+    assert_eq!(read(&dir.join("Night.ask")), ask);
+    assert_eq!(persist::read_theme_file(&dir.join("Night.ask")), Ok(converted));
 }
 
 /// Everything that depends on environment variables, in one function under a lock.

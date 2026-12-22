@@ -9,7 +9,7 @@ has to keep.
 | Module | Role |
 | --- | --- |
 | `model` | serialised types, palette, theme, id repair, hex |
-| `paths`, `persist` | file locations; reading and writing session, presets, theme, scan cache |
+| `paths`, `persist` | file locations; reading and writing session, presets, theme, scan cache; `persist::ask` converts Ableton Live themes |
 | `dsp::*` | gain/pan/fader laws, LUFS, RL-2A leveler, limiter, utility, adaptive gate, voice cleaner, strobe tuner, WAV, sinc resampler, convolver |
 | `dsp::eq` | RL-EQ filters, dynamics, linear-phase convolution, spectrum, response curves, JSON and Pro-Q import |
 | `device` | the `Device` shared by UI and engine; `Processor` trait; `Live`; loading a chain |
