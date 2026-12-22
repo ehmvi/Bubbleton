@@ -35,6 +35,7 @@ const HINT_CAPTURE: &str = "Use two: IR Capture, then the plugin to copy, then I
 #[derive(Default)]
 pub struct State {
     pub(super) levelers: super::device_windows::Windows<()>,
+    pub(super) eqs: super::device_windows::Windows<super::eq::Editor>,
     /// Per-gate trigger level in dB and last display time.
     triggers: std::collections::HashMap<usize, (f32, f64)>,
     /// The value bar whose typed entry is open, with its edit buffer and whether it still has to
