@@ -178,9 +178,10 @@ impl Editor {
         for (i, b) in settings.bands.iter_mut().enumerate() {
             b.solo = self.listen == Some(i);
         }
-        if let Some(redo) = self.history_request.take() {
-            self.history.step(&mut settings, redo);
-        }
+        let stepped = self
+            .history_request
+            .take()
+            .is_some_and(|redo| self.history.step(&mut settings, redo));
         let edited = without_solo(&settings) != without_solo(&before);
         if self
             .status
@@ -192,7 +193,7 @@ impl Editor {
         // The device sanitises the edit; only a change that survives it is a step.
         self.shown = Some(settings.bands.len());
         let changed = eq.set_settings(settings);
-        if changed && edited {
+        if changed && edited && !stepped {
             self.history.record(&before, now);
         }
         changed && edited

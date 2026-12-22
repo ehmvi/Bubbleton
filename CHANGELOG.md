@@ -105,6 +105,8 @@ What changed in each version of Bubbleton. The format follows
   instead of turning every rack back to its first chain.
 - A rack added from the browser is selected alone, so Delete no longer takes the devices that
   were Ctrl-selected before it along with it.
+- In the RL-EQ window, an edit made after an Undo that found nothing to change (because the
+  main window had already undone it) can be undone again.
 
 - Send letters now sit beside the knobs in the expanded mixer so the arcs stay clear of the labels.
 - A NaN or infinite sample from a plugin no longer becomes full-scale DC in the Limiter, and

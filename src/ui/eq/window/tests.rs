@@ -429,3 +429,22 @@ fn deleting_in_every_order_with_bar_box_and_menu_open() {
         }
     }
 }
+
+/// The main window's undo puts the EQ back in place; the EQ's own Ctrl+Z then finds
+/// nothing to change, and the next edit must still be undoable.
+#[test]
+fn an_undo_that_changes_nothing_keeps_the_next_edit() {
+    let mut rig = Rig::new(Settings::default());
+    assert!(rig.click(pos2(500., 300.), Modifiers::NONE));
+    assert_eq!(rig.eq.settings().bands.len(), 1);
+    rig.eq.set_settings(Settings::default());
+    rig.frame(1., vec![]);
+    rig.key(Key::Z, Modifiers::COMMAND);
+    rig.frame(1., vec![]);
+    rig.editor.selection.clear();
+    assert!(rig.click(pos2(300., 200.), Modifiers::NONE));
+    assert_eq!(rig.eq.settings().bands.len(), 1);
+    rig.frame(1., vec![]);
+    rig.key(Key::Z, Modifiers::COMMAND);
+    assert!(rig.eq.settings().bands.is_empty());
+}

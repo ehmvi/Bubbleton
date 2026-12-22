@@ -13,8 +13,6 @@ pub(super) struct History {
     redo: Vec<Settings>,
     /// Time of the last recorded change, or none so the next change opens a step.
     last: Option<f64>,
-    /// The pending change comes from Undo or Redo, not from an edit.
-    stepping: bool,
 }
 
 /// Listen is momentary: holding it is not an edit and must not come back on undo.
@@ -25,6 +23,10 @@ pub(super) fn without_solo(s: &Settings) -> Settings {
 }
 
 impl History {
+    /// Undo or Redo into `current`. The frame that steps records nothing, and the next
+    /// edit opens a new step. Nothing outlives the frame: a step that finds the device
+    /// already in the stored state (the main window's undo put it there) changes nothing
+    /// and must not swallow a later edit.
     pub(super) fn step(&mut self, current: &mut Settings, redo: bool) -> bool {
         let (from, to) = if redo {
             (&mut self.redo, &mut self.undo)
@@ -34,18 +36,13 @@ impl History {
         let Some(state) = from.pop() else { return false };
         to.push(without_solo(current));
         *current = state;
-        self.stepping = true;
+        self.last = None;
         true
     }
 
-    /// Call once per frame that changed the settings, with the state from the
-    /// frame's start.
+    /// Call once per frame in which an edit changed the settings, with the state from
+    /// the frame's start.
     pub(super) fn record(&mut self, before: &Settings, now: f64) {
-        if self.stepping {
-            self.stepping = false;
-            self.last = None;
-            return;
-        }
         if self.last.is_none_or(|last| now - last > MERGE) {
             self.undo.push(without_solo(before));
             self.redo.clear();
@@ -78,14 +75,11 @@ mod tests {
         h.record(&state(2.5), 1.05);
         assert!(h.step(&mut s, false));
         assert_eq!(s.scale, 1.);
-        h.record(&state(3.), 1.1);
         assert!(h.undo.is_empty());
         assert!(h.step(&mut s, true));
         assert_eq!(s.scale, 3.);
-        h.record(&state(1.), 1.2);
-        // A change right after Redo still opens a step, then a new edit drops the redo.
+        // An edit right after Undo opens a step even within 0.6 s, and drops the redo.
         assert!(h.step(&mut s, false));
-        h.record(&state(3.), 1.25);
         assert!(!h.redo.is_empty());
         h.record(&state(1.), 1.3);
         assert!(h.redo.is_empty());
