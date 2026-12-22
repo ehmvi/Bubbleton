@@ -366,7 +366,7 @@ impl TopView {
 
 fn body_of(d: &DeviceRef) -> Body {
     match d.kind {
-        DevKind::Vst2 | DevKind::Vst3 => Body::Plugin(d.clone()),
+        DevKind::Vst2 | DevKind::Vst3 | DevKind::Clap => Body::Plugin(d.clone()),
         _ => Body::Builtin(d.clone()),
     }
 }

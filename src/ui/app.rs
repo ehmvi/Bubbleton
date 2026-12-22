@@ -81,7 +81,12 @@ pub struct State {
 /// Copies the state of the built-in devices of a chain (racks included) into their
 /// descriptions; plugins are left alone.
 fn sync_builtin_states(descs: &mut [PluginDesc], live: &[Live]) {
-    let builtin = |d: &DeviceRef| !matches!(d.kind, device::DevKind::Vst2 | device::DevKind::Vst3);
+    let builtin = |d: &DeviceRef| {
+        !matches!(
+            d.kind,
+            device::DevKind::Vst2 | device::DevKind::Vst3 | device::DevKind::Clap
+        )
+    };
     for (desc, l) in descs.iter_mut().zip(live) {
         match l {
             Live::Dev(d) if builtin(d) => desc.state = model::hex_encode(&d.imp.state()),
@@ -114,11 +119,13 @@ fn save_due(dirty: bool, edited: bool, elapsed: Duration) -> bool {
 fn plugin_edited() -> bool {
     crate::plugin::vst2::PLUGIN_EDITED.load(Ordering::Relaxed)
         || crate::plugin::vst3::PLUGIN_EDITED.load(Ordering::Relaxed)
+        || crate::plugin::clap::PLUGIN_EDITED.load(Ordering::Relaxed)
 }
 
 fn clear_plugin_edited() {
     crate::plugin::vst2::PLUGIN_EDITED.store(false, Ordering::Relaxed);
     crate::plugin::vst3::PLUGIN_EDITED.store(false, Ordering::Relaxed);
+    crate::plugin::clap::PLUGIN_EDITED.store(false, Ordering::Relaxed);
 }
 
 /// Only an active rack slot with no instance represents a load failure.
