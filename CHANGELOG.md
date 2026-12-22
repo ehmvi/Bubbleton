@@ -29,6 +29,7 @@ What changed in each version of Bubbleton. The format follows
 
 ### Fixed
 
+- The RL-2A window is titled with its strip's name instead of a number.
 - Voice Cleaner keeps its forget button while it relearns the room.
 - Voice Cleaner's Learn row tooltip states how many bands it actually learned.
 - Delay compensation follows a CLAP plugin that changes its own latency.

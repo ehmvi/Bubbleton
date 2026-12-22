@@ -29,11 +29,13 @@ impl<T: Default> Windows<T> {
         }
     }
 
-    /// Return whether an editor changed the session.
+    /// Return whether an editor changed the session. Each window is titled with `title`
+    /// followed by the name of the strip that holds its device.
     pub fn show(
         &mut self,
         ctx: &Context,
         channels: &[Channel],
+        title: &str,
         builder: ViewportBuilder,
         mut draw: impl FnMut(&mut Ui, &DeviceRef, &mut T) -> bool,
     ) -> bool {
@@ -41,18 +43,15 @@ impl<T: Default> Windows<T> {
         self.0.retain_mut(|(weak, state)| {
             let Some(dev) = weak.upgrade() else { return false };
             // The engine can still hold a removed device until the next rebuild.
-            if !channels.iter().any(|ch| {
+            let Some(strip) = channels.iter().find(|ch| {
                 let mut found = false;
                 device::for_each(&ch.live, &mut |d| found |= Arc::ptr_eq(d, &dev));
                 found
-            }) {
+            }) else {
                 return false;
-            }
+            };
             let viewport = id(&dev);
-            let mut builder = builder.clone();
-            if let Some(title) = &mut builder.title {
-                *title = format!("{} {:x}", title, viewport.0.value());
-            }
+            let builder = builder.clone().with_title(format!("{title} {}", strip.s.name));
             ctx.show_viewport_immediate(viewport, builder, |ui, _| {
                 if ui.input(|i| i.viewport().close_requested()) {
                     return false;
@@ -89,7 +88,7 @@ mod tests {
         assert_eq!(windows.0.len(), 2);
         let mut frame = |ctx: &Context, channels: &[Channel]| {
             ctx.run_ui(Default::default(), |_| {
-                windows.show(ctx, channels, ViewportBuilder::default(), |_, _, counter| {
+                windows.show(ctx, channels, "RL-2A", ViewportBuilder::default(), |_, _, counter| {
                     *counter += 1;
                     false
                 });
@@ -105,5 +104,28 @@ mod tests {
         assert!(after[0] > before[1]);
         app.chans[0].live.clear();
         assert!(frame(&ctx, &app.chans).is_empty());
+    }
+
+    #[test]
+    fn window_title_names_the_device_and_its_strip() {
+        let desc = PluginDesc::builtin(BUILTIN_2A, "RL-2A");
+        let dev = device::load(&desc, 48000.0, 128).unwrap();
+        let mut app = App::blank(Session::default());
+        app.chans[0].s.name = "Vocals".into();
+        app.chans[0].live = vec![Live::Dev(dev.clone())];
+        let ctx = Context::default();
+        let mut windows = Windows::<()>::default();
+        windows.open(&ctx, &dev);
+        // An embedded window is laid out invisibly on its first frame.
+        let titles = (0..2).map(|_| {
+            let mut out = ctx.run_ui(Default::default(), |_| {
+                windows.show(&ctx, &app.chans, "RL-2A", ViewportBuilder::default(), |_, _, _| false);
+            });
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, eframe::egui::Shape::Text(t) if t.galley.text() == "RL-2A Vocals"))
+        });
+        assert_eq!(titles.last(), Some(true));
     }
 }
