@@ -2006,3 +2006,32 @@ fn external_plugin_settings_follow_the_live_instance_until_removal() {
     act(&mut app, Action::Undo);
     assert_eq!(app.chans[0].s.plugins[0].state, "63");
 }
+
+#[test]
+fn shift_keeps_anchor_and_command_toggles_only_in_one_list() {
+    let mut a = racks();
+    let t = |i| top(0, i);
+    exec(&mut a, Cmd::SelectDev(t(1)));
+    exec(&mut a, Cmd::ExtendDev(t(3)));
+    assert_eq!(a.selection(), Some(Block { first: t(1), count: 3 }));
+    exec(&mut a, Cmd::ExtendDev(t(0)));
+    assert_eq!(a.selection(), Some(Block { first: t(0), count: 2 }));
+    exec(&mut a, Cmd::ToggleSelection(t(3)));
+    assert!(a.selected(t(3)) && !a.selected(t(2)));
+    assert_eq!(a.devsel, Some(t(0)));
+    assert_eq!(a.block_at(t(3)).unwrap().count, 1);
+    assert_eq!(a.block_at(t(1)).unwrap().devices(&a).unwrap().len(), 2);
+    act(&mut a, Action::Escape);
+    assert!(a.selected(t(3)));
+    exec(&mut a, Cmd::ToggleSelection(t(3)));
+    assert!(!a.selected(t(3)));
+    exec(&mut a, Cmd::ToggleSelection(t(0)));
+    assert_eq!(a.selection().unwrap().count, 1);
+    exec(&mut a, Cmd::ExtendDev(inside(2, 0, 0)));
+    assert_eq!(a.devsel, Some(inside(2, 0, 0)));
+    assert!(!a.selected(t(2)));
+    exec(&mut a, Cmd::ToggleSelection(inside(1, 0, 0)));
+    assert_eq!(a.devsel, Some(inside(1, 0, 0)));
+    exec(&mut a, Cmd::Select(2));
+    assert!(a.selection().is_none());
+}

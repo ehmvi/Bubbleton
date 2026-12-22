@@ -263,6 +263,7 @@ impl Entry {
         app.browser = None;
         app.dialog_ui.save_rack = None;
         app.dev_ui.chain_sel.clear();
+        app.dev_ui.selection = Default::default();
         app.missing_plugins.clear();
         ops::fix_refs(app);
         app.touch_structure();

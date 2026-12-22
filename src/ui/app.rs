@@ -702,6 +702,7 @@ impl App {
         let dev = ch.s.plugins.len();
         ch.s.plugins.push(rack);
         ch.live.extend(live);
+        self.dev_ui.selection = Default::default();
         self.devsel = Some(DevLoc {
             strip,
             dev,
@@ -850,6 +851,7 @@ impl App {
         self.sel = vec![0];
         self.cur = 0;
         self.devsel = None;
+        self.dev_ui = Default::default();
         self.rename = None;
         self.armed = None;
         // Choice: an open browser would target a strip of the old list.

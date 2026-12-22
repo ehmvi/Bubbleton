@@ -47,6 +47,7 @@ const DROP_TEXT: &str = "Drop Audio Effects Here\n(click to browse plugins or ad
 #[derive(Default)]
 pub struct State {
     overflow: bool,
+    pub(super) selection: super::ops::Selection,
     /// Selected chain per rack, keyed by (strip id, rack index). Absent means chain 0.
     pub(super) chain_sel: HashMap<(u32, usize), usize>,
 }
@@ -696,6 +697,31 @@ fn apply_chain_edits(app: &mut App, ctx: &RowCtx, edits: Vec<(usize, usize, Chai
     }
 }
 
+fn click_command(ui: &egui::Ui, loc: DevLoc) -> Cmd {
+    // The modifier can already be up by the time the frame reaches the panel.
+    let mods = ui.input(|i| {
+        i.events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                egui::Event::PointerButton {
+                    pressed: false,
+                    modifiers,
+                    ..
+                } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or(i.modifiers)
+    });
+    if mods.shift {
+        Cmd::ExtendDev(loc)
+    } else if mods.command || (!cfg!(target_os = "macos") && mods.ctrl) {
+        Cmd::ToggleSelection(loc)
+    } else {
+        Cmd::SelectDev(loc)
+    }
+}
+
 /// Only the title (the whole tile when folded) can start a drag.
 fn device_tile(app: &mut App, ui: &mut egui::Ui, ctx: &RowCtx, r: Rect, loc: DevLoc, v: &DevView) -> Response {
     let t = style::theme();
@@ -714,7 +740,7 @@ fn device_tile(app: &mut App, ui: &mut egui::Ui, ctx: &RowCtx, r: Rect, loc: Dev
     if resp.double_clicked() {
         app.queue(Cmd::ToggleDevFold(loc));
     } else if resp.clicked() {
-        app.queue(Cmd::SelectDev(loc));
+        app.queue(click_command(ui, loc));
     }
     context_menu(app, &resp, loc, is_rack);
     if v.folded {
@@ -749,8 +775,8 @@ fn device_tile(app: &mut App, ui: &mut egui::Ui, ctx: &RowCtx, r: Rect, loc: Dev
         painter.rect_filled(f, 2.0, style::col(t.field));
         device_body(app, ui, id, f, loc, v);
     }
-    if app.devsel == Some(loc) {
-        painter.rect_stroke(r, 3.0, Stroke::new(1.0, style::col(t.orange)), StrokeKind::Inside);
+    if app.selected(loc) {
+        painter.rect_stroke(r, 3.0, Stroke::new(1.0, style::col(t.amber)), StrokeKind::Inside);
     }
 
     let dr = dot_rect(r);
@@ -791,7 +817,7 @@ fn device_body(app: &mut App, ui: &mut egui::Ui, id: Id, f: Rect, loc: DevLoc, v
     let body = ui.interact(area, id.with("body"), Sense::click());
     context_menu(app, &body, loc, matches!(v.body, Body::Rack));
     if body.clicked() {
-        app.queue(Cmd::SelectDev(loc));
+        app.queue(click_command(ui, loc));
     }
     let painter = ui.painter();
     match &v.body {

@@ -9,6 +9,9 @@ use super::{Action, App, BrowserTarget, Channel, Cmd, DevLoc, dialogs};
 use crate::device::{self, DevKind, DeviceRef, Live};
 use crate::model::{self, ChainDesc, Kind, PluginDesc, Strip, Target};
 
+mod selection;
+pub(super) use selection::{Block, Selection};
+
 /// Width of one strip slot in the mixer, used by drag-and-drop (strip-ops 2.12).
 pub const STRIP_PITCH: f32 = 75.0;
 
@@ -49,11 +52,9 @@ pub fn exec(app: &mut App, cmd: Cmd) {
         // `as` saturates: a negative or NaN x becomes 0.
         Cmd::DragDrop(i, x) => drag_drop(app, i, x.floor() as usize),
         Cmd::OpenBrowser(t) => app.browser = Some(t),
-        Cmd::SelectDev(loc) => {
-            if dev_exists(app, loc) {
-                app.devsel = Some(loc);
-            }
-        }
+        Cmd::SelectDev(loc) => app.select_device(loc, false, false),
+        Cmd::ExtendDev(loc) => app.select_device(loc, true, false),
+        Cmd::ToggleSelection(loc) => app.select_device(loc, false, true),
         Cmd::ToggleDev(loc) => toggle_dev(app, loc),
         Cmd::ToggleDevFold(loc) => {
             if let Some(desc) = desc_at_mut(app, loc) {
@@ -393,6 +394,7 @@ pub fn select(app: &mut App, i: usize, shift: bool, ctrl: bool) {
         app.cur = i;
     }
     app.devsel = None;
+    app.dev_ui.selection = Selection::default();
 }
 
 fn commit_rename(app: &mut App, i: usize) {
@@ -1375,6 +1377,9 @@ pub(super) fn fix_refs(app: &mut App) {
         && !dev_exists(app, d)
     {
         app.devsel = None;
+    }
+    if app.devsel.is_none() {
+        app.dev_ui.selection = Selection::default();
     }
     if let Some(d) = &app.dialog_ui.save_rack
         && !app

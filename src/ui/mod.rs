@@ -124,6 +124,8 @@ pub enum Cmd {
     // Device commands (spec `ui-devices` section 2.10).
     OpenBrowser(BrowserTarget),
     SelectDev(DevLoc),
+    ExtendDev(DevLoc),
+    ToggleSelection(DevLoc),
     ToggleDev(DevLoc),
     DeleteDev(DevLoc),
     MoveDev(DevLoc, i32),
