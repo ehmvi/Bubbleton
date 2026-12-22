@@ -64,7 +64,14 @@ impl State {
         self.cached_rows
             .iter()
             .filter(|row| row.key.as_ref().is_some_and(|key| selected.contains(key)))
-            .filter_map(|row| desc(row.item, plugins))
+            .filter_map(|row| match row.item {
+                // A row built before a rescan may name an index that now holds another plugin.
+                Item::Plugin(i) => plugins
+                    .get(i)
+                    .filter(|e| row.key.as_ref() == Some(&entry_key(e)))
+                    .map(entry_desc),
+                item => desc(item, plugins),
+            })
             .collect()
     }
 }
@@ -111,6 +118,13 @@ pub(super) fn close(app: &mut App) {
     app.browser = None;
     app.browser_ui.was_open = false;
     app.browser_ui.selected.clear();
+}
+
+/// Match the actual file stem after filename cleanup, and only after a successful save.
+pub(super) fn rack_saved(sess: &mut Session, path: &std::path::Path) {
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        sess.hidden_racks.retain(|name| name != stem);
+    }
 }
 
 fn plugins_sig(plugins: &[Entry]) -> (usize, usize, usize, usize) {
@@ -196,11 +210,16 @@ fn rows(chain_target: bool, sess: &Session, racks: &[(String, PathBuf)], query: 
             } else {
                 "VST2"
             };
-            plugin(Item::Plugin(i), &e.name, fmt, format!("{}|{}", e.path, e.cid));
+            plugin(Item::Plugin(i), &e.name, fmt, entry_key(e));
         }
     }
     v[first_plugin..].sort_by_key(|row| !row.favourite);
     v
+}
+
+/// The favourite and selection key of a catalogue entry.
+fn entry_key(e: &Entry) -> String {
+    format!("{}|{}", e.path, e.cid)
 }
 
 fn toggle(keys: &mut Vec<String>, key: &str) {
@@ -558,6 +577,11 @@ mod tests {
         assert_eq!(app.sess.favs, ["/p/ZamComp.vst3|AB"]);
         assert!(rows(false, &app.sess, &app.browser_ui.cached_racks, "quest").is_empty());
         assert_eq!(std::fs::read(&rack).unwrap(), bytes);
+        rack_saved(&mut app.sess, &rack);
+        assert_eq!(
+            texts(&rows(false, &app.sess, &app.browser_ui.cached_racks, "quest")),
+            ["Quest   (saved rack)"]
+        );
         app.browser_ui.cached_rows = rows(true, &app.sess, &[], "");
         edit_row(&mut app, 0);
         assert!(app.sess.favs.is_empty());
@@ -633,6 +657,68 @@ mod tests {
         assert_eq!(st.selected.len(), 2);
         assert_eq!(st.click(0, shift), None);
         assert_eq!(st.selected, ["/p/wolf.so|"]);
+    }
+
+    #[test]
+    fn drag_uses_current_rows_after_search_and_rescan() {
+        let mut sess = Session {
+            plugins: cat(),
+            favs: vec!["/p/max.so|".into()],
+            ..Default::default()
+        };
+        let mut st = State {
+            cached_rows: rows(false, &sess, &[], "zam"),
+            ..Default::default()
+        };
+        st.click(1, egui::Modifiers::CTRL);
+        st.click(0, egui::Modifiers::CTRL);
+        assert_eq!(
+            st.drag(1, &sess.plugins),
+            [entry_desc(&sess.plugins[2]), entry_desc(&sess.plugins[0])]
+        );
+        st.cached_rows = rows(false, &sess, &[], "max");
+        assert_eq!(st.drag(0, &sess.plugins), [entry_desc(&sess.plugins[2])]);
+        assert_eq!(st.selected.len(), 2);
+
+        st.cached_rows = rows(false, &sess, &[], "");
+        st.click(st.cached_rows.len() - 1, egui::Modifiers::CTRL);
+        sess.plugins.truncate(1);
+        st.cached_rows = rows(false, &sess, &[], "zam");
+        assert_eq!(st.drag(0, &sess.plugins), [entry_desc(&sess.plugins[0])]);
+        assert!(st.drag(50, &sess.plugins).is_empty());
+        // Rows from before a rescan that put another plugin at the same index insert nothing.
+        sess.plugins[0].path = "/p/Other.vst3".into();
+        assert!(st.drag(0, &sess.plugins).is_empty());
+        sess.plugins[0].path = "/p/ZamComp.vst3".into();
+        st.click(0, egui::Modifiers::SHIFT);
+        assert_eq!(st.selected, ["/p/ZamComp.vst3|AB"]);
+        st.cached_rows = rows(false, &sess, &[], "limiter");
+        assert_eq!(
+            st.drag(0, &sess.plugins),
+            [PluginDesc::builtin(BUILTIN_LIMITER, "Limiter")]
+        );
+        assert_eq!(st.selected, ["builtin:limiter|"]);
+    }
+
+    /// Escape and the close button only clear `app.browser`; the next frame drops the selection.
+    #[test]
+    fn selection_cleared_while_closed() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        app.browser = Some(BrowserTarget { strip: 0, chain: None });
+        app.browser_ui.selected = vec!["builtin:utility|".into()];
+        app.browser_ui.anchor = 3;
+        let run = |app: &mut App| {
+            ctx.run_ui(input(vec![], 0.0), |ui| show(app, ui))
+                .textures_delta
+                .clear()
+        };
+        run(&mut app);
+        assert_eq!(app.browser_ui.selected.len(), 1);
+        app.browser = None;
+        run(&mut app);
+        assert!(app.browser_ui.selected.is_empty());
+        assert_eq!(app.browser_ui.anchor, 3, "the anchor is never reset");
     }
 
     #[test]
@@ -746,6 +832,150 @@ mod tests {
         assert_eq!(app.chans[1].s.plugins.len(), 1);
         step(&mut app, vec![]);
         assert!(!app.browser_ui.was_open && app.cmds.is_empty());
+    }
+
+    /// Exercise the egui payload from a real drag through the same drawing order as a frame.
+    fn drag_pair(app: &mut App, end: egui::Pos2) {
+        let ctx = egui::Context::default();
+        app.browser = Some(BrowserTarget { strip: 0, chain: None });
+        app.browser_ui.selected = vec!["builtin:utility|".into(), "builtin:limiter|".into()];
+        let mut time = 0.0;
+        let mut frame = |events| {
+            time += 0.05;
+            let mut out = ctx.run_ui(input(events, time), |ui| {
+                app.map_ctrls.clear();
+                super::super::devices::show(app, ui);
+                super::super::mixer::show(app, ui);
+                super::super::ops::run(app);
+                show(app, ui);
+                super::super::ops::run(app);
+            });
+            out.textures_delta.clear();
+            out
+        };
+        frame(vec![]);
+        frame(vec![]);
+        let start = row_rects(&frame(vec![]))
+            .into_iter()
+            .find(|(text, _)| text == "Utility   (built-in)")
+            .unwrap()
+            .1
+            .center();
+        frame(vec![egui::Event::PointerMoved(start)]);
+        frame(vec![press(start, true)]);
+        frame(vec![egui::Event::PointerMoved(end)]);
+        assert!(egui::DragAndDrop::has_payload_of_type::<PluginDrag>(&ctx));
+        frame(vec![press(end, false)]);
+        assert!(
+            app.browser.is_none() && app.browser_ui.selected.is_empty(),
+            "drop at {end:?}"
+        );
+    }
+
+    fn existing() -> Vec<PluginDesc> {
+        ["A", "B"].map(|name| PluginDesc::builtin(BUILTIN_LIMITER, name)).into()
+    }
+
+    fn names(descs: &[PluginDesc]) -> Vec<&str> {
+        descs.iter().map(|d| d.name.as_str()).collect()
+    }
+
+    #[test]
+    fn headless_multi_drop_at_panel_gap_keeps_device_references() {
+        let mut app = App::blank(Session::default());
+        let ch = &mut app.chans[0];
+        ch.s.plugins = existing();
+        ch.live = crate::device::load_chain(&ch.s.plugins, 48000.0, 128, &mut Vec::new());
+        let sid = ch.s.id;
+        let editor = match &ch.live[1] {
+            crate::device::Live::Dev(d) => d.clone(),
+            _ => panic!("B not loaded"),
+        };
+        use crate::model::{Map, Target::DevOn};
+        let map = |i| Map {
+            msg: [0xB0, i as u8],
+            target: DevOn(sid, i),
+            min: 0.0,
+            max: 1.0,
+        };
+        app.sess.maps = vec![map(0), map(1)];
+        app.armed = Some(DevOn(sid, 1));
+        app.devsel = Some(DevLoc {
+            strip: 0,
+            dev: 1,
+            chain: None,
+        });
+        drag_pair(&mut app, egui::pos2(195.0, 690.0));
+        assert_eq!(names(&app.chans[0].s.plugins), ["A", "Limiter", "Utility", "B"]);
+        // Maps, the armed control and the selection still name A and B.
+        let targets: Vec<_> = app.sess.maps.iter().map(|m| m.target).collect();
+        assert_eq!(targets, [DevOn(sid, 0), DevOn(sid, 3)]);
+        assert_eq!(app.armed, Some(DevOn(sid, 3)));
+        // An open editor is keyed by its instance, which is the same one at its new index.
+        assert!(matches!(&app.chans[0].live[3], crate::device::Live::Dev(d) if std::sync::Arc::ptr_eq(d, &editor)));
+        assert_eq!(app.devsel.unwrap().dev, 3);
+        assert!(app.need_rebuild && app.dirty);
+        let live = app.chans[0]
+            .live
+            .iter()
+            .filter_map(|l| match l {
+                crate::device::Live::Dev(d) => Some(d.name.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(live, names(&app.chans[0].s.plugins));
+    }
+
+    #[test]
+    fn headless_multi_drop_at_gap_inside_rack_and_on_empty_chain() {
+        let mut app = App::blank(Session::default());
+        let mut rack = PluginDesc::rack();
+        let chains = rack.chains.as_mut().unwrap();
+        chains[0].plugins = existing();
+        chains.push(crate::model::ChainDesc::new("Chain 2"));
+        let ch = &mut app.chans[0];
+        ch.s.plugins = vec![rack];
+        ch.live = crate::device::load_chain(&ch.s.plugins, 48000.0, 128, &mut Vec::new());
+        // B is selected inside the chain the drop lands in.
+        let b = DevLoc {
+            strip: 0,
+            dev: 0,
+            chain: Some((0, 1)),
+        };
+        app.devsel = Some(b);
+        drag_pair(&mut app, egui::pos2(437.0, 690.0));
+        assert_eq!(
+            app.devsel,
+            Some(DevLoc {
+                chain: Some((0, 3)),
+                ..b
+            })
+        );
+        drag_pair(&mut app, egui::pos2(110.0, 696.0));
+        assert_eq!(app.devsel.and_then(|d| d.chain), Some((0, 3)));
+        let ch = &app.chans[0];
+        assert_eq!(ch.s.plugins.len(), 1);
+        let chains = ch.s.plugins[0].chains.as_ref().unwrap();
+        assert_eq!(names(&chains[0].plugins), ["A", "Limiter", "Utility", "B"]);
+        assert_eq!(names(&chains[1].plugins), ["Limiter", "Utility"]);
+        let crate::device::Live::Rack(live) = &ch.live[0] else {
+            panic!("missing rack")
+        };
+        for (c, l) in chains.iter().zip(live) {
+            assert_eq!(
+                names(&c.plugins),
+                l.iter().flatten().map(|d| d.name.as_str()).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn headless_multi_drop_on_strip_header_appends_to_that_strip() {
+        let mut app = App::blank(Session::default());
+        app.chans[1].s.plugins = existing();
+        drag_pair(&mut app, egui::pos2(110.0, 9.0));
+        assert_eq!(names(&app.chans[1].s.plugins), ["A", "B", "Limiter", "Utility"]);
+        assert!(app.chans[0].s.plugins.is_empty());
     }
 
     /// Whole frames: a click on the drop zone opens the browser with the search field focused,
