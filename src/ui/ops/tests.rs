@@ -2875,3 +2875,136 @@ fn a_drop_with_several_failures_counts_them_and_names_the_first() {
     let one = a.status.clone();
     assert!(!one.is_empty() && !one.contains("plugins"), "{one}");
 }
+
+// ---- no plugin load on the UI thread ----------------------------------------------------------
+
+mod background_loads {
+    use super::*;
+    use crate::device::slow;
+    use std::time::{Duration, Instant};
+
+    /// Well under `slow::LIMIT`: a load on the calling thread would wait the whole limit.
+    const AT_ONCE: Duration = Duration::from_millis(1000);
+
+    /// Runs `f` and checks it came back at once, with the loader overlay up.
+    pub(super) fn at_once(app: &mut App, f: impl FnOnce(&mut App)) {
+        let t = Instant::now();
+        f(app);
+        app.flush_engine();
+        assert!(
+            t.elapsed() < AT_ONCE,
+            "the call waited {:?} for the plugin",
+            t.elapsed()
+        );
+        assert!(app.loading, "no overlay");
+    }
+
+    /// Ticks until the loader thread has begun the load of `key` (it waits for the hold).
+    pub(super) fn started(app: &mut App, key: &str) {
+        for _ in 0..200 {
+            app.tick();
+            if slow::started(key) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the load of {key} did not start");
+    }
+
+    pub(super) fn slow_desc(key: &str) -> PluginDesc {
+        PluginDesc::builtin(&slow::path(key), key)
+    }
+
+    /// A plugin switched on (device, rack chain, strip) is loaded on the loader thread.
+    #[test]
+    fn switching_a_plugin_on_loads_it_off_the_ui_thread() {
+        let key = "switch-on";
+        let hold = slow::hold(key);
+        let mut a = abc();
+        let mut desc = slow_desc(key);
+        desc.enabled = false;
+        a.chans[0].s.plugins = vec![desc];
+        a.chans[0].live = vec![Live::Unloaded];
+        at_once(&mut a, |a| exec(a, Cmd::ToggleDev(top(0, 0))));
+        assert!(matches!(a.chans[0].live[0], Live::Unloaded));
+        started(&mut a, key);
+        assert!(a.loading);
+        drop(hold);
+        wait_for_load(&mut a);
+        assert!(matches!(&a.chans[0].live[0], Live::Dev(d) if d.name == key));
+
+        // A strip switched on, with the plugin inside a rack chain.
+        let key = "strip-on";
+        let hold = slow::hold(key);
+        let mut a = abc();
+        let mut rack = PluginDesc::rack();
+        rack.chains.as_mut().unwrap()[0].plugins.push(slow_desc(key));
+        a.chans[1].s.plugins = vec![rack];
+        a.chans[1].s.active = false;
+        a.chans[1].live = vec![Live::Rack(vec![vec![None]])];
+        at_once(&mut a, |a| {
+            a.chans[1].s.active = true;
+            a.touch_structure();
+        });
+        started(&mut a, key);
+        drop(hold);
+        wait_for_load(&mut a);
+        assert!(matches!(&a.chans[1].live[0], Live::Rack(r) if r[0][0].is_some()));
+    }
+
+    /// Undo of the deletion of a plugin that had failed to load: it comes back missing at
+    /// once, and is not looked for again (on any thread).
+    #[test]
+    fn undo_of_a_plugin_that_failed_before_does_not_load_it_again() {
+        let key = "failed-before";
+        let _hold = slow::hold(key);
+        let mut a = abc();
+        a.chans[0].s.plugins = vec![slow_desc(key), util("U")];
+        a.chans[0].live = vec![
+            Live::Missing("Not a plugin".into()),
+            Live::Dev(device::load(&util("U"), 48000., 128).unwrap()),
+        ];
+        a.missing_plugins.insert(slow::path(key));
+        a.touch_structure();
+        a.checkpoint();
+        exec(&mut a, Cmd::DeleteDev(top(0, 0)));
+        a.flush_engine();
+        a.checkpoint();
+        let t = Instant::now();
+        act(&mut a, Action::Undo);
+        a.tick();
+        assert!(
+            t.elapsed() < AT_ONCE,
+            "the Undo waited {:?} for the plugin",
+            t.elapsed()
+        );
+        assert_eq!(dev_names(&a), [key, "U"]);
+        assert!(matches!(a.chans[0].live[0], Live::Missing(_)));
+        assert!(!a.loading);
+        assert!(!slow::started(key));
+        assert_eq!(a.status, "Undone (Ctrl+Y to redo)");
+    }
+
+    /// Undo of the deletion of a slow plugin that loads: the Undo returns at once, the overlay
+    /// stays up while the loader thread loads it.
+    #[test]
+    fn undo_of_a_slow_plugin_loads_it_behind_the_overlay() {
+        let key = "undo-slow";
+        let hold = slow::hold(key);
+        let mut a = abc();
+        a.chans[0].s.plugins = vec![slow_desc(key)];
+        a.chans[0].live = vec![Live::Dev(fake_plugin(&slow::path(key), 3))];
+        a.touch_structure();
+        a.checkpoint();
+        exec(&mut a, Cmd::DeleteDev(top(0, 0)));
+        a.flush_engine();
+        a.checkpoint();
+        at_once(&mut a, |a| act(a, Action::Undo));
+        started(&mut a, key);
+        assert!(matches!(a.chans[0].live[0], Live::Unloaded));
+        drop(hold);
+        wait_for_load(&mut a);
+        assert!(matches!(&a.chans[0].live[0], Live::Dev(d) if d.name == key));
+        assert_eq!(a.status, "Undone (Ctrl+Y to redo)");
+    }
+}

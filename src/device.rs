@@ -178,6 +178,12 @@ pub struct Loaded {
     pub imp: Box<dyn Processor>,
 }
 
+/// True for a device Bubbleton makes itself. Anything else is a plugin file, whose load may
+/// take as long as the plugin likes, so it never runs on the UI thread.
+pub fn is_builtin(path: &str) -> bool {
+    path.starts_with("builtin:")
+}
+
 /// A CLAP module or bundle, matched without slicing inside a UTF-8 character.
 pub fn is_clap_path(path: &str) -> bool {
     path.as_bytes()
@@ -198,7 +204,13 @@ pub fn is_vst3_path(path: &str) -> bool {
 pub fn load(desc: &PluginDesc, sr: f64, max_block: usize) -> Result<DeviceRef, String> {
     use crate::model::hex_decode;
     let path = desc.path.as_str();
-    let (kind, loaded) = if path.starts_with("builtin:") {
+    #[cfg(test)]
+    let slow_test = path.strip_prefix(slow::PREFIX).map(slow::load);
+    #[cfg(not(test))]
+    let slow_test: Option<Result<(DevKind, Loaded), String>> = None;
+    let (kind, loaded) = if let Some(test) = slow_test {
+        test?
+    } else if is_builtin(path) {
         let (kind, imp) = crate::builtin::create(path).ok_or_else(|| format!("Could not load {path}"))?;
         (
             kind,
@@ -394,6 +406,78 @@ pub fn for_each(live: &[Live], f: &mut dyn FnMut(&DeviceRef)) {
 /// Closes every open editor of a chain.
 pub fn close_editors(live: &[Live]) {
     for_each(live, &mut |d| d.imp.close_editor());
+}
+
+/// A test plugin whose load waits while a test holds it, so a test can show that a load
+/// does not run on the thread that asked for it. Its path is [`slow::path`].
+#[cfg(test)]
+pub(crate) mod slow {
+    use super::{DevKind, Loaded};
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    pub(crate) const PREFIX: &str = "test:slow:";
+    /// Long enough to show a load that waited, short enough that a failing test ends.
+    pub(crate) const LIMIT: Duration = Duration::from_secs(3);
+    static HELD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static RELEASED: Condvar = Condvar::new();
+    static STARTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// Loads of `path(key)` wait while this lives (at most [`LIMIT`]).
+    pub(crate) struct Hold(String);
+
+    /// Holds the loads of `key`. Each test uses its own key: tests run in parallel.
+    pub(crate) fn hold(key: &str) -> Hold {
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).push(key.to_string());
+        Hold(key.to_string())
+    }
+
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = held.iter().position(|k| *k == self.0) {
+                held.remove(i);
+            }
+            RELEASED.notify_all();
+        }
+    }
+
+    /// The path of the slow plugin `key`. A key ending in "-fail" fails after its wait.
+    pub(crate) fn path(key: &str) -> String {
+        format!("{PREFIX}{key}")
+    }
+
+    /// Whether a load of `key` has begun, on any thread.
+    pub(crate) fn started(key: &str) -> bool {
+        STARTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|k| k == key)
+    }
+
+    pub(super) fn load(key: &str) -> Result<(DevKind, Loaded), String> {
+        STARTED.lock().unwrap_or_else(|e| e.into_inner()).push(key.to_string());
+        let end = Instant::now() + LIMIT;
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        while held.iter().any(|k| k == key) && Instant::now() < end {
+            held = RELEASED
+                .wait_timeout(held, Duration::from_millis(20))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        drop(held);
+        if key.ends_with("-fail") {
+            return Err("Not a plugin".into());
+        }
+        let (_, imp) = crate::builtin::create(crate::model::BUILTIN_UTILITY).ok_or("no utility")?;
+        let loaded = Loaded {
+            name: "Slow".into(),
+            cid: String::new(),
+            imp,
+        };
+        Ok((DevKind::Clap, loaded))
+    }
 }
 
 #[cfg(test)]
