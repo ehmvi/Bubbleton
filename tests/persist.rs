@@ -242,7 +242,8 @@ fn imported_themes(d: &Path) {
         ..Theme::CLASSIC_DARK
     };
     assert_eq!(persist::import_theme_file(&src).unwrap(), ("Studio.2".into(), theme));
-    let dest = dir.join("Studio.2.json");
+    // Copied as it is, under its own file name.
+    let dest = dir.join("Studio.2.JSON");
     assert_eq!(read(&dest), contents);
     assert_eq!(persist::load_theme_file(&dest), Some(theme));
     assert_eq!(persist::import_theme_file(&dest).unwrap().1, theme);
@@ -255,17 +256,28 @@ fn imported_themes(d: &Path) {
     std::fs::write(&old, r#"{"panel":[1,2,3]}"#).unwrap();
     assert_eq!(persist::load_theme_file(&old), Some(Theme { scanlines: 0, ..theme }));
     std::fs::write(dir.join(".json"), "{}").unwrap();
-    std::fs::write(dir.join("skip.JSON"), "{}").unwrap();
+    let upper = dir.join("skip.JSON");
+    std::fs::write(&upper, "{}").unwrap();
+    let live = dir.join("Live.ask");
+    std::fs::write(&live, "").unwrap();
+    std::fs::write(dir.join("other.txt"), "{}").unwrap();
     std::fs::create_dir(dir.join("folder.json")).unwrap();
     assert_eq!(
         persist::list_themes(),
-        vec![("Legacy".into(), old), ("Studio.2".into(), dest.clone())]
+        vec![
+            ("Legacy".into(), old),
+            ("Live".into(), live.clone()),
+            ("Studio.2".into(), dest.clone()),
+            ("skip".into(), upper)
+        ]
     );
     std::fs::write(&src, r#"{"scanlines":256}"#).unwrap();
     assert_eq!(persist::import_theme_file(&src).unwrap_err(), "Not a valid theme file");
     assert_eq!(read(&dest), contents);
     std::fs::remove_file(&src).unwrap();
     assert_eq!(persist::import_theme_file(&src).unwrap_err(), "Not a valid theme file");
+    assert_eq!(persist::import_theme_file(&live).unwrap_err(), persist::ASK_INVALID);
+    assert_eq!(persist::read_theme_file(&live), Err(persist::ASK_INVALID));
 }
 
 /// Everything that depends on environment variables, in one function under a lock.

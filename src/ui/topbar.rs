@@ -54,6 +54,16 @@ pub const SAVE_PRESET_AS: &str = "Save Preset As...       Ctrl+Shift+S";
 pub const LOAD_PRESET: &str = "Load Preset";
 pub const NO_PRESETS: &str = "No presets saved yet";
 pub const OPEN_PRESETS: &str = "Open Presets Folder";
+pub const OPEN_RACKS: &str = "Open Racks Folder";
+pub const OPEN_IRS: &str = "Open Impulse Responses Folder";
+/// Where an "Open ... Folder" entry points.
+type FolderFn = fn() -> std::path::PathBuf;
+/// The "Open ... Folder" entries of the File menu, in menu order, after "Load Preset".
+pub const FOLDER_ITEMS: [(&str, FolderFn); 3] = [
+    (OPEN_PRESETS, crate::paths::presets_dir),
+    (OPEN_RACKS, crate::paths::racks_dir),
+    (OPEN_IRS, crate::paths::ir_dir),
+];
 pub const FILE_HIDE: &str = if cfg!(target_os = "macos") {
     "Minimize"
 } else {
@@ -148,12 +158,14 @@ fn file_menu(app: &mut App, ui: &mut egui::Ui) {
             }
         }
     });
-    if ui.button(OPEN_PRESETS).clicked() {
-        let dir = crate::paths::presets_dir();
-        // Choice: failures are silent, as the original's `explorer` call reports nothing.
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = open::that_detached(&dir);
-        ui.close();
+    for (label, dir) in FOLDER_ITEMS {
+        if ui.button(label).clicked() {
+            let dir = dir();
+            // Choice: failures are silent, as the original's `explorer` call reports nothing.
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = open::that_detached(&dir);
+            ui.close();
+        }
     }
     ui.separator();
     if ui.button(FILE_HIDE).clicked() {
@@ -270,5 +282,16 @@ mod tests {
         assert_eq!(SAVE_PRESET.len(), 36);
         assert_eq!(SAVE_PRESET_AS.len(), 36);
         assert_eq!(CREATE_MENU[1].map(|e| e.0), Some("Insert MIDI Track    Ctrl+Shift+T"));
+        let folders = FOLDER_ITEMS.map(|(label, dir)| (label, dir()));
+        assert_eq!(
+            folders.each_ref().map(|f| f.0),
+            [
+                "Open Presets Folder",
+                "Open Racks Folder",
+                "Open Impulse Responses Folder"
+            ]
+        );
+        assert_eq!(folders[1].1, crate::paths::racks_dir());
+        assert_eq!(folders[2].1, crate::paths::ir_dir());
     }
 }

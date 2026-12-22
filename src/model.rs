@@ -106,8 +106,8 @@ impl Default for EqAnalyzer {
 /// Audio settings. The field names are those of the Windows program so that files stay
 /// compatible.
 /// - `asio`, `asio_driver`: unused, kept as read.
-/// - `wasapi_in`: input device name, "" = "No Device".
-/// - `wasapi_out`: output device name, "" = "Default".
+/// - `wasapi_in`: input device name, "" = none.
+/// - `wasapi_out`: output device name, "" = the system default.
 /// - `sr`: requested sample rate, 0 = use the server rate. `block`: requested buffer size.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct AudioCfg {

@@ -11,6 +11,8 @@ What changed in each version of Bubbleton. The format follows
 - Sessions preserve EQ analyzer settings, strip device IDs and additional compatibility fields.
 - The Strobe Tuner has an A4 reference from 380 to 480 Hz in 0.1 Hz steps. Drag or type it,
   double-click for 440 Hz. Tuners in older sessions keep 440 Hz.
+- The File menu also opens the Racks and Impulse Responses folders.
+- The status bar shows Bubbleton's version at its right end.
 - RL-EQ now plays saved settings for up to 100 bands, including dynamic and spectral processing,
   Mid/Side routing and linear phase. The device panel shows a placeholder until the editor is ready.
 - **RL-2A** is a built-in tube-style leveling compressor with Comp and Limit modes,
@@ -35,6 +37,11 @@ What changed in each version of Bubbleton. The format follows
 - A 24-bit capture louder than full scale is turned down to fit instead of clipping. The
   IR Loader turns it back up. "Load IR..." switches Normalize off for a capture and back on
   for the next ordinary file.
+- A dropped theme is kept in the Themes folder under its own file name. Any other dropped
+  file is tried as a plugin, and the status bar says when it can't be loaded. When several
+  files are dropped at once, the last one's message stays.
+- Preferences call the audio devices "Microphone" and "Headphones or Speakers". An empty
+  output means the system default.
 
 ### Fixed
 
