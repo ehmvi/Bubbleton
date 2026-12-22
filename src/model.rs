@@ -70,12 +70,34 @@ pub struct Session {
     pub expanded: bool,
     /// Selected theme label. The colours are stored in theme.json.
     pub theme: String,
+    pub eq_analyzer: EqAnalyzer,
     /// Pause device chains after 30 seconds of silence.
     pub park: bool,
     /// Favourite plugin keys in the form `path|cid`.
     pub favs: Vec<String>,
     /// Saved rack file stems hidden from the browser.
     pub hidden_racks: Vec<String>,
+}
+
+/// Spectrum display preferences shared by all RL-EQ editors.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(default)]
+pub struct EqAnalyzer {
+    pub range: f32,
+    pub res: usize,
+    pub speed: usize,
+    pub tilt: f32,
+}
+
+impl Default for EqAnalyzer {
+    fn default() -> Self {
+        Self {
+            range: 90.,
+            res: 2,
+            speed: 2,
+            tilt: 4.5,
+        }
+    }
 }
 
 /// Audio settings. The field names are those of the Windows program so that files stay
@@ -516,6 +538,7 @@ impl Default for Session {
             seen_version: String::new(),
             expanded: false,
             theme: String::new(),
+            eq_analyzer: EqAnalyzer::default(),
             park: true,
             favs: Vec::new(),
             hidden_racks: Vec::new(),

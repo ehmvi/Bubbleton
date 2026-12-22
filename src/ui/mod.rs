@@ -22,6 +22,7 @@ pub mod browser;
 mod device_windows;
 pub mod devices;
 pub mod dialogs;
+mod eq;
 pub mod frame;
 mod history;
 mod leveler;

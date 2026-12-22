@@ -12,8 +12,16 @@ What changed in each version of Bubbleton. The format follows
   You can also hide saved racks from the list and bring them back by saving under the same name.
 - Select several plugins with Ctrl or Command, or a range with Shift. Drag them together
   into a device chain, onto a rack chain, or to the end of a strip via its header.
-- RL-EQ now plays saved settings for up to 100 bands, including dynamic and spectral processing,
-  Mid/Side routing and linear phase. The device panel shows a placeholder until the editor is ready.
+- **RL-EQ** is a built-in equalizer with up to 100 bands: bells, shelves, cuts, notch, band
+  pass, tilts and all pass, each on both channels, left, right, mid or side. Bands can be
+  dynamic, following their own sound or the sidechain, and spectral. Choose Zero Latency,
+  Natural Phase or Linear Phase. The device tile shows the response curve; click it to open
+  a resizable window per device with a spectrum analyzer, Freeze, Auto Gain, Gain Scale,
+  output, pan and phase flip, and load FabFilter Pro-Q 3 or 4 presets.
+  In the window, click to add a band, drag to move it, use the wheel for Q (Ctrl: gain,
+  Alt: dynamic range), drag across empty space to select several, and right-click a band
+  for more. Values can be dragged or typed with units ("1.2k", "-3 dB", "20L").
+  The window keeps its own undo history (Ctrl+Z, Ctrl+Y).
 - **RL-2A** is a built-in tube-style leveling compressor with Comp and Limit modes,
   HF emphasis and a dry/wet mix. Click the gain reduction or output meter
   to open a larger, resizable window.
@@ -40,6 +48,7 @@ What changed in each version of Bubbleton. The format follows
 ### Changed
 
 - The mixer draws at most about 60 frames per second and wakes less often in the tray.
+- The RL-2A window title names the strip the device sits on.
 
 ### Fixed
 

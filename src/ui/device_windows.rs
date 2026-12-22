@@ -46,6 +46,7 @@ impl<T: Default> Windows<T> {
         &mut self,
         ctx: &Context,
         channels: &[Channel],
+        title: String,
         builder: ViewportBuilder,
         mut draw: impl FnMut(&mut Ui, &DeviceRef, &mut T) -> bool,
     ) -> bool {
@@ -53,18 +54,15 @@ impl<T: Default> Windows<T> {
         self.0.retain_mut(|(weak, state)| {
             let Some(dev) = weak.upgrade() else { return false };
             // The engine can still hold a removed device until the next rebuild.
-            if !channels.iter().any(|ch| {
+            let Some(channel) = channels.iter().find(|ch| {
                 let mut found = false;
                 device::for_each(&ch.live, &mut |d| found |= Arc::ptr_eq(d, &dev));
                 found
-            }) {
+            }) else {
                 return false;
-            }
+            };
             let viewport = id(&dev);
-            let mut builder = builder.clone();
-            if let Some(title) = &mut builder.title {
-                *title = format!("{} {:x}", title, viewport.0.value());
-            }
+            let builder = builder.clone().with_title(format!("{title} {}", channel.s.name));
             ctx.show_viewport_immediate(viewport, builder, |ui, _| {
                 if ui.input(|i| i.viewport().close_requested()) {
                     return false;
@@ -104,10 +102,16 @@ mod tests {
         assert_eq!(windows.0.len(), 2);
         let mut frame = |ctx: &Context, channels: &[Channel]| {
             ctx.run_ui(Default::default(), |_| {
-                windows.show(ctx, channels, ViewportBuilder::default(), |_, _, counter| {
-                    *counter += 1;
-                    false
-                });
+                windows.show(
+                    ctx,
+                    channels,
+                    "RL-2A".into(),
+                    ViewportBuilder::default(),
+                    |_, _, counter| {
+                        *counter += 1;
+                        false
+                    },
+                );
             })
             .textures_delta
             .clear();
@@ -147,7 +151,13 @@ mod tests {
                 ..Default::default()
             };
             ctx.run_ui(input, |_| {
-                windows.show(&ctx, &app.chans, ViewportBuilder::default(), |_, _, _| false);
+                windows.show(
+                    &ctx,
+                    &app.chans,
+                    "RL-2A".into(),
+                    ViewportBuilder::default(),
+                    |_, _, _| false,
+                );
             })
             .textures_delta
             .clear();
@@ -155,5 +165,42 @@ mod tests {
         }
         assert_eq!(busy, [true, true, true, false]);
         assert!(!take_pointer_busy());
+    }
+
+    #[test]
+    fn eq_raise_preserves_state_and_close_or_removal_discards_it() {
+        let desc = PluginDesc::builtin(crate::model::BUILTIN_EQ, "RL-EQ");
+        let dev = device::load(&desc, 48000., 128).unwrap();
+        let mut app = App::blank(Session::default());
+        app.chans[0].live.push(Live::Dev(dev.clone()));
+        let ctx = Context::default();
+        let mut windows = Windows::<usize>::default();
+        windows.open(&ctx, &dev);
+        windows.0[0].1 = 42;
+        windows.open(&ctx, &dev);
+        assert_eq!(windows.0.len(), 1);
+        assert_eq!(windows.0[0].1, 42);
+        let mut input = eframe::egui::RawInput::default();
+        input
+            .viewports
+            .entry(ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(eframe::egui::ViewportEvent::Close);
+        let frame = |input, channels: &[Channel], windows: &mut Windows<usize>| {
+            ctx.run_ui(input, |_| {
+                windows.show(&ctx, channels, "RL-EQ".into(), ViewportBuilder::default(), |_, _, _| {
+                    false
+                });
+            })
+            .textures_delta
+            .clear();
+        };
+        frame(input, &app.chans, &mut windows);
+        assert!(windows.is_empty());
+        windows.open(&ctx, &dev);
+        app.chans[0].live.clear();
+        frame(Default::default(), &app.chans, &mut windows);
+        assert!(windows.is_empty());
     }
 }

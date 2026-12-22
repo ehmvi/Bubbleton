@@ -17,15 +17,17 @@ pub(super) fn windows(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let builder = egui::ViewportBuilder::default()
-        .with_title("RL-2A")
         .with_inner_size([930.0, 315.0])
         .with_min_inner_size([496.0, 168.0])
         .with_resizable(true);
-    app.dirty |= app.panel_ui.levelers.show(ctx, &app.chans, builder, |ui, dev, _| {
-        let rect = ui.max_rect();
-        ui.painter().rect_filled(rect, 0.0, col(theme().panel));
-        dashboard(ui, rect, dev)
-    });
+    app.dirty |= app
+        .panel_ui
+        .levelers
+        .show(ctx, &app.chans, "RL-2A".into(), builder, |ui, dev, _| {
+            let rect = ui.max_rect();
+            ui.painter().rect_filled(rect, 0.0, col(theme().panel));
+            dashboard(ui, rect, dev)
+        });
 }
 
 const GAUGE_TIPS: [&str; 4] = [

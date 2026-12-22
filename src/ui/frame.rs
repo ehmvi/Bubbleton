@@ -137,6 +137,7 @@ pub fn frame(app: &mut App, ui: &mut egui::Ui) {
     strip::map_overlay(app, ui);
     ops::run(app);
     super::leveler::windows(app, ui.ctx());
+    super::eq::windows(app, ui.ctx());
     if let Some(label) = app.core.clipboard.label.take() {
         ui.ctx().copy_text(label);
     }
