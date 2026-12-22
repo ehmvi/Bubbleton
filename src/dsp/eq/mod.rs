@@ -3,6 +3,7 @@
 mod dynamics;
 mod filter;
 mod hq;
+mod linear;
 mod settings;
 mod spectral;
 pub use settings::*;

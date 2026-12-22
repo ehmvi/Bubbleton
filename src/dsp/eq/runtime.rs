@@ -3,6 +3,7 @@ use super::{
     dynamics::{Control, Envelope, Key, pick},
     filter::{Biquad, Sections, amp},
     hq::{self, Hq},
+    linear::Linear,
     spectral::Cell,
 };
 use std::f64::consts::{FRAC_PI_4, SQRT_2};
@@ -86,6 +87,7 @@ pub struct Prepared {
     listen: Option<usize>,
     cells: Vec<Vec<Cell>>,
     hq: Option<Hq>,
+    linear: Option<Linear>,
     delay: Vec<Frame>,
     pos: usize,
 }
@@ -125,7 +127,8 @@ impl Prepared {
                 })
                 .collect(),
             hq: (n > 0).then(|| Hq::new(&settings, sr, n)),
-            delay: vec![[0.; 2]; n],
+            linear: (settings.fir_len() > 0).then(|| Linear::new(&settings, sr)),
+            delay: vec![[0.; 2]; n + settings.fir_len() / 2],
             pos: 0,
             controls: settings.bands.iter().map(|b| Control::new(b, sr)).collect(),
             listen: settings.bands.iter().position(|b| b.on && b.solo),
@@ -168,6 +171,11 @@ impl Engine {
         }
     }
 
+    /// Allow a fade to finish before accepting another linear-phase edit.
+    pub fn ready_for(&self, next: &Prepared) -> bool {
+        next.linear.is_none() || !self.plan.linear.as_ref().is_some_and(Linear::fading)
+    }
+
     /// Swap a prepared edit with the current plan. Leave the old storage with the caller.
     pub fn install(&mut self, next: &mut Prepared) {
         if self.plan.sr != next.sr {
@@ -177,6 +185,12 @@ impl Engine {
             if !next.settings.bands.get(i).is_some_and(|b| b.on) {
                 *state = Runtime::default();
             }
+        }
+        if let (Some(a), Some(b)) = (&mut next.linear, &mut self.plan.linear) {
+            a.inherit(b);
+        }
+        if self.plan.linear.is_some() != next.linear.is_some() {
+            self.phase = 0;
         }
         if let (Some(a), Some(b)) = (&mut next.hq, &mut self.plan.hq) {
             a.inherit(b);
@@ -198,6 +212,12 @@ impl Engine {
         for ((b, state), cells) in s.bands.iter().zip(&mut self.bands).zip(&mut self.plan.cells) {
             if b.on {
                 let mut f = b.scaled(s.scale);
+                if self.plan.linear.is_some() {
+                    f.gain = 0.;
+                    if !b.is_dynamic() || b.spectral {
+                        state.cascade = Cascade::default();
+                    }
+                }
                 state.live = if b.is_dynamic() && !b.spectral {
                     state.env.read(b, self.plan.sr, 1.)
                 } else {
@@ -210,7 +230,9 @@ impl Engine {
                         state.live = db;
                     }
                 }
-                state.cascade.update(f, self.plan.alpha, self.plan.sr);
+                if self.plan.linear.is_none() || (b.is_dynamic() && !b.spectral) {
+                    state.cascade.update(f, self.plan.alpha, self.plan.sr);
+                }
             }
         }
     }
@@ -227,7 +249,7 @@ impl Engine {
             .zip(&self.plan.controls)
             .zip(&mut self.plan.cells)
         {
-            if !b.on {
+            if !b.on || (self.plan.linear.is_some() && !b.is_dynamic()) {
                 continue;
             }
             if b.is_dynamic() {
@@ -289,7 +311,8 @@ impl Engine {
                 self.update();
             }
             self.phase = (self.phase + 1) % CHUNK;
-            let mut y = self.filter(dry, sc);
+            let input = self.plan.linear.as_mut().map_or(dry, |lp| lp.process(dry));
+            let mut y = self.filter(input, sc);
             if let Some(hq) = &mut self.plan.hq {
                 y = hq.process(&self.plan.settings, y, sc);
             }
