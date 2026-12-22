@@ -187,7 +187,7 @@ impl App {
             return;
         };
         let Some(old) = h.current.take() else { return };
-        entry.restore(self, &old.pool);
+        entry.restore(self, &old.pool, redo);
         let new = Snapshot::take(self);
         let reverse = old.trim(&new);
         let h = &mut self.core.history;
@@ -202,7 +202,7 @@ impl App {
 }
 
 impl Entry {
-    fn restore(self, app: &mut App, pool: &HashMap<u64, DeviceRef>) {
+    fn restore(self, app: &mut App, pool: &HashMap<u64, DeviceRef>, redo: bool) {
         // Racks keep the chain they show by uid, wherever the restored list puts them.
         let shown: HashMap<u64, usize> = app
             .dev_ui
@@ -306,6 +306,8 @@ impl Entry {
         {
             app.dev_ui.chain_sel.insert((ch.s.id, d.dev), c);
         }
+        // Plugins that must be loaded again go to the loader thread; the flush then skips them.
+        app.load_restored(redo);
         app.touch_structure();
         app.flush_engine();
         app.midi.set_maps(&app.sess.maps);

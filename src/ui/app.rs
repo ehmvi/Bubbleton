@@ -33,14 +33,29 @@ enum LoadWhy {
     Start,
     /// A preset (name) was applied.
     Preset(String),
+    /// Undo (false) or Redo (true) restored devices that are not loaded: only those slots are
+    /// loaded, and every device already live stays as it is.
+    Restore(bool),
 }
 
-/// What the loader thread returns: one live list per strip, in strip order.
+/// What the loader thread returns: one live list per strip, in strip order, or for
+/// [`LoadWhy::Restore`] the devices of the slots it was asked for.
 #[derive(Default)]
 struct LoadResult {
     lives: Vec<Vec<Live>>,
+    restored: Vec<(Restored, Live)>,
     failed: Vec<String>,
     missing: HashSet<String>,
+}
+
+/// One empty slot a restore loads: strip index, top-level index, the rack chain and index
+/// inside it, and the description it was loaded from.
+#[derive(Clone)]
+struct Restored {
+    strip: usize,
+    dev: usize,
+    chain: Option<(usize, usize)>,
+    desc: PluginDesc,
 }
 
 /// A running loader thread and what it was given.
@@ -873,6 +888,62 @@ impl App {
         self.request_load(LoadWhy::Preset(name.to_string()));
     }
 
+    /// The empty slots that should hold a device, are not known to be missing and whose
+    /// description passes `pick`, in strip and list order.
+    fn restore_jobs(&self, pick: impl Fn(&PluginDesc) -> bool) -> Vec<Restored> {
+        let mut jobs = Vec::new();
+        let missing = &self.missing_plugins;
+        let wanted = |p: &PluginDesc| !p.is_rack() && !missing.contains(&p.path) && pick(p);
+        for (strip, ch) in self.chans.iter().enumerate() {
+            let Some(live) = live_of(ch) else { continue };
+            for (dev, (desc, slot)) in ch.s.plugins.iter().zip(live).enumerate() {
+                match slot {
+                    Live::Unloaded if wanted(desc) && device::should_load(ch.s.active, desc.enabled, true, true) => {
+                        jobs.push(Restored {
+                            strip,
+                            dev,
+                            chain: None,
+                            desc: desc.clone(),
+                        })
+                    }
+                    Live::Rack(chains) => {
+                        let Some(cs) = &desc.chains else { continue };
+                        for (c, (chain, devs)) in cs.iter().zip(chains).enumerate() {
+                            for (i, (p, d)) in chain.plugins.iter().zip(devs).enumerate() {
+                                if d.is_none()
+                                    && wanted(p)
+                                    && device::should_load(ch.s.active, p.enabled, desc.enabled, chain.active)
+                                {
+                                    jobs.push(Restored {
+                                        strip,
+                                        dev,
+                                        chain: Some((c, i)),
+                                        desc: p.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        jobs
+    }
+
+    /// After Undo or Redo put back devices that are not loaded: when a plugin is among them,
+    /// they are loaded on the loader thread behind "LOADING PLUGINS...", as a preset's are,
+    /// so a slow or hung plugin cannot hold the window. Built-ins alone load at once in the
+    /// next engine flush. Returns whether a load was queued.
+    pub(super) fn load_restored(&mut self, redo: bool) -> bool {
+        let plugin = |p: &PluginDesc| !p.path.starts_with("builtin:");
+        if self.restore_jobs(plugin).is_empty() {
+            return false;
+        }
+        self.request_load(LoadWhy::Restore(redo));
+        true
+    }
+
     /// Queues a load of every strip's plugins. A load already running is superseded.
     fn request_load(&mut self, why: LoadWhy) {
         self.core.pending = Some(why);
@@ -894,11 +965,14 @@ impl App {
         {
             let res = l.handle.join();
             if self.core.pending.is_none() {
+                let restore = matches!(l.why, LoadWhy::Restore(_));
                 match res {
-                    Ok(lives) if l.shape == self.shape() && lives.lives.len() == self.chans.len() => {
+                    Ok(lives) if l.shape == self.shape() && (restore || lives.lives.len() == self.chans.len()) => {
                         self.install(lives, l.why, l.rate);
                     }
                     Ok(_) => self.core.pending = Some(l.why),
+                    // Each restored slot's load is caught on its own; nothing to mark here.
+                    Err(_) if restore => self.finish_load(Vec::new(), l.why),
                     Err(_) => {
                         // A panicking plugin load: mark everything missing rather than retry.
                         for c in &mut self.chans {
@@ -924,12 +998,50 @@ impl App {
     }
 
     fn spawn_loader(&mut self, why: LoadWhy) {
+        let rate = self.rate_block();
+        let shape = self.shape();
+        if matches!(why, LoadWhy::Restore(_)) {
+            let jobs = self.restore_jobs(|_| true);
+            let res = std::thread::Builder::new().name("plugin loader".into()).spawn(move || {
+                let mut result = LoadResult::default();
+                for job in jobs {
+                    // One plugin that panics while loading leaves the others to load.
+                    let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        device::load(&job.desc, rate.0, rate.1)
+                    }))
+                    .unwrap_or_else(|_| Err("Could not load".into()));
+                    let live = match loaded {
+                        Ok(dev) => Live::Dev(dev),
+                        Err(e) => {
+                            result.missing.insert(job.desc.path.clone());
+                            result.failed.push(job.desc.name.clone());
+                            Live::Missing(e)
+                        }
+                    };
+                    result.restored.push((job, live));
+                }
+                result
+            });
+            match res {
+                Ok(handle) => {
+                    self.core.loader = Some(Loader {
+                        handle,
+                        why,
+                        shape,
+                        rate,
+                    })
+                }
+                Err(e) => {
+                    eprintln!("bubbleton: cannot start the plugin loader: {e}");
+                    self.finish_load(Vec::new(), why);
+                }
+            }
+            return;
+        }
         // Devices already live (a load started again after the strips changed) are loaded
         // from their current state, not from the one they were first loaded with.
         self.sync_plugin_states();
         let descs: Vec<_> = self.chans.iter().map(|c| (c.s.active, c.s.plugins.clone())).collect();
-        let rate = self.rate_block();
-        let shape = self.shape();
         let res = std::thread::Builder::new().name("plugin loader".into()).spawn(move || {
             let mut errors = Vec::new();
             let mut result = LoadResult::default();
@@ -958,6 +1070,43 @@ impl App {
 
     fn install(&mut self, result: LoadResult, why: LoadWhy, rate: (f64, usize)) {
         let now = self.rate_block();
+        if matches!(why, LoadWhy::Restore(_)) {
+            for (job, live) in result.restored {
+                if let Live::Dev(d) = &live {
+                    self.missing_plugins.remove(&job.desc.path);
+                    if now != rate {
+                        d.imp.prepare(now.0, now.1);
+                    }
+                }
+                // The slot must still be the empty one the job was made for: edits made
+                // during the load may have moved or filled it.
+                let Some(ch) = self.chans.get_mut(job.strip) else {
+                    continue;
+                };
+                if ch.live.len() != ch.s.plugins.len() {
+                    continue;
+                }
+                let (Some(desc), Some(slot)) = (ch.s.plugins.get(job.dev), ch.live.get_mut(job.dev)) else {
+                    continue;
+                };
+                match (job.chain, slot) {
+                    (None, slot @ Live::Unloaded) if desc.path == job.desc.path => *slot = live,
+                    (Some((c, i)), Live::Rack(chains)) => {
+                        let path = desc.chains.as_ref().and_then(|cs| cs.get(c)?.plugins.get(i));
+                        if let Some(empty @ None) = chains.get_mut(c).and_then(|devs| devs.get_mut(i))
+                            && path.is_some_and(|p| p.path == job.desc.path)
+                            && let Live::Dev(d) = live
+                        {
+                            *empty = Some(d);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.missing_plugins.extend(result.missing);
+            self.finish_load(result.failed, why);
+            return;
+        }
         self.missing_plugins = result.missing;
         for (c, live) in self.chans.iter_mut().zip(result.lives) {
             if now != rate {
@@ -990,6 +1139,15 @@ impl App {
                     format!("Loaded preset '{name}'")
                 } else {
                     format!("Loaded '{name}', could not load: {list}")
+                };
+                self.rebuild_engine();
+            }
+            LoadWhy::Restore(redo) => {
+                self.status = match (failed.is_empty(), redo) {
+                    (true, false) => "Undone (Ctrl+Y to redo)".into(),
+                    (true, true) => "Redone".into(),
+                    (false, false) => format!("Undone, could not load: {list}"),
+                    (false, true) => format!("Redone, could not load: {list}"),
                 };
                 self.rebuild_engine();
             }

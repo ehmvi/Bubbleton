@@ -2008,6 +2008,18 @@ fn undo_flushes_pending_edits_and_clears_stale_targets() {
     assert_eq!(app.status, "Nothing to redo");
 }
 
+/// Ticks until a plugin load has finished, as the window would, for at most about 2 s.
+fn wait_for_load(app: &mut App) {
+    for _ in 0..400 {
+        app.tick();
+        if !app.loading {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the load did not finish");
+}
+
 #[test]
 fn external_plugin_settings_follow_the_live_instance_until_removal() {
     use std::sync::atomic::{AtomicBool, AtomicU8};
@@ -2054,6 +2066,9 @@ fn external_plugin_settings_follow_the_live_instance_until_removal() {
     assert!(!plugin.1.load(Ordering::Relaxed));
     act(&mut app, Action::Redo);
     assert_eq!(app.chans[0].s.plugins[0].state, "2a");
+    // The plugin was not live: Redo loads it on the loader thread.
+    assert!(app.loading);
+    wait_for_load(&mut app);
 
     app.chans[0].live[0] = Live::Dev(dev.clone());
     app.checkpoint();
@@ -2646,6 +2661,64 @@ impl device::Processor for OneByte {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+}
+
+/// A stand-in for a plugin at `path` that is live now but cannot be loaded again.
+fn fake_plugin(path: &str, byte: u8) -> DeviceRef {
+    Arc::new(device::Device {
+        path: path.into(),
+        cid: String::new(),
+        name: path.into(),
+        enabled: std::sync::atomic::AtomicBool::new(true),
+        kind: DevKind::Clap,
+        busy_ns: Default::default(),
+        imp: Box::new(OneByte(std::sync::atomic::AtomicU8::new(byte))),
+    })
+}
+
+#[test]
+fn undo_loads_plugins_on_the_loader_thread() {
+    let mut a = abc();
+    let mut rack = PluginDesc::rack();
+    rack.chains.as_mut().unwrap()[0]
+        .plugins
+        .push(PluginDesc::builtin("/missing/b.clap", "b"));
+    a.chans[0].s.plugins = vec![PluginDesc::builtin("/missing/a.clap", "a"), rack, util("U")];
+    let utility = device::load(&util("U"), 48000., 128).unwrap();
+    a.chans[0].live = vec![
+        Live::Dev(fake_plugin("/missing/a.clap", 1)),
+        Live::Rack(vec![vec![Some(fake_plugin("/missing/b.clap", 2))]]),
+        Live::Dev(utility),
+    ];
+    a.touch_structure();
+    a.checkpoint();
+    exec(&mut a, Cmd::DeleteStrip(0));
+    a.flush_engine();
+    a.checkpoint();
+    act(&mut a, Action::Undo);
+    // Nothing was loaded inside the Undo call: the loader thread does it behind the overlay.
+    assert!(a.loading);
+    assert_eq!(dev_names(&a), ["a", "Audio Effect Rack", "U"]);
+    assert!(matches!(&a.chans[0].live[..], [Live::Unloaded, Live::Rack(r), Live::Unloaded] if r[0][0].is_none()));
+    wait_for_load(&mut a);
+    assert!(matches!(&a.chans[0].live[..], [Live::Missing(_), Live::Rack(r), Live::Dev(_)] if r[0][0].is_none()));
+    assert_eq!(a.status, "Undone, could not load: a, b");
+    assert!(a.missing_plugins.contains("/missing/b.clap"));
+    // The load's own checkpoint records nothing: Redo is still there.
+    act(&mut a, Action::Redo);
+    assert_eq!(a.chans[0].s.name, "B");
+}
+
+#[test]
+fn undo_of_built_ins_alone_loads_at_once() {
+    let mut a = plugins(&["A", "B", "C", "D"]);
+    a.checkpoint();
+    exec(&mut a, Cmd::DeleteStrip(0));
+    a.flush_engine();
+    a.checkpoint();
+    act(&mut a, Action::Undo);
+    assert!(!a.loading);
+    assert!(a.chans[0].live.iter().all(|l| matches!(l, Live::Dev(_))));
 }
 
 #[test]

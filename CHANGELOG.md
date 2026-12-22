@@ -109,6 +109,8 @@ What changed in each version of Bubbleton. The format follows
   main window had already undone it) can be undone again.
 - One turn of the mouse wheel, on an RL-EQ band or anywhere else, is one step of the
   main undo instead of one step per notch.
+- Undo and Redo load the plugins they bring back behind "LOADING PLUGINS...", as a preset
+  does, instead of freezing the window until every plugin has loaded.
 
 - Send letters now sit beside the knobs in the expanded mixer so the arcs stay clear of the labels.
 - A NaN or infinite sample from a plugin no longer becomes full-scale DC in the Limiter, and
