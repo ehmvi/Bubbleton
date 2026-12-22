@@ -10,7 +10,9 @@ use std::time::Duration;
 
 /// State owned by this module.
 #[derive(Default)]
-pub struct State {}
+pub struct State {
+    pub(super) monitor: super::perfmon::State,
+}
 
 /// Top panel height, exact.
 pub const TOP_H: f32 = 28.0;
@@ -189,7 +191,7 @@ fn indicators(app: &mut App, ui: &mut egui::Ui) {
     ui.painter()
         .text(rect.center(), Align2::CENTER_CENTER, text, FontId::monospace(11.5), c);
     if resp.on_hover_text(CPU_TIP).clicked() {
-        app.perf_ui.open = !app.perf_ui.open;
+        app.top_ui.monitor.open = !app.top_ui.monitor.open;
     }
 
     let (rect, _) = ui.allocate_exact_size(vec2(8.0, 18.0), Sense::hover());

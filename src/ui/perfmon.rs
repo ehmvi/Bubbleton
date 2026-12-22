@@ -104,6 +104,23 @@ impl Row<'_> {
         }
     }
 
+    /// Returns true if this row's power switch changed.
+    fn show(&self, ui: &mut egui::Ui, percent: f32, rate: f64) -> bool {
+        ui.horizontal(|ui| {
+            bar(ui, vec2(60.0, 10.0), percent / 25.0, false);
+            ui.label(format!("{percent:.1} %"));
+        });
+        let mut on = self.desc.enabled;
+        let toggled = ui.add(egui::Checkbox::without_text(&mut on)).changed();
+        ui.label(&self.desc.name);
+        ui.label(device_type(&self.desc.path));
+        ui.label(&self.location);
+        ui.label(self.latency(rate));
+        ui.label(self.status());
+        ui.end_row();
+        toggled
+    }
+
     fn latency(&self, rate: f64) -> String {
         match self.instance {
             Some(d) => format!("{:.1} ms", d.imp.latency_samples() as f64 / rate * 1000.0),
@@ -162,12 +179,12 @@ fn bar(ui: &mut egui::Ui, size: egui::Vec2, fraction: f32, hot: bool) {
 }
 
 pub(super) fn show(app: &mut App, ui: &mut egui::Ui) {
-    if !app.perf_ui.open {
+    if !app.top_ui.monitor.open {
         return;
     }
     let rate = app.rate_block().0;
     let load = app.engine.cpu.get();
-    let state = &mut app.perf_ui;
+    let state = &mut app.top_ui.monitor;
     state.sample(Instant::now(), &app.chans);
     let mut open = state.open;
     let mut toggle = None;
@@ -204,21 +221,9 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui) {
                             }
                             ui.end_row();
                             rows(&app.chans, |row| {
-                                let percent = state.percent(row.instance);
-                                ui.horizontal(|ui| {
-                                    bar(ui, vec2(60.0, 10.0), percent / 25.0, false);
-                                    ui.label(format!("{percent:.1} %"));
-                                });
-                                let mut on = row.desc.enabled;
-                                if ui.add(egui::Checkbox::without_text(&mut on)).changed() {
+                                if row.show(ui, state.percent(row.instance), rate) {
                                     toggle = Some(row.loc);
                                 }
-                                ui.label(&row.desc.name);
-                                ui.label(device_type(&row.desc.path));
-                                ui.label(&row.location);
-                                ui.label(row.latency(rate));
-                                ui.label(row.status());
-                                ui.end_row();
                             });
                         });
                 });
@@ -300,7 +305,7 @@ mod tests {
             panic!()
         };
         let d = cs[0][0].as_ref().unwrap();
-        let sample = &mut app.perf_ui;
+        let sample = &mut app.top_ui.monitor;
         let start = sample.last;
         let at = |ms| start + Duration::from_millis(ms);
         d.busy_ns.store(30_000_000, Ordering::Relaxed);

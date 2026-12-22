@@ -423,7 +423,7 @@ mod headless {
         run(&mut app, &ctx, vec![], 3, &mut frame);
         let cpu = egui::pos2(1060.0, 13.0);
         click(&mut app, &ctx, cpu);
-        assert!(app.perf_ui.open);
+        assert!(app.top_ui.monitor.open);
         run(&mut app, &ctx, vec![], 3, &mut frame);
         let out = ctx.run_ui(input(ctx.input(|i| i.time) + 0.033, vec![]), |ui| frame(&mut app, ui));
         let center = |label| {
@@ -446,7 +446,7 @@ mod headless {
         };
         assert!(chains[0][0].is_none());
         click(&mut app, &ctx, cpu);
-        assert!(!app.perf_ui.open);
+        assert!(!app.top_ui.monitor.open);
     }
 
     /// Hover texts of the top bar (screens 29c, 29d) appear after resting on the widget.

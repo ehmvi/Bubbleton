@@ -5,7 +5,7 @@
 //! Frame order (`frame::frame`, spec `ui-main` section 2.1):
 //! `App::tick` -> loading overlay -> shortcuts -> dropped files -> `topbar::show` ->
 //! status bar -> `devices::show` -> `mixer::show` -> `ops::run` (queued commands) ->
-//! `prefs::show`, `browser::show`, `dialogs::show` -> `strip::map_overlay` ->
+//! `prefs::show`, `browser::show`, `dialogs::show`, `perfmon::show` -> `strip::map_overlay` ->
 //! `ops::run` again (commands queued by the windows) -> `App::flush_engine`.
 use crate::audio::Backend;
 use crate::device::Live;
@@ -213,7 +213,6 @@ pub struct App {
     pub core: app::State,
     pub frame_ui: frame::State,
     pub top_ui: topbar::State,
-    perf_ui: perfmon::State,
     pub mixer_ui: mixer::State,
     pub strip_ui: strip::State,
     pub dev_ui: devices::State,
@@ -259,7 +258,6 @@ impl App {
             core: Default::default(),
             frame_ui: Default::default(),
             top_ui: Default::default(),
-            perf_ui: Default::default(),
             mixer_ui: Default::default(),
             strip_ui: Default::default(),
             dev_ui: Default::default(),
