@@ -73,8 +73,11 @@ impl Cascade {
 
 fn output(settings: &Settings) -> Frame {
     let g = amp(settings.output + settings.auto_gain_db()) * if settings.invert { -1. } else { 1. };
-    let (r, l) = ((settings.pan + 1.) * FRAC_PI_4).sin_cos();
-    [l, r].map(|v| g * (SQRT_2 * v).min(1.))
+    if settings.pan == 0. {
+        return [g; 2];
+    }
+    let (r, l) = (((settings.pan + 1.) * FRAC_PI_4) as f32).sin_cos();
+    [l, r].map(|v| g * (SQRT_2 * v as f64).clamp(0., 1.))
 }
 
 /// Built on the control thread. Values exchanged by install are reclaimed there too.
@@ -356,6 +359,41 @@ mod tests {
             },
             48000.,
         )
+    }
+
+    #[test]
+    fn smoothed_output_invert_pan_and_auto_gain() {
+        let mut s = Settings {
+            output: 6.020599913279624,
+            pan: 1.,
+            invert: true,
+            ..Settings::default()
+        };
+        let mut e = Engine::new(Prepared::new(s.clone(), 48000.));
+        let mut l = [1.; 500];
+        let mut r = l;
+        e.process(&mut l, &mut r);
+        for (i, (a, b)) in l.iter().zip(&r).enumerate() {
+            let rem = 0.998f64.powi(i as i32 + 1);
+            assert!((*a as f64 - rem).abs() < 1e-6);
+            assert!((*b as f64 - (-2. + 3. * rem)).abs() < 1e-6);
+        }
+        s.pan = -1.;
+        s.invert = false;
+        s.output = 0.;
+        s.auto_gain = true;
+        s.bands.push(Band {
+            f: Filter {
+                shape: Shape::LowShelf,
+                hz: 20. * 1000f64.sqrt(),
+                gain: 12.,
+                ..Filter::default()
+            },
+            ..Band::default()
+        });
+        let target = output(&s);
+        assert!((target[0] - amp(-6.)).abs() < 1e-10);
+        assert_eq!(target[1], 0.);
     }
 
     #[test]
