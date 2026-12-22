@@ -29,6 +29,7 @@ What changed in each version of Bubbleton. The format follows
 
 ### Fixed
 
+- RL-EQ Linear Phase spreads its work evenly, so high resolutions no longer cause periodic CPU spikes.
 - RL-EQ bands set near or above half the sample rate no longer add peaks or dips lower down.
 - CLAP plugins no longer drop notes, or let dry audio through, when their editor changes parameters
   during playback.
