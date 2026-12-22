@@ -62,7 +62,6 @@ What changed in each version of Bubbleton. The format follows
 ### Changed
 
 - The mixer draws at most about 60 frames per second and wakes less often in the tray.
-- The RL-2A window title names the strip the device sits on.
 - IR Capture measures with a steady noise at -20 dB instead of a single click, which gives
   cleaner impulse responses. A capture takes three times its Length, at least about 1 s,
   and the status shows how long. The strip stays silent meanwhile.
@@ -81,72 +80,14 @@ What changed in each version of Bubbleton. The format follows
 ### Fixed
 
 - A strip name too long for its header ends with "…" instead of being cut mid-letter.
-- A WAV file with a damaged level mark (zero, negative or absurd) loads as an ordinary file
-  in the IR Loader instead of being silenced, inverted or played far too loud.
 - Incomplete built-in settings no longer restore just some of the controls.
 - MIDI ports whose names carry stray characters at the end, or that are listed twice, show
   once under a clean name, and ports ticked under such names stay ticked.
-- Learn Noise in Voice Cleaner and Adaptive Gate no longer drops pieces of its recording
-  while the mixer window redraws.
-- RL-EQ settings from a newer version load with Stereo or Zero Latency in place of a channel
-  or phase mode it does not know, instead of losing every band.
-- The RL-2A window is titled with its strip's name instead of a number.
-- Voice Cleaner keeps its forget button while it relearns the room.
-- Voice Cleaner's Learn row tooltip states how many bands it actually learned.
-- Delay compensation follows a CLAP plugin that changes its own latency.
+- Learn Noise in Adaptive Gate no longer drops pieces of its recording while the mixer
+  window redraws.
 - Rescan reports a plugin whose path is not valid UTF-8 as such, without trying to open it.
-- A CLAP plugin reached through two folders or a link now loads from both paths.
-- An RL-EQ state saved while Listen was held no longer loads with the band stuck in Listen.
-- The RL-2A output meter keeps its reading when the processor recovers from invalid input.
-- A cut-short RL-2A state is ignored as a whole instead of restoring some controls.
-- RL-EQ Linear Phase spreads its work evenly, so high resolutions no longer cause periodic CPU spikes.
-- RL-EQ bands set near or above half the sample rate no longer add peaks or dips lower down.
-- CLAP plugins no longer drop notes, or let dry audio through, when their editor changes parameters
-  during playback.
-- Silent strips wake when you enable or edit a device, so generators can start without input.
-- RL-2A now applies the intended high-frequency roll-off in its detector.
-- Steep RL-EQ shelves, tilts and bells follow the displayed curve without unintended dips.
-- Moving mixer controls no longer waits for a busy CLAP editor to report latency.
 - Rescan retries plugins that failed to open and lists their paths in the status bar.
-  A crashed or stalled CLAP or VST3 plugin no longer prevents scanning the next module.
-- Deleting RL-EQ bands from the band bar or the right-click menu no longer crashes while the
-  band box shows another band, and a menu over a band no longer highlights that band.
-- A Shift-selected range of devices keeps naming the same devices when a device inside it is
-  deleted or a plugin is dropped into it, so Delete and Copy never take a device you did not select.
-- Undo and Redo keep the chain each rack shows, and show the chain of the selected device,
-  instead of turning every rack back to its first chain.
-- A rack added from the browser is selected alone, so Delete no longer takes the devices that
-  were Ctrl-selected before it along with it.
-- In the RL-EQ window, an edit made after an Undo that found nothing to change (because the
-  main window had already undone it) can be undone again.
-- One turn of the mouse wheel, on an RL-EQ band or anywhere else, is one step of the
-  main undo instead of one step per notch.
-- Undo and Redo load the plugins they bring back behind "LOADING PLUGINS...", as a preset
-  does, instead of freezing the window until every plugin has loaded.
-- Deleting plugins, or loading a preset, no longer waits on the window for every removed
-  plugin to report its settings for Undo. A plugin that never answers keeps its last saved
-  settings in the undo history.
-- Undoing or redoing a preset load no longer fades the strips it brings back from the
-  levels of the strips they replace, nor keeps their held notes and loudness.
-- Dragging bands of an RL-EQ in Linear Phase no longer slows the windows down: the filters
-  are built in the background while the curve follows the mouse at once.
-- Escape in an RL-EQ text box only cancels the typing; the selected bands stay selected.
-- The RL-EQ window's hint and status messages end with "…" when the window is too narrow,
-  instead of being cut off mid-word at the edge.
-- The RL-EQ top bar keeps its captions at 10 pt or more in one size at any window width,
-  shortening them ("Zero Lat.", "Spec. HQ") instead of shrinking the text.
-- "Click to open" on an RL-EQ tile sits in its own strip under the miniature curve, and is
-  left out when the tile is too short for both, so the curve never runs through it.
-- The RL-EQ Gain Scale and Density fields show their level as a bar along the bottom edge in
-  the theme's accent colour, so the caption is never split across the fill and the level
-  stays visible in the light theme.
-- The 13 RL-EQ band colours are easier to tell apart in every built-in theme, Classic Light
-  above all, and the analyser spectrum is drawn dark or light enough to stand out on the graph.
-- Undo no longer looks again for plugins that could not be found, which showed the loading
-  overlay on every undo in a session with a missing plugin.
-- Dropping several plugins of which more than one fails to load now says how many failed and
-  names the first ones, instead of showing only the last error.
-
+  A crashed or stalled VST3 plugin no longer prevents scanning the next one.
 - Send letters now sit beside the knobs in the expanded mixer so the arcs stay clear of the labels.
 - A NaN or infinite sample from a plugin no longer becomes full-scale DC in the Limiter, and
   the IR Loader's convolver and IR Capture read such samples as silence.
@@ -177,35 +118,12 @@ What changed in each version of Bubbleton. The format follows
   replaced no longer runs the mixer beside its successor.
 - The single-instance listener no longer uses a full CPU core when it cannot accept
   connections.
-- Undo no longer freezes the window while it brings back a plugin that had failed to load:
-  the plugin shows as missing at once. A plugin switched on loads behind the loading screen.
 - Inserting, pasting or duplicating a plugin, and adding a saved rack with plugins, no longer
   freezes the window while a slow plugin loads: it loads behind the loading screen.
-- The Strobe Tuner's A4 box no longer covers the detected frequency; the reading shrinks to fit
-  above it.
-- The A4 box fills the share of its value like the other value bars, so it is clearly editable.
-- The RL-EQ band bar, band box and bottom bar use one text size; a caption too long for its cell shortens its name ("Thr", "Rel") instead of shrinking.
-- The RL-EQ phase-mode buttons shorten their names together ("Zero Lat.", "Natural", "Linear"), never one alone.
-- The RL-EQ hint fits whole at 1000 pt; narrower windows show fewer hints, never a cut one, and the
-  hover tip holds the full help.
-- RL-EQ band numbers fit their handle at one size: a handle grows for two and three digits
-  instead of "100" shrinking.
-- The RL-EQ band box and band bar are opaque: handles and graph labels no longer show through.
-- The RL-EQ graph marks Nyquist with a dashed line instead of shading above it, so the dB labels
-  sit on the graph background in every theme.
-- Undo and Redo look disabled and do nothing when there is nothing to undo or redo, in the Edit
-  menu and in the RL-EQ top bar.
 - Menu shortcuts are right-aligned the same way in every menu (File, Create, Edit, Options and
   a strip's right-click menu) instead of being padded with spaces.
 - Selected rows in the plugin browser pick their text colour from the theme so it reads at
   4.5:1 or more on the selection fill; orange built-in and rack names no longer vanish on it.
-- The Performance Monitor's columns are clearly apart, its load and latency numbers are
-  right-aligned, and its row stripes run to the window's edge.
-- RL-2A tiles: digits too short for whole seven-segment strokes (under 18 pt) use the ordinary
-  font, digits read at 4.5:1 on the field, and unlit segments stay between 1.5:1 and 3:1. A long
-  device chain no longer makes its tiles shorter: the scroll bar runs under them.
-- Imported .ask themes keep black labels on lit buttons at 4.5:1, and the RL-2A's unlit
-  segments, VU blocks and meter colours at 1.5:1 or more on its field.
 - The Adaptive Gate shortens its "Mute the strings first" hint where the tile is too narrow
   for it, instead of cutting it at the edge.
 - Toggles in device tiles grow to fit their value: IR Capture's "32-bit float" is no longer

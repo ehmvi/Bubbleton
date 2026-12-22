@@ -13,13 +13,16 @@ This page covers platform details, file locations, Nix setup, and known limits.
   in that graph share a single sample rate with no extra resampling. Plugin editors open in X11
   windows (through XWayland on Wayland). Closing the window hides Bubbleton to the system tray;
   the XDG autostart entry starts `bubbleton --tray` and is enabled on first launch.
-- **Native plugins**: Bubbleton loads native VST3 bundles and VST2 plugins matching the running
-  CPU architecture (`.vst3`/`.vst` on macOS, `.vst3`/`.so` on Linux). Missing plugins stay in
+- **Programs as sources and destinations (Linux)**: with PipeWire and WirePlumber, **Audio From**
+  and **Audio To** also list running programs. Audio tracks and returns then appear in other
+  programs' sound settings under their strip names. Without WirePlumber the lists show devices only.
+- **Native plugins**: Bubbleton loads native CLAP plugins, VST3 bundles and VST2 plugins matching
+  the running CPU architecture (`.clap`/`.vst3`/`.vst` on macOS, `.clap`/`.vst3`/`.so` on Linux). Missing plugins stay in
   their chains without losing their saved state until replaced or deleted.
 - **Offline by design**: Bubbleton makes no network requests and has no automatic update check.
 - **Themes**: Bubbleton ships with `Classic Dark` (default), `Classic Light`, `Cool Dark`, and
-  `Warm Dark`, all with `scanlines: 0`. Custom `.json` theme files can be dropped onto the window
-  or placed in `Documents/Bubbleton/Themes`.
+  `Warm Dark`, all with `scanlines: 0`. Custom `.json` theme files and Ableton Live `.ask` themes (Live 10
+  and newer) can be dropped onto the window or placed in `Documents/Bubbleton/Themes`.
 
 ## Where files live
 
@@ -35,8 +38,8 @@ On **macOS**:
 | Custom themes | `~/Documents/Bubbleton/Themes` |
 | Impulse responses | `~/Documents/Bubbleton/Impulse Responses` |
 
-Default macOS plugin folders: `~/Library/Audio/Plug-Ins/{VST3,VST}` and
-`/Library/Audio/Plug-Ins/{VST3,VST}`.
+Default macOS plugin folders: `~/Library/Audio/Plug-Ins/{VST3,VST,CLAP}` and
+`/Library/Audio/Plug-Ins/{VST3,VST,CLAP}`.
 
 On **Linux**:
 
@@ -57,6 +60,8 @@ XDG user folder `DOCUMENTS` when set.
 Default Linux plugin folders: `~/.vst3`, `~/.vst`, `/usr/lib/vst3`, `/usr/lib/vst`,
 `/usr/local/lib/vst3`, `/usr/local/lib/vst`, `~/.nix-profile/lib/{vst3,vst}`,
 `/etc/profiles/per-user/$USER/lib/{vst3,vst}`, and `/run/current-system/sw/lib/{vst3,vst}`.
+CLAP plugins are also found in `~/.clap`, `/usr/lib/clap`, `/usr/local/lib/clap` and the folders
+in `CLAP_PATH`.
 
 ## Command line & multiple instances
 
