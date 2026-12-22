@@ -822,7 +822,11 @@ mod tests {
         let calls = Mutex::new(Vec::<String>::new());
         let mut probe = |p: &str| {
             calls.lock().push(p.to_string());
-            super::super::vst3::probe(p)
+            if crate::device::is_clap_path(p) {
+                super::super::clap::probe(p)
+            } else {
+                super::super::vst3::probe(p)
+            }
         };
         let mut probes = Probes {
             is_vst2: &super::super::vst2::looks_like_vst2,
@@ -849,9 +853,12 @@ mod tests {
         ]
         .concat();
         assert_eq!(bundles.len(), 24);
+        let clap_files = files(&zam.join("clap"), "clap");
+        assert_eq!(clap_files.len(), 19);
 
         // Every VST2 file once, named by its stem, never loaded.
-        let v2: Vec<&Entry> = l.iter().filter(|e| !e.vst3).collect();
+        let is_clap = |e: &Entry| crate::device::is_clap_path(&e.path);
+        let v2: Vec<&Entry> = l.iter().filter(|e| !e.vst3 && !is_clap(e)).collect();
         assert_eq!(v2.len(), vst2_files.len(), "{v2:#?}");
         for f in &vst2_files {
             let e = v2.iter().find(|e| e.path == s(f)).unwrap();
@@ -861,7 +868,12 @@ mod tests {
         // Every bundle probed once and listed with its classes; the broken one gives nothing.
         let mut probed = calls.lock().clone();
         probed.sort();
-        let mut expect: Vec<String> = bundles.iter().map(|b| s(b)).chain([s(&broken)]).collect();
+        let mut expect: Vec<String> = bundles
+            .iter()
+            .chain(&clap_files)
+            .map(|b| s(b))
+            .chain([s(&broken)])
+            .collect();
         expect.sort();
         assert_eq!(probed, expect);
         for b in &bundles {
@@ -872,6 +884,12 @@ mod tests {
                 assert_eq!(e.cid.len(), 32);
                 assert!(e.cid.chars().all(|c| c.is_ascii_digit() || ('A'..='F').contains(&c)));
             }
+        }
+        // Every CLAP file probed once and listed with a named plugin and its descriptor id.
+        for f in &clap_files {
+            let es: Vec<&Entry> = l.iter().filter(|e| e.path == s(f)).collect();
+            assert!(!es.is_empty(), "no plugin in {f:?}");
+            assert!(es.iter().all(|e| !e.vst3 && !e.name.is_empty() && !e.cid.is_empty()));
         }
         assert!(l.iter().all(|e| e.path != s(&broken)));
         assert!(l.iter().all(|e| !e.path.contains("/Contents/")));
@@ -893,7 +911,7 @@ mod tests {
 
         // The cache holds only successful probes.
         let cache = persist::load_scan_cache_from(&cache_file);
-        assert_eq!(cache.len(), bundles.len());
+        assert_eq!(cache.len(), bundles.len() + clap_files.len());
         assert!(!cache.contains_key(&s(&broken)));
         assert!(cache.values().all(|(m, z, _)| *m > 0 && *z > 0));
 
