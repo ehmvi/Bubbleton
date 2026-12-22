@@ -1,4 +1,5 @@
 //! Registry listeners run on the PipeWire loop. Only the worker ever takes its lock.
+use super::{Device, Dir, node_name};
 use crate::audio::pw::{self, Lib, SpaDict, SpaHook};
 use parking_lot::Mutex;
 use std::cell::UnsafeCell;
@@ -53,6 +54,7 @@ struct Shared {
 /// One connection, owned and dropped on the worker. All callbacks finish before
 /// the boxed listener data and hooks are freed.
 pub struct Connection {
+    devices: HashMap<(u64, Dir), Export>,
     lib: &'static Lib,
     tl: *mut c_void,
     ctx: *mut c_void,
@@ -119,7 +121,12 @@ unsafe extern "C" fn on_global(
         let kind = match type_name.as_str() {
             pw::TYPE_NODE => Kind::Node,
             pw::TYPE_CLIENT => Kind::Client,
-            pw::TYPE_METADATA if items.get("metadata.name").map(String::as_str) == Some("default") => Kind::Metadata,
+            pw::TYPE_METADATA
+                if items.contains_key("client.id")
+                    && items.get("metadata.name").map(String::as_str) == Some("default") =>
+            {
+                Kind::Metadata
+            }
             pw::TYPE_PORT => {
                 let mut s = sh.snap.lock();
                 s.ports.insert(id, items);
@@ -274,6 +281,7 @@ impl Connection {
                 return None;
             }
             let mut conn = Self {
+                devices: HashMap::new(),
                 lib,
                 tl,
                 ctx: ptr::null_mut(),
@@ -326,6 +334,10 @@ impl Drop for Connection {
         unsafe {
             let lib = self.lib;
             (lib.pw_thread_loop_stop)(self.tl);
+            for (_, d) in self.devices.drain() {
+                (lib.pw_proxy_destroy)(d.proxy);
+                (lib.pw_impl_node_destroy)(d.node);
+            }
             for (_, mut b) in self.shared.bound.get_mut().drain() {
                 b.hook.remove();
                 (lib.pw_proxy_destroy)(b.proxy);
@@ -343,6 +355,126 @@ impl Drop for Connection {
                 (lib.pw_context_destroy)(self.ctx);
             }
             (lib.pw_thread_loop_destroy)(self.tl);
+        }
+    }
+}
+
+struct Export {
+    node: *mut c_void,
+    proxy: *mut c_void,
+    name: String,
+}
+
+impl Connection {
+    /// Reconcile devices in place. The server sees only exported client nodes,
+    /// so even abrupt process termination removes them all.
+    pub fn set_devices(&mut self, wanted: &[Device]) {
+        let obsolete: Vec<_> = self
+            .devices
+            .keys()
+            .copied()
+            .filter(|key| !wanted.iter().any(|d| (d.win, d.dir) == *key))
+            .collect();
+        for (w, dir) in obsolete {
+            self.remove_device(w, dir);
+        }
+        for d in wanted {
+            if self.devices.get(&(d.win, d.dir)).is_none_or(|old| old.name != d.name) {
+                let _ = self.set_device(d.win, d.dir, &d.name);
+            }
+        }
+    }
+    fn locked<R>(&self, f: impl FnOnce() -> R) -> R {
+        unsafe { (self.lib.pw_thread_loop_lock)(self.tl) };
+        let r = f();
+        unsafe { (self.lib.pw_thread_loop_unlock)(self.tl) };
+        r
+    }
+
+    /// Creates the strip's device, or renames it when it exists. `name` is the unique visible
+    /// name (strip name, "Drums 2" for the second "Drums").
+    fn set_device(&mut self, win: u64, dir: Dir, name: &str) -> Result<(), String> {
+        if let Some(d) = self.devices.get(&(win, dir)) {
+            let node = d.node;
+            let p = pw::props(self.lib, &[("node.description", name), ("node.nick", name)]).ok_or("invalid name")?;
+            let r = self.locked(|| unsafe {
+                let r = (self.lib.pw_impl_node_update_properties)(node, &(*p).dict);
+                (self.lib.pw_properties_free)(p);
+                r
+            });
+            if r < 0 {
+                return Err(format!("rename failed: {r}"));
+            }
+            if let Some(d) = self.devices.get_mut(&(win, dir)) {
+                name.clone_into(&mut d.name);
+            }
+            return Ok(());
+        }
+        let nn = node_name(win, dir);
+        let class = if dir == Dir::Play {
+            "Audio/Sink"
+        } else {
+            "Audio/Source/Virtual"
+        };
+        let p = pw::props(
+            self.lib,
+            &[
+                ("factory.name", "support.null-audio-sink"),
+                ("node.name", &nn),
+                ("node.description", name),
+                ("node.nick", name),
+                ("media.class", class),
+                ("audio.position", "[ FL FR ]"),
+                ("monitor.channel-volumes", "true"),
+                ("device.icon-name", "audio-card"),
+                // Priority alone loses when the last hardware device disappears.
+                // WirePlumber excludes smart filters from automatic selection.
+                // Disable automatic insertion into other streams' paths as well.
+                ("priority.session", "-100000"),
+                ("node.link-group", &nn),
+                ("filter.smart", "true"),
+                ("filter.smart.disabled", "true"),
+                ("filter.smart.targetable", "true"),
+            ],
+        )
+        .ok_or("invalid properties")?;
+        let lib = self.lib;
+        let (ctx, core) = (self.ctx, self.core);
+        let dev = self.locked(|| unsafe {
+            let fname = c"adapter";
+            let f = (lib.pw_context_find_factory)(ctx, fname.as_ptr());
+            if f.is_null() {
+                (lib.pw_properties_free)(p);
+                return Err("no adapter factory in the client context".to_string());
+            }
+            let ty = c"PipeWire:Interface:Node";
+            // The factory takes ownership of `p`.
+            let node = (lib.pw_impl_factory_create_object)(f, ptr::null_mut(), ty.as_ptr(), pw::VERSION_NODE, p, 0);
+            if node.is_null() {
+                return Err("adapter create_object failed".to_string());
+            }
+            let proxy = (lib.pw_core_export)(core, ty.as_ptr(), ptr::null(), node, 0);
+            if proxy.is_null() {
+                (lib.pw_impl_node_destroy)(node);
+                return Err("pw_core_export failed".to_string());
+            }
+            Ok(Export {
+                node,
+                proxy,
+                name: name.into(),
+            })
+        })?;
+        self.devices.insert((win, dir), dev);
+        Ok(())
+    }
+
+    fn remove_device(&mut self, win: u64, dir: Dir) {
+        if let Some(d) = self.devices.remove(&(win, dir)) {
+            let lib = self.lib;
+            self.locked(|| unsafe {
+                (lib.pw_proxy_destroy)(d.proxy);
+                (lib.pw_impl_node_destroy)(d.node);
+            });
         }
     }
 }
