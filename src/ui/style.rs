@@ -193,6 +193,36 @@ pub fn mono(size: f32) -> FontId {
     FontId::monospace(size)
 }
 
+/// `text` as it fits in `width` points in `font`: whole, or cut and ended with "…".
+pub fn elide(ui: &egui::Ui, text: &str, font: FontId, width: f32) -> String {
+    let fits = |s: String| {
+        ui.painter()
+            .layout_no_wrap(s, font.clone(), egui::Color32::WHITE)
+            .size()
+            .x
+            <= width
+    };
+    if fits(text.to_owned()) {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let cut = |n: usize| chars[..n].iter().collect::<String>().trim_end().to_owned() + "…";
+    // The longest prefix that fits with the ellipsis.
+    let (mut lo, mut hi) = (0, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if fits(cut(mid)) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 && !fits("…".into()) {
+        return String::new();
+    }
+    cut(lo)
+}
+
 /// A label text in the theme's `dim` colour (help texts).
 pub fn dim_text(s: impl Into<String>) -> egui::RichText {
     egui::RichText::new(s.into()).color(col(theme().dim))

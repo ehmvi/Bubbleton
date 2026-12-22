@@ -80,6 +80,7 @@ What changed in each version of Bubbleton. The format follows
 
 ### Fixed
 
+- A strip name too long for its header ends with "…" instead of being cut mid-letter.
 - A WAV file with a damaged level mark (zero, negative or absurd) loads as an ordinary file
   in the IR Loader instead of being silenced, inverted or played far too loud.
 - Incomplete built-in settings no longer restore just some of the controls.

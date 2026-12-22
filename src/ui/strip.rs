@@ -1,6 +1,6 @@
 //! One mixer strip of any kind, and the MIDI Map Mode overlay.
 //! Spec: `ui-strip`, `midi` section 2.6.
-use super::style::{col, col_a, mono, theme};
+use super::style::{col, col_a, elide, mono, theme};
 use super::topbar::menu_item;
 use super::widgets::{self, BoxOut, TEXT_PT};
 use super::{Action, App, Cmd, ops};
@@ -683,6 +683,13 @@ fn pan_edit(pan: f32, o: &BoxOut) -> Option<f32> {
     (o.drag != 0.0).then(|| from_pos((pan + 1.0) / 2.0 + o.drag))
 }
 
+/// Room for the name in a strip header: from its left inset (after a group's fold arrow) to
+/// the same inset on the right.
+fn header_name_width(g: &Geo, kind: Kind) -> f32 {
+    let left = if kind == Kind::Group { 15.0 } else { 3.0 };
+    (g.header.width() - left - 3.0).max(0.0)
+}
+
 fn draw_header(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, hc: [u8; 3]) {
     let (sid, kind) = (app.chans[i].s.id, app.chans[i].s.kind);
     let clip = ui.clip_rect();
@@ -703,6 +710,8 @@ fn draw_header(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, hc: [u8; 3])
         _ => app.chans[i].s.name.clone(),
     };
     let name_x = if kind == Kind::Group { g.x0 + 15.0 } else { g.x0 + 3.0 };
+    // A name longer than the header ends with an ellipsis; the full name shows while renaming.
+    let name = elide(ui, &name, mono(11.0), header_name_width(g, kind));
     let renaming = matches!(app.rename, Some((r, _)) if r == i);
     if renaming {
         rename_field(app, ui, i, g);
@@ -1879,5 +1888,29 @@ mod tests {
                 }
             }
         }
+    }
+    /// A long name is cut to the header with an ellipsis, a short one is drawn whole, and a
+    /// group leaves room for its fold arrow.
+    #[test]
+    fn header_names_fit_the_strip() {
+        let ctx = egui::Context::default();
+        let g = default_geo();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let width = |s: &str| {
+                ui.painter()
+                    .layout_no_wrap(s.into(), mono(11.0), Color32::WHITE)
+                    .size()
+                    .x
+            };
+            for kind in [Kind::Track, Kind::Group, Kind::Return] {
+                let room = header_name_width(&g, kind);
+                let long = elide(ui, "Talkback Microphone", mono(11.0), room);
+                assert!(long.ends_with('…') && width(&long) <= room, "{long:?} in {room}");
+                assert!("Talkback Microphone".starts_with(long.trim_end_matches('…')));
+                assert_eq!(elide(ui, "Keys", mono(11.0), room), "Keys");
+            }
+            assert!(header_name_width(&g, Kind::Group) < header_name_width(&g, Kind::Track));
+        });
+        output.textures_delta.clear();
     }
 }
