@@ -2722,11 +2722,13 @@ fn undo_of_built_ins_alone_loads_at_once() {
 }
 
 /// A plugin whose state call waits until `open` is set.
+#[cfg(target_os = "linux")]
 struct Gated {
     byte: u8,
     open: Arc<std::sync::atomic::AtomicBool>,
 }
 
+#[cfg(target_os = "linux")]
 impl device::Processor for Gated {
     fn prepare(&self, _: f64, _: usize) {}
     fn process(&self, _: &mut [f32], _: &mut [f32]) {}
