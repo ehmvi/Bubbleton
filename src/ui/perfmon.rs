@@ -3,7 +3,7 @@ use super::style::{col, dim_text, theme};
 use super::{App, Channel, Cmd, DevLoc};
 use crate::device::{self, Device, DeviceRef, Live};
 use crate::model::PluginDesc;
-use eframe::egui::{self, Sense, vec2};
+use eframe::egui::{self, Align, Layout, Sense, vec2};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
@@ -105,18 +105,18 @@ impl Row<'_> {
     }
 
     /// Returns true if this row's power switch changed.
-    fn show(&self, ui: &mut egui::Ui, percent: f32, rate: f64) -> bool {
+    fn show(&self, ui: &mut egui::Ui, percent: f32, rate: f64, right: f32) -> bool {
         ui.horizontal(|ui| {
             bar(ui, vec2(60.0, 10.0), percent / 25.0, false);
-            ui.label(format!("{percent:.1} %"));
+            number(ui, LOAD_W, format!("{percent:.1} %"));
         });
         let mut on = self.desc.enabled;
         let toggled = ui.add(egui::Checkbox::without_text(&mut on)).changed();
         ui.label(&self.desc.name);
         ui.label(device_type(&self.desc.path));
         ui.label(&self.location);
-        ui.label(self.latency(rate));
-        ui.label(self.status());
+        number(ui, LATENCY_W, self.latency(rate));
+        last(ui, self.status(), right);
         ui.end_row();
         toggled
     }
@@ -169,6 +169,32 @@ fn rows(chans: &[Channel], mut visit: impl FnMut(Row<'_>)) {
     }
 }
 
+/// Widths of the number cells: the widest load ("100.0 %") and latency ("1000.0 ms").
+const LOAD_W: f32 = 52.0;
+const LATENCY_W: f32 = 70.0;
+/// Space between the table's columns, so no cell runs into the next one.
+const COLUMN_GAP: f32 = 18.0;
+
+/// `text` right-aligned in a cell `width` wide: a column of numbers lines up on its units.
+fn number(ui: &mut egui::Ui, width: f32, text: impl Into<egui::WidgetText>) {
+    let height = ui.spacing().interact_size.y;
+    ui.allocate_ui_with_layout(vec2(width, height), Layout::right_to_left(Align::Center), |ui| {
+        // The whole width, or the grid would count only the text and overlap the next column.
+        ui.set_min_width(width);
+        ui.label(text)
+    });
+}
+
+/// The last cell of a row reaches `right`, the visible edge of the table's area, so the row
+/// stripes run the whole width.
+fn last(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>, right: f32) {
+    ui.label(text);
+    let rest = right - ui.cursor().left();
+    if rest > 0.0 {
+        ui.allocate_space(vec2(rest, 0.0));
+    }
+}
+
 fn bar(ui: &mut egui::Ui, size: egui::Vec2, fraction: f32, hot: bool) {
     let t = theme();
     let (mut rect, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -212,16 +238,22 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui) {
                 .min_scrolled_width(64.0)
                 .min_scrolled_height(64.0)
                 .show(ui, |ui| {
+                    // The scroll area's visible right edge (its content may scroll wider).
+                    let right = ui.clip_rect().right() - ui.spacing().item_spacing.x;
                     egui::Grid::new("device_usage")
                         .num_columns(7)
                         .striped(true)
+                        .spacing(vec2(COLUMN_GAP, ui.spacing().item_spacing.y))
                         .show(ui, |ui| {
-                            for heading in COLUMNS {
+                            let [cpu, on, name, kind, place, latency, parked] = COLUMNS;
+                            for heading in [cpu, on, name, kind, place] {
                                 ui.label(dim_text(heading));
                             }
+                            number(ui, LATENCY_W, dim_text(latency));
+                            last(ui, dim_text(parked), right);
                             ui.end_row();
                             rows(&app.chans, |row| {
-                                if row.show(ui, state.percent(row.instance), rate) {
+                                if row.show(ui, state.percent(row.instance), rate, right) {
                                     toggle = Some(row.loc);
                                 }
                             });
@@ -327,5 +359,91 @@ mod tests {
         assert!(weak.upgrade().is_none());
         sample.sample(at(6000), &app.chans);
         assert!(sample.samples.is_empty());
+    }
+
+    #[test]
+    fn columns_stay_apart_numbers_align_right_and_stripes_reach_the_edge() {
+        let mut app = session_with_rack();
+        app.top_ui.monitor.open = true;
+        let ctx = egui::Context::default();
+        let mut out = None;
+        for k in 0..4 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 700.0))),
+                time: Some(k as f64 * 0.05),
+                ..Default::default()
+            };
+            let mut o = ctx.run_ui(input, |ui| show(&mut app, ui));
+            o.textures_delta.clear();
+            out = Some(o);
+        }
+        let out = out.unwrap();
+        let mut texts: Vec<(String, egui::Rect)> = Vec::new();
+        let mut fills: Vec<egui::Rect> = Vec::new();
+        for c in &out.shapes {
+            match &c.shape {
+                egui::Shape::Text(t) => {
+                    texts.push((t.galley.text().to_owned(), t.galley.rect.translate(t.pos.to_vec2())))
+                }
+                // Additive colours (the stripes in egui's default look) have no alpha.
+                egui::Shape::Rect(r) if r.fill != egui::Color32::TRANSPARENT => fills.push(r.rect),
+                _ => {}
+            }
+        }
+        // The table: rows from the headings down, by their text's centre line.
+        let top = texts.iter().find(|(t, _)| t == "Latency").expect("headings").1.top() - 2.0;
+        let mut rows: Vec<Vec<&(String, egui::Rect)>> = Vec::new();
+        for text in texts.iter().filter(|(_, r)| r.top() >= top) {
+            match rows
+                .iter_mut()
+                .find(|row| (row[0].1.center().y - text.1.center().y).abs() < 3.0)
+            {
+                Some(row) => row.push(text),
+                None => rows.push(vec![text]),
+            }
+        }
+        assert_eq!(rows.len(), 6, "{rows:?}");
+        for row in &mut rows {
+            row.sort_by(|a, b| a.1.left().total_cmp(&b.1.left()));
+            for pair in row.windows(2) {
+                let gap = pair[1].1.left() - pair[0].1.right();
+                assert!(
+                    gap >= 12.0,
+                    "{:?} and {:?} are {gap} apart: {row:?}",
+                    pair[0].0,
+                    pair[1].0
+                );
+            }
+        }
+        // Each number column ends on one edge, the heading's included.
+        let edges = |pick: &dyn Fn(&str) -> bool| {
+            let x: Vec<f32> = texts
+                .iter()
+                .filter(|(t, r)| r.top() >= top && pick(t))
+                .map(|(_, r)| r.right())
+                .collect();
+            assert!(x.len() >= 5, "{x:?}");
+            assert!(x.iter().all(|e| (e - x[0]).abs() < 0.5), "{x:?}");
+        };
+        edges(&|t| t.ends_with(" %"));
+        edges(&|t| t.ends_with(" ms") || t == "-" || t == "Latency");
+        // The stripes run under the whole width of the table's area.
+        let window = fills
+            .iter()
+            .copied()
+            .max_by(|a, b| a.area().total_cmp(&b.area()))
+            .unwrap();
+        let stripes: Vec<&egui::Rect> = fills
+            .iter()
+            .filter(|r| r.top() >= top && r.height() < 30.0 && r.width() > 200.0)
+            .collect();
+        assert!(!stripes.is_empty());
+        for s in stripes {
+            assert!(
+                s.right() >= window.right() - 24.0,
+                "a stripe ends at {} of {window:?}",
+                s.right()
+            );
+        }
     }
 }

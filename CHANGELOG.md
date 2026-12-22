@@ -193,6 +193,8 @@ What changed in each version of Bubbleton. The format follows
   a strip's right-click menu) instead of being padded with spaces.
 - Selected rows in the plugin browser pick their text colour from the theme so it reads at
   4.5:1 or more on the selection fill; orange built-in and rack names no longer vanish on it.
+- The Performance Monitor's columns are clearly apart, its load and latency numbers are
+  right-aligned, and its row stripes run to the window's edge.
 
 ## [0.1.0] - 2026-12-19
 
