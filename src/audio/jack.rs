@@ -189,7 +189,10 @@ pub fn server_reachable() -> bool {
 
 /// Names of the MIDI inputs that can be ticked (physical MIDI capture ports), in a stable order.
 pub fn midi_inputs() -> Vec<String> {
-    with_client(|c| c.ports(None, Some(MIDI_TYPE), PortFlags::IS_OUTPUT | PortFlags::IS_PHYSICAL)).unwrap_or_default()
+    let ports = with_client(|c| c.ports(None, Some(MIDI_TYPE), PortFlags::IS_OUTPUT | PortFlags::IS_PHYSICAL));
+    let mut names: Vec<String> = ports.unwrap_or_default();
+    crate::midi::clean_port_names(&mut names);
+    names
 }
 
 // ---------------------------------------------------------------------------------------------
