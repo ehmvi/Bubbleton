@@ -2,7 +2,7 @@
 //! for hit testing, labels and segments at either aspect ratio.
 use super::{
     App,
-    style::{col, mono, theme},
+    style::{col, contrast, mono, theme, with_contrast},
 };
 use crate::{
     builtin::leveler::Leveler,
@@ -152,14 +152,18 @@ impl Display {
 
     fn segment(&self, points: [Pos2; 4], lit: bool, warning: bool) {
         let fill = if !lit {
-            self.t.off
+            unlit(&self.t)
         } else if warning {
-            self.t.orange
+            col(self.t.orange)
         } else {
-            self.t.cyan
+            col(self.t.cyan)
         };
-        self.p
-            .add(Shape::convex_polygon(points.to_vec(), col(fill), Stroke::NONE));
+        self.p.add(Shape::convex_polygon(points.to_vec(), fill, Stroke::NONE));
+    }
+
+    /// Digits read on the field at 4.5:1, in the hue asked for.
+    fn digit_color(&self, color: [u8; 3]) -> Color32 {
+        col(with_contrast(color, self.t.field, 4.5))
     }
 
     fn round(&self, rect: Rect, value: f32, label: &str, active: bool) {
@@ -188,7 +192,7 @@ impl Display {
             centre - vec2(0.0, 2.0) * scale,
             &format!("{value:.0}"),
             30.0 * scale,
-            col(color),
+            self.digit_color(color),
         );
         let size = if self.layout.wide { 8.0 } else { 11.0 };
         self.label(
@@ -217,11 +221,11 @@ impl Display {
             self.p.rect_filled(
                 block,
                 0.0,
-                col(if i as f32 * 5.0 < value {
-                    self.t.cyan
+                if i as f32 * 5.0 < value {
+                    col(self.t.cyan)
                 } else {
-                    self.t.off
-                }),
+                    unlit(&self.t)
+                },
             );
         }
     }
@@ -289,7 +293,13 @@ impl Display {
             self.label(layout.at(365.0, 119.0), "VU", 10.0 * s, self.t.text);
             (layout.at(274.0, 111.0), 24.0)
         };
-        digits(&self.p, centre, &format!("{db:.1}"), h * s, col(self.t.text));
+        digits(
+            &self.p,
+            centre,
+            &format!("{db:.1}"),
+            h * s,
+            self.digit_color(self.t.text),
+        );
     }
 
     fn pick(&self, ui: &mut Ui, id: egui::Id, i: usize, param: &Param, value: usize) -> bool {
@@ -321,8 +331,41 @@ impl Display {
     }
 }
 
+/// Contrast of unlit segments and blocks against the field: low enough to stay in the
+/// background, high enough to show the scale. The built-in themes' `off` lies inside it.
+pub(super) const UNLIT: std::ops::RangeInclusive<f32> = 1.5..=3.0;
+
+/// The colour of an unlit segment: the theme's `off`, moved into [`UNLIT`] against the
+/// field when a theme puts it outside.
+pub(super) fn unlit(t: &Theme) -> Color32 {
+    let ratio = contrast(col(t.off), col(t.field));
+    if ratio < *UNLIT.start() {
+        col(with_contrast(t.off, t.field, *UNLIT.start()))
+    } else if ratio > *UNLIT.end() {
+        // A tenth of the way towards the field at a time, until it is subdued enough.
+        let mut c = col(t.off);
+        while contrast(c, col(t.field)) > *UNLIT.end() {
+            c = c.lerp_to_gamma(col(t.field), 0.1);
+        }
+        c
+    } else {
+        col(t.off)
+    }
+}
+
+/// Height under which seven-segment digits merge: at 18 pt a stroke is 1.8 pt and the
+/// counters of "0" and "8" stay about 6 pt wide. Below it, digits use the ordinary font.
+pub(super) const SEGMENT_MIN_H: f32 = 18.0;
+
+/// Height of a digit in the ordinary (Hack) font, as a share of its size.
+const DIGIT_EM: f32 = 0.73;
+
 // Seven strokes in clockwise order from the top, then the middle bar.
 fn digits(p: &Painter, centre: Pos2, text: &str, h: f32, color: Color32) {
+    if h < SEGMENT_MIN_H {
+        p.text(centre, Align2::CENTER_CENTER, text, mono(h / DIGIT_EM), color);
+        return;
+    }
     const MASKS: [u8; 10] = [0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f];
     let segments = [
         [(0.08, 0.0), (0.46, 0.0)],
@@ -533,6 +576,74 @@ mod tests {
             frame(vec![press(plus4, true)]);
             assert!(frame(vec![press(plus4, false)]));
             assert_eq!(dev.imp.params()[5].get(), 2.0);
+        }
+    }
+
+    /// What `digits` draws for "-4.1" at `h` points: its texts (with their font size) and
+    /// the widths of its segment strokes.
+    fn drawn_digits(h: f32) -> (Vec<(String, f32)>, Vec<f32>) {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            digits(ui.painter(), pos2(200.0, 200.0), "-4.1", h, Color32::WHITE);
+        });
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        let mut strokes = Vec::new();
+        for c in out.shapes {
+            match c.shape {
+                Shape::Text(t) => {
+                    texts.push((t.galley.text().to_owned(), t.galley.job.sections[0].format.font_id.size))
+                }
+                Shape::LineSegment { stroke, .. } => strokes.push(stroke.width),
+                _ => {}
+            }
+        }
+        (texts, strokes)
+    }
+
+    #[test]
+    fn short_digits_use_the_ordinary_font_and_tall_ones_stay_whole() {
+        for h in [6.0, 10.0, 14.4, SEGMENT_MIN_H - 0.1] {
+            let (texts, strokes) = drawn_digits(h);
+            assert!(strokes.is_empty(), "{h}: segments drawn too short");
+            assert_eq!(texts.len(), 1, "{h}");
+            assert_eq!(texts[0].0, "-4.1");
+            // The text's digits are as tall as the segments would have been.
+            assert!((texts[0].1 * DIGIT_EM - h).abs() < 0.01, "{h}: {texts:?}");
+        }
+        for h in [SEGMENT_MIN_H, 30.0] {
+            let (texts, strokes) = drawn_digits(h);
+            assert!(texts.is_empty(), "{h}");
+            // "-" is one stroke, "4" four and "1" two.
+            assert_eq!(strokes.len(), 7, "{h}");
+            assert!(strokes.iter().all(|w| *w >= 1.8), "{h}: {strokes:?}");
+        }
+    }
+
+    #[test]
+    fn unlit_segments_are_subdued_but_visible() {
+        use crate::ui::style::{PRESETS, contrast};
+        let on_field = |t: &Theme, c: Color32| contrast(c, col(t.field));
+        for (name, t) in PRESETS {
+            let ratio = on_field(&t, unlit(&t));
+            assert!(UNLIT.contains(&ratio), "{name}: unlit at {ratio:.2}:1");
+            // The built-in themes are drawn as they are.
+            assert_eq!(unlit(&t), col(t.off), "{name}");
+            // Lit segments stand out more than unlit ones, and digits read at 4.5:1.
+            assert!(on_field(&t, col(t.cyan)) > ratio, "{name}");
+            for c in [t.cyan, t.text] {
+                let digit = col(with_contrast(c, t.field, 4.5));
+                assert!(on_field(&t, digit) >= 4.5, "{name}: digits in {c:?}");
+            }
+        }
+        // A theme whose `off` vanishes on its field, or glares on it, is brought into range.
+        for off in [[14, 14, 16], [250, 250, 250], [120, 120, 130]] {
+            let t = Theme {
+                off,
+                ..Theme::CLASSIC_DARK
+            };
+            let ratio = on_field(&t, unlit(&t));
+            assert!(UNLIT.contains(&ratio), "{off:?}: {ratio:.2}:1");
         }
     }
 }

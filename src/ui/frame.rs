@@ -606,6 +606,16 @@ mod headless {
         let text = dir.join("notes.txt");
         std::fs::write(&text, b"hello").unwrap();
         drop(&mut app, text.clone(), 0.4);
+        // Tried on the loader thread, behind the overlay.
+        assert!(app.loading);
+        for i in 0..400 {
+            let mut out = ctx.run_ui(input(0.41 + i as f64 * 0.001, vec![]), |ui| frame(&mut app, ui));
+            out.textures_delta.clear();
+            if !app.loading {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert_eq!(app.status, format!("Could not load {}", text.display()));
         assert_eq!(app.chans[1].s.plugins.len(), 1);
         // A Live theme that cannot be read.
@@ -639,6 +649,14 @@ mod headless {
         }
         let mut out = ctx.run_ui(raw, |ui| frame(&mut app, ui));
         out.textures_delta.clear();
+        for i in 0..400 {
+            let mut out = ctx.run_ui(input(0.71 + i as f64 * 0.001, vec![]), |ui| frame(&mut app, ui));
+            out.textures_delta.clear();
+            if !app.loading {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert_eq!(app.sess.theme, "Green");
         assert_eq!(app.status, format!("Could not load {}", text.display()));
         assert!(crate::paths::themes_dir().join("Green.json").is_file());
@@ -785,5 +803,89 @@ mod headless {
         assert!(app.map_mode, "Escape in the dialog did not run action 16");
         // `App::tick` recomputes `loading` from the loader, so the overlay is drawn on its own.
         run(&mut app, &ctx, vec![], 1, &mut |_, ui| loading_overlay(ui));
+    }
+
+    /// Runs one frame of the whole window with `events`, then a settling frame, and returns
+    /// the texts of that last frame with where they were drawn.
+    fn drawn_texts(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
+        run(app, ctx, events, 1, &mut |app, ui| frame(app, ui));
+        let t = ctx.input(|i| i.time) + 0.033;
+        let mut out = ctx.run_ui(input(t, vec![]), |ui| frame(app, ui));
+        out.textures_delta.clear();
+        out.shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::epaint::Shape::Text(t) => {
+                    Some((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2())))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The right edges of the shortcut texts drawn, which must all be one column.
+    fn shortcut_column(texts: &[(String, egui::Rect)], menu: &str) -> f32 {
+        let keys: Vec<f32> = texts
+            .iter()
+            .filter(|(t, _)| t.starts_with("Ctrl+") || t == "Del")
+            .map(|(_, r)| r.right())
+            .collect();
+        assert!(
+            keys.len() >= 5,
+            "{menu}: shortcuts not drawn apart from their names: {texts:?}"
+        );
+        let (lo, hi) = keys
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+        assert!(hi - lo < 0.5, "{menu}: shortcuts end at {keys:?}");
+        hi
+    }
+
+    #[test]
+    fn menu_shortcuts_are_right_aligned_the_same_way_in_every_menu() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        let texts = drawn_texts(&mut app, &ctx, vec![]);
+        let find = |texts: &[(String, egui::Rect)], s: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t == s)
+                .map(|(_, r)| r.center())
+                .unwrap_or_else(|| panic!("{s} not drawn"))
+        };
+        let press = |p, button, pressed| egui::Event::PointerButton {
+            pos: p,
+            button,
+            pressed,
+            modifiers: N,
+        };
+        // The Edit menu.
+        let edit = find(&texts, "Edit");
+        drawn_texts(&mut app, &ctx, vec![egui::Event::PointerMoved(edit)]);
+        drawn_texts(&mut app, &ctx, vec![press(edit, egui::PointerButton::Primary, true)]);
+        let texts = drawn_texts(&mut app, &ctx, vec![press(edit, egui::PointerButton::Primary, false)]);
+        let menu = texts.iter().find(|(t, _)| t == "Undo").expect("Edit menu open").1;
+        let right = shortcut_column(&texts, "Edit");
+        // Right-aligned: no name reaches past the column's left, every key ends on it.
+        assert!(right > menu.right() + 20., "{right} {menu:?}");
+        drawn_texts(&mut app, &ctx, vec![key(Key::Escape, N)]);
+        // A track's right-click menu.
+        let name = app.chans[0].s.name.clone();
+        let texts = drawn_texts(&mut app, &ctx, vec![]);
+        // The strip header's name, not the device panel's title at the bottom.
+        let strip = texts
+            .iter()
+            .find(|(t, r)| *t == name && r.top() < 100.)
+            .map(|(_, r)| r.center())
+            .expect("strip header drawn");
+        drawn_texts(&mut app, &ctx, vec![egui::Event::PointerMoved(strip)]);
+        drawn_texts(&mut app, &ctx, vec![press(strip, egui::PointerButton::Secondary, true)]);
+        let texts = drawn_texts(
+            &mut app,
+            &ctx,
+            vec![press(strip, egui::PointerButton::Secondary, false)],
+        );
+        assert!(texts.iter().any(|(t, _)| t == "Rename"), "strip menu open: {texts:?}");
+        shortcut_column(&texts, "strip");
     }
 }

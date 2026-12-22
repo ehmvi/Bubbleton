@@ -13,7 +13,7 @@ use crate::builtin::{
 use crate::device::{DevKind, DeviceRef, Param};
 use crate::dsp::tuner;
 use eframe::egui;
-use egui::{Align2, Id, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Weak};
@@ -78,7 +78,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, dev: &DeviceRef,
     let rows = if dev.kind == DevKind::Tuner { &[][..] } else { params };
     for (i, p) in rows.iter().enumerate() {
         let Some(row) = row_rect(rect, i) else { break };
-        painter.text(
+        let label = painter.text(
             pos2(rect.left() + 4.0, row.center().y),
             Align2::LEFT_CENTER,
             p.name,
@@ -88,6 +88,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, dev: &DeviceRef,
         let c = ctrl_rect(rect, row);
         let id = base.with(("fx", i));
         if is_toggle(p.unit) {
+            // A toggle grows to the left, up to its label, to fit the wider of its two values
+            // ("32-bit float"), so it neither clips them nor changes width when clicked.
+            let need = [0.0, 1.0]
+                .map(|v| {
+                    let text = builtin::value_text(p.unit, v);
+                    painter
+                        .layout_no_wrap(text, mono(widgets::TEXT_PT), Color32::WHITE)
+                        .size()
+                        .x
+                        + 6.0
+                })
+                .into_iter()
+                .fold(c.width(), f32::max);
+            let left = (c.right() - need).max(label.right() + 4.0).min(c.left());
+            let c = Rect::from_min_max(pos2(left, c.top()), c.max);
             let v = p.get();
             if widgets::button(ui, c, &builtin::value_text(p.unit, v), v >= 0.5).clicked() {
                 p.set(if v >= 0.5 { 0.0 } else { 1.0 });
@@ -296,6 +311,24 @@ fn voice_learn(app: &mut App, ui: &mut egui::Ui, id: Id, row: Rect, voice: &Voic
     }
 }
 
+/// The first of `texts` (longest first) that fits `width` at `font`, else the last: a status
+/// or hint takes a shorter wording rather than being cut at the edge of its tile.
+fn fitting<'a>(painter: &egui::Painter, texts: &[&'a str], font: egui::FontId, width: f32) -> &'a str {
+    let fits = |t: &str| {
+        painter
+            .layout_no_wrap(t.to_owned(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+            <= width
+    };
+    texts
+        .iter()
+        .copied()
+        .find(|t| fits(t))
+        .or(texts.last().copied())
+        .unwrap_or_default()
+}
+
 fn gate_panel(app: &mut App, ui: &mut egui::Ui, f: Rect, gate: &AdaptiveGate, loc: DevLoc, sidechain: Option<u32>) {
     let t = theme();
     let (x0, x1, y0) = (f.left(), f.right(), f.top());
@@ -314,7 +347,8 @@ fn gate_panel(app: &mut App, ui: &mut egui::Ui, f: Rect, gate: &AdaptiveGate, lo
     } else if learned {
         (format!("{} tones removed", freqs.len()), t.dim)
     } else {
-        ("Mute the strings first".into(), t.dim)
+        let hint = ["Mute the strings first", "Mute strings first"];
+        (fitting(ui.painter(), &hint, mono(FONT), status.width()).into(), t.dim)
     };
     ui.painter_at(status)
         .text(status.left_center(), Align2::LEFT_CENTER, text, mono(FONT), col(colour));
@@ -411,33 +445,21 @@ fn strobe(painter: &egui::Painter, rect: Rect, snap: tuner::Snapshot) {
     let prop = egui::FontId::proportional;
     if snap.has_note {
         let colour = if snap.in_tune { t.orange } else { t.text };
-        painter.text(
-            inner.min,
-            Align2::LEFT_TOP,
-            tuner::note_name(snap.note),
-            mono(24.0),
-            col(colour),
-        );
-        painter.text(
-            inner.min + vec2(0.0, 29.0),
-            Align2::LEFT_TOP,
-            tuner::format_cents(snap.cents),
-            mono(13.0),
-            col(t.text),
-        );
-        painter.text(
-            inner.min + vec2(0.0, 45.0),
-            Align2::LEFT_TOP,
-            tuner::format_hz(snap.hz),
-            mono(9.5),
-            col(t.dim),
-        );
+        let lines = [
+            (tuner::note_name(snap.note), 24.0, col(colour)),
+            (tuner::format_cents(snap.cents), 13.0, col(t.text)),
+            (tuner::format_hz(snap.hz), 9.5, col(t.dim)),
+        ];
+        readout_column(painter, rect, &lines);
     } else {
         painter.text(inner.min, Align2::LEFT_TOP, "--", mono(24.0), col(t.dim));
+        // The prompt keeps clear of the strobe, 84 pt to the right: a shorter one where the
+        // first does not fit.
+        let prompt = fitting(painter, &["Pluck a string", "Play a note"], prop(FONT), 80.0);
         painter.text(
             inner.min + vec2(0.0, 31.0),
             Align2::LEFT_TOP,
-            "Pluck a string",
+            prompt,
             prop(FONT),
             col(t.dim),
         );
@@ -495,6 +517,39 @@ fn strobe(painter: &egui::Painter, rect: Rect, snap: tuner::Snapshot) {
         prop(9.5),
         col(t.dim),
     );
+}
+
+/// Width of the tuner's left column, left of the strobe.
+const READOUT_W: f32 = 78.0;
+
+/// Draws mono lines (text, size, colour) down the tuner's left column, from the top to just
+/// above the A4 box. When they do not fit, every size shrinks by the same factor, so the
+/// reading is never painted over by the box nor cut by the strobe. Returns the text rects.
+fn readout_column(painter: &egui::Painter, rect: Rect, lines: &[(String, f32, egui::Color32)]) -> Vec<Rect> {
+    const GAP: f32 = 1.0;
+    let inner = rect.shrink(6.0);
+    let (_, a4) = a4_geometry(rect);
+    let room = (a4.top() - 2.0 - inner.top()).max(0.0);
+    let galleys = |k: f32| {
+        lines
+            .iter()
+            .map(|(text, size, colour)| painter.layout_no_wrap(text.clone(), mono(size * k), *colour))
+            .collect::<Vec<_>>()
+    };
+    let full = galleys(1.0);
+    let height: f32 = full.iter().map(|g| g.size().y).sum::<f32>() + GAP * (lines.len() as f32 - 1.0);
+    let width = full.iter().map(|g| g.size().x).fold(0.0, f32::max);
+    let k = (room / height).min(READOUT_W / width).min(1.0);
+    let shown = if k < 1.0 { galleys(k) } else { full };
+    let mut y = inner.top();
+    let mut rects = Vec::new();
+    for g in shown {
+        let r = Rect::from_min_size(pos2(inner.left(), y), g.size());
+        y = r.bottom() + GAP * k;
+        rects.push(r);
+        painter.galley(r.min, g, egui::Color32::PLACEHOLDER);
+    }
+    rects
 }
 
 /// Left-centre anchor of the tuner's "A4" label and the 58 x 15 value box at the bottom left
@@ -574,7 +629,8 @@ fn typed_value(text: &str, p: &Param) -> Option<f32> {
 }
 
 /// The value bar of one parameter: drawing, drag, typed entry, double-click reset.
-/// With a `tip`, it is a plain box (no filled share) that shows the tip on hover.
+/// A `tip` is shown on hover. Every bar, the tuner's A4 box included, fills the share of its
+/// value in `teal`: on the field-coloured body that fill is what marks it as editable.
 /// Returns true when the value changed.
 fn value_bar(app: &mut App, ui: &mut egui::Ui, id: Id, c: Rect, p: &Param, tip: Option<&str>) -> bool {
     let t = theme();
@@ -647,7 +703,7 @@ fn value_bar(app: &mut App, ui: &mut egui::Ui, id: Id, c: Rect, p: &Param, tip: 
     let painter = ui.painter_at(c);
     painter.rect_filled(c, 1.0, col(t.field));
     let frac = fraction(v, p.min, p.max);
-    if frac > 0.0 && tip.is_none() {
+    if frac > 0.0 {
         let fill = Rect::from_min_max(c.min, pos2(c.left() + frac * c.width(), c.bottom()));
         painter.rect_filled(fill, 1.0, col(t.teal));
     }
@@ -667,9 +723,10 @@ fn value_bar(app: &mut App, ui: &mut egui::Ui, id: Id, c: Rect, p: &Param, tip: 
     changed
 }
 
-/// Left and right button of the IR panels' button row (fx-ir 2.8).
+/// Left and right button of the IR panels' button row (fx-ir 2.8), in the slot of a fourth
+/// row (4 pt higher than screen 24e) so the status line under them fits whole.
 fn button_rects(f: Rect) -> (Rect, Rect) {
-    let y = f.top() + 3.0 + PITCH * 3.0 + 4.0;
+    let y = f.top() + 3.0 + PITCH * 3.0;
     let w = f.width() - 8.0;
     let l = Rect::from_min_max(pos2(f.left() + 4.0, y), pos2(f.left() + 4.0 + w / 2.0 - 2.0, y + ROW_H));
     let r = Rect::from_min_max(
@@ -679,21 +736,40 @@ fn button_rects(f: Rect) -> (Rect, Rect) {
     (l, r)
 }
 
-/// Where the status line under the buttons starts, and the rect that clips it. Measured on
-/// screen 24e: the text starts 4 px below the buttons and only its rows 726 and 727 show, so
-/// the clip ends 2 px above the bottom of the field (730).
+/// Where the status line under the buttons starts, and the rect that clips it. Screen 24e put
+/// it 4 px lower and cut it to two pixel rows at the bottom of the field; it now starts just
+/// under the buttons, which sit in the fourth row's slot, so one whole line fits above the
+/// field's bottom.
 fn status_geometry(f: Rect) -> (Pos2, Rect) {
     let (l, _) = button_rects(f);
-    let clip = Rect::from_min_max(f.min, pos2(f.max.x, f.max.y - 2.0));
-    (Pos2::new(f.left() + 4.0, l.bottom() + 4.0), clip)
+    (Pos2::new(f.left() + 4.0, l.bottom() + 1.0), f)
 }
 
-/// The status line under the buttons: font 10.5, `dim`, wrapped to the inner width.
+/// The status line under the buttons: font 10.5, `dim`, one line. A longer status ends in
+/// "…" and shows whole on hover.
 fn status_line(ui: &egui::Ui, f: Rect, text: String) {
     let (pos, clip) = status_geometry(f);
     let painter = ui.painter_at(clip);
-    let galley = painter.layout(text, mono(FONT), col(theme().dim), f.width() - 8.0);
+    let mut job =
+        egui::text::LayoutJob::single_section(text.clone(), egui::TextFormat::simple(mono(FONT), col(theme().dim)));
+    job.wrap = egui::text::TextWrapping {
+        max_width: f.width() - 8.0,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = painter.layout_job(job);
+    let rect = Rect::from_min_size(pos, galley.size());
+    let elided = galley.elided;
     painter.galley(pos, galley, col(theme().dim));
+    if elided {
+        ui.interact(
+            rect,
+            ui.scope_id().with(("status", pos.x as i32, pos.y as i32)),
+            Sense::hover(),
+        )
+        .on_hover_text(text);
+    }
 }
 
 fn ir_loader(app: &mut App, ui: &mut egui::Ui, f: Rect, dev: &DeviceRef) {
@@ -951,7 +1027,7 @@ mod tests {
         for label in [
             "Noise Reduction",
             "Learn Noise",
-            "Mute the strings first",
+            "Mute strings first",
             "Listens to",
             "Track input",
             "Trigger",
@@ -979,6 +1055,57 @@ mod tests {
         assert!(app.dirty);
     }
 
+    /// Text rects of one frame, with their texts.
+    fn text_rects(output: &egui::FullOutput) -> Vec<(String, Rect)> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => {
+                    Some((t.galley.text().to_string(), Rect::from_min_size(t.pos, t.galley.size())))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The note, cents and frequency stay clear of the A4 row and of the strobe, whatever the
+    /// size of the body and however long the reading.
+    #[test]
+    fn tuner_reading_never_meets_the_a4_box() {
+        let ctx = egui::Context::default();
+        let snap = tuner::Snapshot {
+            has_note: true,
+            note: 109,
+            cents: -49.9,
+            hz: 8869.8,
+            ..Default::default()
+        };
+        for w in [240.0, crate::ui::devices::W_TUNER - 8.0, 420.0] {
+            for h in (50..=130).step_by(4) {
+                let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(w, h as f32));
+                let inner = rect.shrink(6.0);
+                let (_, a4) = a4_geometry(rect);
+                let a4_row = Rect::from_min_max(pos2(inner.left(), a4.top() - 1.0), a4.right_bottom());
+                let mut out = ctx.run_ui(input(vec![], 0.0), |ui| strobe(ui.painter(), rect, snap));
+                out.textures_delta.clear();
+                let texts = text_rects(&out);
+                for line in ["C#8", "-49.9 c", "8869.8 Hz"] {
+                    let (_, r) = texts.iter().find(|(t, _)| t == line).unwrap();
+                    assert!(
+                        !r.intersects(a4_row),
+                        "{line} at {r:?} meets the A4 row {a4_row:?} ({w}x{h})"
+                    );
+                    assert!(
+                        r.right() <= inner.left() + 84.0,
+                        "{line} runs into the strobe ({w}x{h})"
+                    );
+                    assert!(r.top() >= inner.top(), "{line} above the body ({w}x{h})");
+                }
+            }
+        }
+    }
+
     #[test]
     fn tuner_readout_and_strobe_rows() {
         let ctx = egui::Context::default();
@@ -993,7 +1120,8 @@ mod tests {
             let text = labels(&out);
             assert!(text.contains(&label));
             assert!(!text.contains(&"A4 = 440 Hz"));
-            assert!(text.contains(&if snap.has_note { "A4" } else { "Pluck a string" }));
+            assert!(snap.has_note || text.contains(&"Pluck a string") || text.contains(&"Play a note"));
+            assert!(!snap.has_note || text.contains(&"A4"));
             let bars = out
                 .shapes
                 .iter()
@@ -1018,15 +1146,16 @@ mod tests {
         assert_eq!(tops, vec![650.0, 667.0, 684.0, 701.0]);
         let c = ctrl_rect(f, row_rect(f, 0).unwrap());
         assert_eq!((c.left(), c.right(), c.height()), (131.0, 203.0, 15.0));
-        // IR button row of screen 24e (field 418..599): 422..506 and 511..595, y 705..719.
+        // IR button row (field 418..599): 422..506 and 511..595 as on screen 24e, but at
+        // y 701..716, the fourth row's slot, 4 pt higher.
         let f2 = Rect::from_min_max(pos2(418.0, 647.0), pos2(599.0, 729.0));
         let (l, r) = button_rects(f2);
-        assert_eq!((l.left(), l.right(), l.top(), l.bottom()), (422.0, 506.5, 705.0, 720.0));
+        assert_eq!((l.left(), l.right(), l.top(), l.bottom()), (422.0, 506.5, 701.0, 716.0));
         assert_eq!((r.left(), r.right()), (510.5, 595.0));
-        // Status line of 24e (tile 625..734, field 647..730): starts at 724, clipped at 728.
+        // The status line (tile 625..734, field 647..730) starts at 717, clipped by the field.
         let f3 = Rect::from_min_max(pos2(418.0, 647.0), pos2(599.0, 730.0));
         let (pos, clip) = status_geometry(f3);
-        assert_eq!((pos.x, pos.y, clip.bottom()), (422.0, 724.0, 728.0));
+        assert_eq!((pos.x, pos.y, clip.bottom()), (422.0, 717.0, 730.0));
     }
 
     #[test]
@@ -1165,6 +1294,37 @@ mod tests {
         }
     }
 
+    /// The A4 box looks like every other value bar: the share of its value filled in `teal`,
+    /// which stands out from the field-coloured body in every built-in theme.
+    #[test]
+    fn tuner_a4_box_is_filled_like_the_other_value_bars() {
+        let f = field();
+        let (_, c) = a4_geometry(f);
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        let dev = crate::device::load(&PluginDesc::builtin(BUILTIN_TUNER, ""), 48000.0, 256).unwrap();
+        let loc = DevLoc {
+            strip: 0,
+            dev: 0,
+            chain: None,
+        };
+        let mut out = ctx.run_ui(input(vec![], 0.0), |ui| show(&mut app, ui, f, &dev, loc, None));
+        out.textures_delta.clear();
+        let share = (440.0 - 380.0) / 100.0 * c.width();
+        let filled = out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Rect(r) => {
+                // Other tests change the theme meanwhile: the colour is checked below, per theme.
+                r.rect.min == c.min && (r.rect.width() - share).abs() < 0.01 && r.fill.a() == 255
+            }
+            _ => false,
+        });
+        assert!(filled, "no filled share in the A4 box");
+        for (name, t) in crate::ui::style::PRESETS {
+            let ratio = crate::ui::style::contrast(col(t.teal), col(t.field));
+            assert!(ratio >= 1.5, "{name}: the share is {ratio:.2}:1 on the body");
+        }
+    }
+
     /// The tuner's A4 box: geometry, text, drag in 0.1 Hz steps, double-click to 440 Hz, typing.
     #[test]
     fn tuner_a4_box() {
@@ -1268,5 +1428,148 @@ mod tests {
         tx.send(Some(PathBuf::from("/nonexistent/room.wav"))).unwrap();
         assert!(!take_dialog_answer(&mut app));
         assert!(app.panel_ui.dialog.is_none());
+    }
+
+    /// Texts drawn past the rect that clips them, which the eye sees cut.
+    fn clipped(output: &egui::FullOutput) -> Vec<String> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => {
+                    let drawn = t.galley.rect.translate(t.pos.to_vec2()).shrink(0.5);
+                    (!s.clip_rect.contains_rect(drawn)).then(|| t.galley.text().to_owned())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The gate's status is never cut at its tile's edge, from the narrowest gate tile up.
+    #[test]
+    fn gate_status_is_never_cut() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        let desc = PluginDesc::builtin(crate::model::BUILTIN_GATE, "Adaptive Gate");
+        let dev = crate::device::load(&desc, 8000.0, 160).unwrap();
+        let loc = DevLoc {
+            strip: 0,
+            dev: 1,
+            chain: None,
+        };
+        for w in [crate::ui::devices::W_GATE - 8.0, 260.0, 320.0] {
+            let f = Rect::from_min_size(pos2(20.0, 20.0), vec2(w, 83.0));
+            let mut out = ctx.run_ui(input(vec![], 0.0), |ui| show(&mut app, ui, f, &dev, loc, Some(0)));
+            out.textures_delta.clear();
+            let hint = labels(&out)
+                .into_iter()
+                .find(|l| l.starts_with("Mute"))
+                .map(str::to_owned)
+                .expect("hint drawn");
+            assert!(clipped(&out).is_empty(), "{w}: {:?}", clipped(&out));
+            if w >= 320.0 {
+                assert_eq!(hint, "Mute the strings first");
+            }
+        }
+    }
+
+    /// A toggle shows its whole value, "32-bit float" included, in the narrowest tile.
+    #[test]
+    fn toggle_values_are_never_cut() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        let loc = DevLoc {
+            strip: 0,
+            dev: 1,
+            chain: None,
+        };
+        for (path, name) in [
+            (crate::model::BUILTIN_IRCAPTURE, "IR Capture"),
+            (crate::model::BUILTIN_IRLOADER, "IR Loader"),
+        ] {
+            let dev = crate::device::load(&PluginDesc::builtin(path, name), 48000.0, 256).unwrap();
+            for v in [0.0, 1.0] {
+                for p in dev.imp.params().iter().filter(|p| is_toggle(p.unit)) {
+                    p.set(v);
+                }
+                let f = Rect::from_min_size(pos2(20.0, 20.0), vec2(crate::ui::devices::W_SMALL - 8.0, 83.0));
+                let mut out = ctx.run_ui(input(vec![], 0.0), |ui| show(&mut app, ui, f, &dev, loc, None));
+                out.textures_delta.clear();
+                let values = ["32-bit float", "24-bit", "On", "Off"];
+                let cut: Vec<String> = clipped(&out)
+                    .into_iter()
+                    .filter(|t| values.contains(&t.as_str()))
+                    .collect();
+                assert!(cut.is_empty(), "{name} at {v}: {cut:?}");
+                // The value and its row's label stay apart.
+                let texts = text_rects(&out);
+                for (value, r) in texts.iter().filter(|(t, _)| values.contains(&t.as_str())) {
+                    let label = texts
+                        .iter()
+                        .find(|(_, l)| (l.center().y - r.center().y).abs() < 2.0 && l.left() < r.left());
+                    if let Some((label, l)) = label {
+                        assert!(l.right() < r.left(), "{label} meets {value}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The IR panels' status line shows whole, one line under the buttons, in the narrowest
+    /// tile at the device row's height; a longer status ends in "…".
+    #[test]
+    fn ir_status_line_is_never_cut() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        let loc = DevLoc {
+            strip: 0,
+            dev: 1,
+            chain: None,
+        };
+        for (path, name, status) in [
+            (crate::model::BUILTIN_IRLOADER, "IR Loader", "No IR loaded"),
+            (crate::model::BUILTIN_IRCAPTURE, "IR Capture", "Use two"),
+        ] {
+            let dev = crate::device::load(&PluginDesc::builtin(path, name), 48000.0, 256).unwrap();
+            // The field of a tile in the device row (109 pt tall: field 83).
+            let f = Rect::from_min_size(pos2(20.0, 20.0), vec2(crate::ui::devices::W_SMALL - 8.0, 83.0));
+            let mut out = ctx.run_ui(input(vec![], 0.0), |ui| show(&mut app, ui, f, &dev, loc, None));
+            out.textures_delta.clear();
+            assert!(clipped(&out).is_empty(), "{name}: {:?}", clipped(&out));
+            let texts = text_rects(&out);
+            let (line, r) = texts.iter().find(|(t, _)| t.starts_with(status)).expect(status);
+            let (l, _) = button_rects(f);
+            assert!(
+                r.top() >= l.bottom() && r.bottom() <= f.bottom(),
+                "{name}: {line:?} at {r:?}"
+            );
+            assert!(!line.contains('\n'), "{name}: one line");
+        }
+    }
+
+    /// With no note, the tuner's prompt stays whole to the left of the strobe.
+    #[test]
+    fn tuner_prompt_keeps_clear_of_the_strobe() {
+        let ctx = egui::Context::default();
+        // The app's fonts: its proportional face is Hack too, wider than egui's default.
+        ctx.set_fonts(crate::ui::style::fonts());
+        for w in [240.0, crate::ui::devices::W_TUNER - 8.0, 420.0] {
+            let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(w, 83.0));
+            let strobe_left = rect.shrink(6.0).left() + 84.0;
+            let mut out = ctx.run_ui(input(vec![], 0.0), |ui| {
+                strobe(ui.painter(), rect, tuner::Snapshot::default());
+            });
+            out.textures_delta.clear();
+            let texts = text_rects(&out);
+            let (prompt, r) = texts
+                .iter()
+                .find(|(t, _)| t == "Pluck a string" || t == "Play a note")
+                .expect("prompt drawn");
+            assert!(
+                r.right() <= strobe_left - 2.0,
+                "{w}: {prompt:?} ends at {} under the strobe",
+                r.right()
+            );
+        }
     }
 }

@@ -46,7 +46,6 @@ const DROP_TEXT: &str = "Drop Audio Effects Here\n(click to browse plugins or ad
 /// State owned by this module.
 #[derive(Default)]
 pub struct State {
-    overflow: bool,
     pub(super) selection: super::ops::Selection,
     /// Selected chain per rack, keyed by (strip id, rack index). Absent means chain 0.
     pub(super) chain_sel: HashMap<(u32, usize), usize>,
@@ -498,8 +497,10 @@ fn panel_body(app: &mut App, ui: &mut egui::Ui) {
             .with_angle(-std::f32::consts::FRAC_PI_2),
     );
 
-    let content = Rect::from_min_max(pos2(p.min.x + 22.0, p.min.y + 4.0), pos2(p.max.x, p.max.y - 4.0));
-    let th = (p.height() - if app.dev_ui.overflow { 19.0 } else { 10.0 }).max(0.0);
+    // The tiles keep one height: a long chain's scroll bar runs in the strip under them
+    // (down to the panel's edge) instead of taking height from them.
+    let content = Rect::from_min_max(pos2(p.min.x + 22.0, p.min.y + 4.0), p.max);
+    let th = (p.height() - 10.0).max(0.0);
     let views = views(&app.chans[si], &app.missing_plugins);
     let shown: Vec<Option<usize>> = views
         .iter()
@@ -523,7 +524,8 @@ fn panel_body(app: &mut App, ui: &mut egui::Ui) {
             .max_rect(content)
             .layout(Layout::left_to_right(Align::Min)),
     );
-    let out = egui::ScrollArea::horizontal()
+    cui.style_mut().spacing.scroll = scroll_under_tiles();
+    egui::ScrollArea::horizontal()
         .id_salt("device_scroll")
         .auto_shrink([false, false])
         .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR | egui::scroll_area::ScrollSource::MOUSE_WHEEL)
@@ -540,10 +542,16 @@ fn panel_body(app: &mut App, ui: &mut egui::Ui) {
             };
             draw_row(app, ui, &ctx, browser_pointer);
         });
-    let overflow = out.inner_rect.width() + 1.0 < out.content_size.x;
-    if app.dev_ui.overflow != overflow {
-        app.dev_ui.overflow = overflow;
-        ui.ctx().request_repaint();
+}
+
+/// The tile row's scroll bar: solid, and exactly as tall as the strip under the tiles
+/// (`content` runs 6 pt past their bottom), so it never takes height from them.
+fn scroll_under_tiles() -> egui::style::ScrollStyle {
+    egui::style::ScrollStyle {
+        bar_width: 4.0,
+        bar_inner_margin: 2.0,
+        bar_outer_margin: 0.0,
+        ..egui::style::ScrollStyle::solid()
     }
 }
 
@@ -1473,8 +1481,9 @@ mod tests {
             })]
         );
 
-        // Rack at 550: "+ Add Chain" and the in-chain Limiter's dot (tile at 792).
-        let cmds = click(&mut app, &ctx, 4.0, pos2(550.0 + 118.0, 645.0 + 100.0 - 4.0 - 8.0));
+        // Rack at 550: "+ Add Chain" and the in-chain Limiter's dot (tile at 792). Tiles are
+        // 109 pt tall, scroll bar or not.
+        let cmds = click(&mut app, &ctx, 4.0, pos2(550.0 + 118.0, 645.0 + 109.0 - 4.0 - 8.0));
         assert_eq!(cmds, vec![Cmd::AddChain(si, 3)]);
         let cmds = click(&mut app, &ctx, 5.0, pos2(792.0 + 11.0, 655.0));
         assert_eq!(
@@ -1509,5 +1518,61 @@ mod tests {
         // Drop zone after the "+ Add to" zone opens the browser for the strip.
         let cmds = click(&mut app, &ctx, 9.0, pos2(1050.0, 700.0));
         assert_eq!(cmds, vec![Cmd::OpenBrowser(BrowserTarget { strip: si, chain: None })]);
+    }
+
+    #[test]
+    fn a_long_chain_keeps_the_tile_height_and_puts_its_scroll_bar_under_the_tiles() {
+        // The heights of the tiles drawn (their backgrounds start at the row's top), and the
+        // lowest point anything else in the row reaches.
+        let tiles = |n: usize| {
+            let mut app = test_app();
+            let ch = &mut app.chans[app.cur];
+            let desc = PluginDesc::builtin(crate::model::BUILTIN_UTILITY, "Utility");
+            ch.s.plugins = vec![desc.clone(); n];
+            ch.live = crate::device::load_chain(&ch.s.plugins, 48000.0, 256, &mut Vec::new());
+            let ctx = egui::Context::default();
+            let mut out = None;
+            for k in 0..3 {
+                let mut o = ctx.run_ui(input(k as f64 * 0.02, vec![]), |ui| show(&mut app, ui));
+                o.textures_delta.clear();
+                out = Some(o);
+            }
+            let rects: Vec<Rect> = out
+                .unwrap()
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Rect(r) if r.fill != Color32::TRANSPARENT => Some(r.rect),
+                    _ => None,
+                })
+                .collect();
+            // The panel spans the window's width; its tile row starts 4 pt under its top.
+            let top = rects.iter().find(|r| r.width() >= 1100.0).expect("panel").top() + 4.0;
+            let heights: Vec<f32> = rects
+                .iter()
+                .filter(|r| (r.top() - top).abs() < 0.5 && r.height() > 50.0 && r.width() < 600.0)
+                .map(|r| r.height())
+                .collect();
+            assert!(!heights.is_empty(), "{n} tiles: {rects:?}");
+            let bottom = top + heights[0];
+            // A scroll bar is a thin rect along the row: it must sit below the tiles.
+            let bars: Vec<Rect> = rects
+                .iter()
+                .copied()
+                .filter(|r| r.height() <= 8.0 && r.width() > 100.0 && r.top() > top)
+                .collect();
+            (heights, bottom, bars)
+        };
+        let (short, _, none) = tiles(1);
+        assert!(none.is_empty(), "{none:?}");
+        let (long, bottom, bars) = tiles(30);
+        assert!(long.iter().chain(&short).all(|h| *h == short[0]), "{short:?} {long:?}");
+        assert!(!bars.is_empty(), "the long chain overflows and shows a scroll bar");
+        for bar in bars {
+            assert!(
+                bar.top() >= bottom,
+                "the scroll bar {bar:?} covers the tiles ending at {bottom}"
+            );
+        }
     }
 }

@@ -30,6 +30,17 @@ pub(super) fn fill(p: &Painter, line: &[Pos2], base: f32, color: Color32) {
     p.add(Shape::mesh(mesh));
 }
 
+/// Text size of the band numbers on the handles.
+const HANDLE_FONT: f32 = 9.;
+
+/// Radius of band `i`'s handle disc: 7 pt, grown so its number fits inside at the one text
+/// size with a point to spare, "100" included.
+pub(super) fn handle_radius(i: usize) -> f32 {
+    let digits = (i + 1).to_string().len() as f32;
+    let (half_w, half_h) = (digits * HANDLE_FONT * 0.61 / 2., HANDLE_FONT * 0.36);
+    (half_w.hypot(half_h) + 1.).max(7.)
+}
+
 impl Axes {
     pub(super) fn db(self, y: f32) -> f64 {
         ((self.rect.center().y - y) / (0.45 * self.rect.height())) as f64 * self.range
@@ -38,7 +49,8 @@ impl Axes {
     pub(super) fn pick(self, s: &Settings, pointer: Pos2) -> Option<usize> {
         s.bands
             .iter()
-            .position(|b| self.handle(b, s.scale).distance(pointer) < 9.)
+            .enumerate()
+            .position(|(i, b)| self.handle(b, s.scale).distance(pointer) < handle_radius(i) + 2.)
     }
 
     fn grid(self, p: &Painter, sr: f64) {
@@ -61,12 +73,16 @@ impl Axes {
                 col(t.dim),
             );
         }
+        // Nyquist is a dashed line: a shade above it covered the dB labels' strip with a colour
+        // of its own, which stood out in light themes. The strip keeps the graph's background.
         if sr < 60000. {
-            p.rect_filled(
-                Rect::from_min_max(pos2(self.x(sr / 2.), r.top()), r.max),
-                0.,
-                col_a(t.win_bg, 153),
-            );
+            let x = self.x(sr / 2.);
+            p.extend(Shape::dashed_line(
+                &[pos2(x, r.top()), pos2(x, r.bottom())],
+                Stroke::new(1., col_a(t.dim, 128)),
+                4.,
+                4.,
+            ));
         }
         let range = self.range as i32;
         let step = match range {
@@ -138,23 +154,18 @@ impl Axes {
         for (i, b) in s.bands.iter().enumerate() {
             let center = self.handle(b, s.scale);
             let color = if b.on { band_color(&t, i) } else { col(t.off) };
-            p.circle_filled(center, 7., color);
+            let r = handle_radius(i);
+            p.circle_filled(center, r, color);
             if selected.contains(&i) {
-                p.circle_stroke(center, 9., Stroke::new(1.5, col(t.text)));
+                p.circle_stroke(center, r + 2., Stroke::new(1.5, col(t.text)));
             }
             if b.is_dynamic() {
-                p.circle_stroke(center, 11., Stroke::new(1., color.gamma_multiply(0.7)));
+                p.circle_stroke(center, r + 4., Stroke::new(1., color.gamma_multiply(0.7)));
             }
-            p.text(
-                center,
-                Align2::CENTER_CENTER,
-                i + 1,
-                mono(if i >= 99 { 7. } else { 9. }),
-                ink(&t, color),
-            );
+            p.text(center, Align2::CENTER_CENTER, i + 1, mono(HANDLE_FONT), ink(&t, color));
             if b.place != Place::Stereo {
                 p.text(
-                    center + vec2(9., -9.),
+                    center + vec2(r + 2., -r - 2.),
                     Align2::LEFT_BOTTOM,
                     &format!("{:?}", b.place)[..1],
                     mono(9.),

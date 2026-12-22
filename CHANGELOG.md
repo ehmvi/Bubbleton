@@ -171,6 +171,42 @@ What changed in each version of Bubbleton. The format follows
   replaced no longer runs the mixer beside its successor.
 - The single-instance listener no longer uses a full CPU core when it cannot accept
   connections.
+- Undo no longer freezes the window while it brings back a plugin that had failed to load:
+  the plugin shows as missing at once. A plugin switched on loads behind the loading screen.
+- Inserting, pasting or duplicating a plugin, and adding a saved rack with plugins, no longer
+  freezes the window while a slow plugin loads: it loads behind the loading screen.
+- The Strobe Tuner's A4 box no longer covers the detected frequency; the reading shrinks to fit
+  above it.
+- The A4 box fills the share of its value like the other value bars, so it is clearly editable.
+- The RL-EQ band bar, band box and bottom bar use one text size; a caption too long for its cell shortens its name ("Thr", "Rel") instead of shrinking.
+- The RL-EQ phase-mode buttons shorten their names together ("Zero Lat.", "Natural", "Linear"), never one alone.
+- The RL-EQ hint fits whole at 1000 pt; narrower windows show fewer hints, never a cut one, and the
+  hover tip holds the full help.
+- RL-EQ band numbers fit their handle at one size: a handle grows for two and three digits
+  instead of "100" shrinking.
+- The RL-EQ band box and band bar are opaque: handles and graph labels no longer show through.
+- The RL-EQ graph marks Nyquist with a dashed line instead of shading above it, so the dB labels
+  sit on the graph background in every theme.
+- Undo and Redo look disabled and do nothing when there is nothing to undo or redo, in the Edit
+  menu and in the RL-EQ top bar.
+- Menu shortcuts are right-aligned the same way in every menu (File, Create, Edit, Options and
+  a strip's right-click menu) instead of being padded with spaces.
+- Selected rows in the plugin browser pick their text colour from the theme so it reads at
+  4.5:1 or more on the selection fill; orange built-in and rack names no longer vanish on it.
+- The Performance Monitor's columns are clearly apart, its load and latency numbers are
+  right-aligned, and its row stripes run to the window's edge.
+- RL-2A tiles: digits too short for whole seven-segment strokes (under 18 pt) use the ordinary
+  font, digits read at 4.5:1 on the field, and unlit segments stay between 1.5:1 and 3:1. A long
+  device chain no longer makes its tiles shorter: the scroll bar runs under them.
+- Imported .ask themes keep black labels on lit buttons at 4.5:1, and the RL-2A's unlit
+  segments, VU blocks and meter colours at 1.5:1 or more on its field.
+- The Adaptive Gate shortens its "Mute the strings first" hint where the tile is too narrow
+  for it, instead of cutting it at the edge.
+- Toggles in device tiles grow to fit their value: IR Capture's "32-bit float" is no longer
+  cut on both sides.
+- The IR Loader and IR Capture status line fits whole under the buttons (one line, ending in
+  "…" with the full text on hover) instead of showing two pixel rows at the tile's bottom.
+- The Strobe Tuner says "Play a note" where "Pluck a string" would run under the strobe.
 
 ## [0.1.0] - 2026-12-19
 

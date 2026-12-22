@@ -229,6 +229,23 @@ impl App {
 }
 
 impl App {
+    /// Whether Undo (or Redo) has a step to take, as [`App::undo_redo`] would find it: an
+    /// edit not recorded yet is one to undo, and takes away what Redo held. It takes a
+    /// snapshot, so it is asked only while the Edit menu is open.
+    pub(super) fn can_step(&mut self, redo: bool) -> bool {
+        if self.loading {
+            return false;
+        }
+        let now = Snapshot::take(self);
+        let h = &self.core.history;
+        let unrecorded = h.current.as_ref().is_some_and(|c| c.entry.changed(&now.entry));
+        if redo {
+            !h.redo.is_empty() && !unrecorded
+        } else {
+            !h.undo.is_empty() || unrecorded
+        }
+    }
+
     pub(super) fn undo_redo(&mut self, redo: bool) {
         if self.loading {
             return;

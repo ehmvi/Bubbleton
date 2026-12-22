@@ -537,24 +537,29 @@ fn bottom_text(out: &egui::FullOutput, starts: &str) -> (f32, String) {
 }
 
 #[test]
-fn status_and_hint_are_cut_to_the_window_never_clipped() {
+fn status_is_cut_and_hints_drop_whole_never_clipped() {
     let full = || Settings {
         bands: vec![Band::default(); MAX_BANDS],
         ..Settings::default()
     };
     let msg = "RL-EQ holds 100 bands at most.";
-    for width in [760., 1000.] {
+    let all = super::super::bars::HINTS.join(" ");
+    for width in [760., 800., 880., 1000.] {
         let mut rig = Rig::new(full());
         rig.size = vec2(width, 600.);
         let (_, out) = rig.frame_out(0.016, vec![]);
         let (right, hint) = bottom_text(&out, "Click: add a band.");
         assert!(right <= width - 6., "{width}: hint ends at {right}");
-        assert!(hint.ends_with('…'), "{hint}");
+        // Whole hints only: the first few of them, each with its full stop.
+        assert!(hint.ends_with('.') && all.starts_with(&hint), "{width}: {hint}");
+        if width >= 1000. {
+            assert_eq!(hint, all);
+        }
         rig.click(pos2(300., 200.), Modifiers::COMMAND);
         let (_, out) = rig.frame_out(0.016, vec![]);
         let (right, status) = bottom_text(&out, "RL-EQ holds");
         assert!(right <= width - 6., "{width}: status ends at {right}");
-        if width < 1000. {
+        if width < 880. {
             assert!(
                 status.ends_with('…') && msg.starts_with(status.trim_end_matches('…')),
                 "{status}"
@@ -602,4 +607,244 @@ fn top_bar_text_is_never_under_ten_points() {
             assert!(buttons.iter().all(|(_, f)| *f == buttons[0].1), "{fonts:?}");
         }
     }
+}
+
+/// Each text drawn inside `area` over its background (but the delete "x"): its text, font
+/// size, drawn rectangle and the smallest filled cell under its centre, if any.
+fn texts_in(out: &egui::FullOutput, area: Rect) -> Vec<(String, f32, Rect, Option<Rect>)> {
+    // Texts painted before the background, such as the graph's labels, are not its own.
+    let start = out
+        .shapes
+        .iter()
+        .rposition(|c| matches!(&c.shape, egui::Shape::Rect(r) if (r.rect.min - area.min).length() < 0.5 && (r.rect.max - area.max).length() < 0.5))
+        .unwrap_or(0);
+    let cells: Vec<Rect> = out.shapes[start..]
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Rect(r) if r.fill.a() > 0 && r.rect.width() < area.width() * 0.9 => Some(r.rect),
+            _ => None,
+        })
+        .collect();
+    out.shapes[start..]
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.job.text != "x" => {
+                let drawn = t.galley.rect.translate(t.pos.to_vec2());
+                area.contains(drawn.center()).then(|| {
+                    let cell = cells
+                        .iter()
+                        .filter(|r| r.contains(drawn.center()))
+                        .min_by(|a, b| a.area().total_cmp(&b.area()))
+                        .copied();
+                    let size = t.galley.job.sections.first().map_or(0., |s| s.format.font_id.size);
+                    (t.galley.job.text.clone(), size, drawn, cell)
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn band_bar_band_box_and_bottom_bar_share_one_text_size() {
+    use crate::dsp::eq::{Place, SLOPES};
+    // The longest value of every field: each caption must fit its cell at the one size,
+    // shortening its name rather than shrinking.
+    let worst = |shape: Shape, hz: f64, gain: f64| Band {
+        f: Filter {
+            shape,
+            hz,
+            gain,
+            q: 0.025,
+            slope: SLOPES[SLOPES.len() - 2],
+        },
+        place: Place::Stereo,
+        dynamic: true,
+        auto: false,
+        spectral: true,
+        threshold: -90.,
+        range: 30.,
+        attack: 100.,
+        release: 100.,
+        density: 100.,
+        ..Band::default()
+    };
+    for shape in Shape::ALL {
+        for width in [760., 1000.] {
+            let mut rig = Rig::new(Settings {
+                bands: vec![worst(shape, 12345., -30.), worst(shape, 120., 30.)],
+                scale: 200.,
+                output: -36.,
+                pan: -1.,
+                ..Settings::default()
+            });
+            rig.size = vec2(width, 600.);
+            // Select band 0 for the bar and hover band 1 for the box.
+            rig.editor.selection = vec![0];
+            rig.frame(0.016, vec![]);
+            let s = rig.eq.settings();
+            let a = super::super::Axes {
+                rect: Rect::from_min_size(pos2(6., 30.), vec2(width - 12., 540.)),
+                range: 12.,
+            };
+            rig.frame(0.016, vec![Event::PointerMoved(a.handle(&s.bands[1], s.scale))]);
+            let (_, out) = rig.frame_out(0.016, vec![]);
+            let bar = rig.editor.bar.expect("band bar");
+            let (shown, boxed) = rig.editor.band_box.expect("band box");
+            assert_eq!(shown, 1);
+            let bottom = Rect::from_min_max(pos2(0., 570.), pos2(width, 600.));
+            let mut sizes = vec![];
+            for area in [bar, boxed, bottom] {
+                let texts = texts_in(&out, area);
+                assert!(texts.len() >= 3, "{shape:?} {width}: {texts:?}");
+                for (text, size, drawn, cell) in texts {
+                    sizes.push((text.clone(), size));
+                    let room = cell.unwrap_or(area);
+                    assert!(
+                        drawn.width() <= room.width() - 1. && room.contains_rect(drawn.shrink2(vec2(0., 2.))),
+                        "{shape:?} {width}: {text:?} ({drawn:?}) overflows {room:?}"
+                    );
+                }
+            }
+            assert!(
+                sizes.iter().all(|(_, f)| *f == sizes[0].1 && *f >= 10.),
+                "{shape:?} {width}: {sizes:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn band_numbers_fit_their_handle_at_one_size() {
+    // Bands spread so that no two handles share a centre.
+    let bands = (0..MAX_BANDS)
+        .map(|i| band(20. * 900f64.powf(i as f64 / 99.), (i % 9) as f64 - 4.))
+        .collect();
+    let mut rig = Rig::new(Settings {
+        bands,
+        ..Settings::default()
+    });
+    let (_, out) = rig.frame_out(0.016, vec![]);
+    let discs: Vec<(Pos2, f32)> = out
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Circle(d) if d.fill.a() > 0 => Some((d.center, d.radius)),
+            _ => None,
+        })
+        .collect();
+    let mut seen = vec![];
+    for c in &out.shapes {
+        let egui::Shape::Text(t) = &c.shape else { continue };
+        let drawn = t.galley.rect.translate(t.pos.to_vec2());
+        let Some(&(_, radius)) = discs.iter().find(|(o, _)| o.distance(drawn.center()) < 0.5) else {
+            continue;
+        };
+        let size = t.galley.job.sections[0].format.font_id.size;
+        // The digits' box, their advance across and a digit's height (0.72 of the size) up,
+        // sits inside the disc with a point to spare.
+        let corner = (drawn.width() / 2.).hypot(size * 0.36);
+        assert!(
+            corner + 1. <= radius + 1e-3,
+            "{:?} at {size} pt: {corner} + 1 > {radius}",
+            t.galley.job.text
+        );
+        seen.push((t.galley.job.text.clone(), size));
+    }
+    for n in ["1", "10", "14", "99", "100"] {
+        assert!(seen.iter().any(|(t, _)| t == n), "{n} not drawn on a handle: {seen:?}");
+    }
+    assert!(seen.iter().all(|(_, s)| *s == seen[0].1 && *s >= 9.), "{seen:?}");
+}
+
+#[test]
+fn band_bar_and_band_box_are_opaque() {
+    let mut rig = Rig::new(Settings {
+        bands: vec![band(1000., 6.), band(1100., -6.)],
+        ..Settings::default()
+    });
+    rig.editor.selection = vec![0];
+    rig.frame(0.016, vec![]);
+    let s = rig.eq.settings();
+    rig.frame(0.016, vec![Event::PointerMoved(axes().handle(&s.bands[1], s.scale))]);
+    let (_, out) = rig.frame_out(0.016, vec![]);
+    let (bar, (_, boxed)) = (rig.editor.bar.expect("bar"), rig.editor.band_box.expect("box"));
+    for area in [bar, boxed] {
+        let fill = out
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.rect == area && r.fill.a() > 0 => Some(r.fill),
+                _ => None,
+            })
+            .expect("background drawn");
+        assert_eq!(fill.a(), 255, "{area:?}: {fill:?}");
+    }
+}
+
+#[test]
+fn db_labels_sit_on_the_graph_background() {
+    // At 48 kHz the graph runs past Nyquist, under the dB labels.
+    let mut rig = Rig::new(every_kind());
+    let (_, out) = rig.frame_out(0.016, vec![]);
+    let graph = axes().rect;
+    let start = out
+        .shapes
+        .iter()
+        .position(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.rect == graph))
+        .expect("graph background");
+    let labels: Vec<Pos2> = out.shapes[start..]
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Text(t)
+                if t.galley.job.text.len() > 1
+                    && t.galley.job.text.starts_with(['+', '-'])
+                    && t.galley.job.text[1..].chars().all(|c| c.is_ascii_digit()) =>
+            {
+                Some(t.pos + t.galley.rect.center().to_vec2())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(labels.len() >= 5, "{labels:?}");
+    for c in &out.shapes[start + 1..] {
+        if let egui::Shape::Rect(r) = &c.shape
+            && r.fill.a() > 0
+        {
+            for &l in &labels {
+                assert!(!r.rect.contains(l), "a fill {:?} covers the dB label at {l:?}", r.rect);
+            }
+        }
+    }
+}
+
+#[test]
+fn eq_undo_and_redo_are_disabled_with_nothing_to_step_to() {
+    let color = |out: &egui::FullOutput, text: &str| {
+        out.shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.job.text == text => Some(t.fallback_color),
+                _ => None,
+            })
+            .expect("drawn")
+    };
+    let mut rig = Rig::new(Settings::default());
+    let (_, out) = rig.frame_out(0.016, vec![]);
+    let reset = color(&out, "Reset");
+    assert_ne!(color(&out, "Undo"), reset, "Undo looks enabled with an empty history");
+    assert_ne!(color(&out, "Redo"), reset);
+    let (undo, redo) = (find_text(&out, "Undo").unwrap(), find_text(&out, "Redo").unwrap());
+    assert!(!rig.click(undo, Modifiers::NONE) && !rig.click(redo, Modifiers::NONE));
+    assert!(rig.editor.history_request.is_none());
+    // A band added: Undo can take it away, and then Redo bring it back.
+    assert!(rig.click(pos2(300., 200.), Modifiers::NONE));
+    let (_, out) = rig.frame_out(1., vec![]);
+    assert_eq!(color(&out, "Undo"), reset);
+    assert_ne!(color(&out, "Redo"), reset);
+    assert!(rig.click(undo, Modifiers::NONE));
+    assert!(rig.eq.settings().bands.is_empty());
+    let (_, out) = rig.frame_out(1., vec![]);
+    assert_ne!(color(&out, "Undo"), reset);
+    assert_eq!(color(&out, "Redo"), reset);
 }

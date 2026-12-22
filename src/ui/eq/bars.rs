@@ -9,10 +9,52 @@ use crate::{
 use eframe::egui::{self, Align2, Color32, FontId, Id, Rect, Response, Sense, Ui, pos2, vec2};
 use std::hash::Hash;
 
-const HINT: &str = "Click: add a band. Drag: move. Right-click: more. Wheel: Q (Ctrl: gain, Alt: dynamic range).";
+/// The bottom bar's hints, most useful first: as many whole hints as fit are shown, never
+/// a cut one. All of them fit at 1000 pt; the hover tip holds the long form.
+pub(super) const HINTS: [&str; 4] = ["Click: add a band.", "Drag: move.", "Right-click: more.", "Wheel: Q."];
+const HINT_TIP: &str =
+    "Click: add a band. Drag: move it. Right-click: more. Wheel: Q; with Ctrl: gain; with Alt: dynamic range.";
 
-fn label(ui: &Ui, r: Rect, text: &str, color: Color32, max: f32) {
-    let size = max.min((r.width() - 2.) / (text.chars().count() as f32 * 0.61));
+/// The leading hints that fit `width` at `font`, whole, joined by a space.
+pub(super) fn hints(ui: &Ui, font: FontId, width: f32) -> String {
+    let fits = |s: &str| {
+        ui.painter()
+            .layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+            <= width
+    };
+    let mut shown = String::new();
+    for hint in HINTS {
+        let next = if shown.is_empty() {
+            hint.to_owned()
+        } else {
+            format!("{shown} {hint}")
+        };
+        if !fits(&next) {
+            break;
+        }
+        shown = next;
+    }
+    shown
+}
+
+/// Text size of the band bar, the band box and the bottom bar: one size for all three. A
+/// caption too long for its cell at this size shows its short form instead (see
+/// `Field::caption`), as the top bar's captions do.
+pub(super) const BAR_FONT: f32 = 10.5;
+
+/// Whether `text` fits a cell `width` points wide at `font`.
+pub(super) fn fits(text: &str, width: f32, font: f32) -> bool {
+    caption_width(text.chars().count(), font) <= width
+}
+
+/// Draws a caption centred in its cell at `font`. Only a caption with no shorter form that
+/// still does not fit is made smaller, and never under 10 pt.
+fn label(ui: &Ui, r: Rect, text: &str, color: Color32, font: f32) {
+    let size = font
+        .min((r.width() - 2.) / (text.chars().count() as f32 * 0.61))
+        .max(TOP_FONT.0);
     ui.painter_at(r)
         .text(r.center(), Align2::CENTER_CENTER, text, mono(size), color);
 }
@@ -50,7 +92,7 @@ pub(super) fn button(
     text: &str,
     active: Option<Color32>,
 ) -> Response {
-    button_font(ui, id, r, text, active, 12.)
+    button_font(ui, id, r, text, active, BAR_FONT)
 }
 
 /// [`button`] with its caption at `font` points at most.
@@ -69,6 +111,13 @@ fn button_font(
     response
 }
 
+/// A button with nothing to do: its caption dimmed, and it takes no click.
+fn disabled(ui: &Ui, r: Rect, text: &str, font: f32) {
+    let t = theme();
+    ui.painter_at(r).rect_filled(r, 1., col(t.off));
+    label(ui, r, text, col(t.dim), font);
+}
+
 /// Listen: true while the pointer button is held on it. The response carries the drag.
 pub(super) fn hold(ui: &Ui, id: Id, r: Rect, text: &str) -> (bool, Response) {
     let t = theme();
@@ -76,7 +125,7 @@ pub(super) fn hold(ui: &Ui, id: Id, r: Rect, text: &str) -> (bool, Response) {
     let held = response.is_pointer_button_down_on();
     let fill = col(if held { t.solo } else { t.off });
     ui.painter_at(r).rect_filled(r, 1., fill);
-    label(ui, r, text, if held { ink(&t, fill) } else { col(t.text) }, 10.5);
+    label(ui, r, text, if held { ink(&t, fill) } else { col(t.text) }, BAR_FONT);
     (held, response)
 }
 
@@ -221,17 +270,36 @@ pub(super) fn top_layout(width: f32, s: &Settings, range: i32, latency_ms: f64) 
     x += 6.;
     specs.push((Top::Hq, x, 84., vec!["Spectral HQ", "Spec. HQ", "HQ"]));
     specs.push((Top::Range, x + 88., 50., vec![&range_long, &range_short]));
+    let rect = |x: f32, w: f32| Rect::from_min_size(pos2(start + x * k, 6.), vec2(w * k, 18.));
+    // How far each button shortens: the first of its captions that fits at 10 pt.
+    let mut levels: Vec<usize> = specs
+        .iter()
+        .map(|(_, x, w, captions)| {
+            let w = rect(*x, *w).width();
+            captions
+                .iter()
+                .position(|c| caption_width(c.chars().count(), lo) <= w)
+                .unwrap_or(captions.len() - 1)
+        })
+        .collect();
+    // The three phase modes are one choice and shorten together, as far as the longest needs.
+    let phase = |which: Top| matches!(which, Top::Zero | Top::Natural | Top::Linear);
+    let together = specs
+        .iter()
+        .zip(&levels)
+        .filter(|((which, ..), _)| phase(*which))
+        .map(|(_, level)| *level)
+        .max()
+        .unwrap_or(0);
+    for ((which, ..), level) in specs.iter().zip(&mut levels) {
+        if phase(*which) {
+            *level = together;
+        }
+    }
     let buttons: Vec<(Top, Rect, String)> = specs
         .into_iter()
-        .map(|(which, x, w, captions)| {
-            let r = Rect::from_min_size(pos2(start + x * k, 6.), vec2(w * k, 18.));
-            let caption = captions
-                .iter()
-                .find(|c| caption_width(c.chars().count(), lo) <= r.width())
-                .or(captions.last())
-                .map_or_else(String::new, |c| (*c).to_owned());
-            (which, r, caption)
-        })
+        .zip(levels)
+        .map(|((which, x, w, captions), level)| (which, rect(x, w), captions[level].to_owned()))
         .collect();
     let font = buttons
         .iter()
@@ -279,6 +347,16 @@ impl Editor {
                 ),
                 _ => (false, None),
             };
+            // Undo and Redo with nothing to step to look disabled and do nothing.
+            let enabled = match which {
+                Top::Undo => self.history.can(false),
+                Top::Redo => self.history.can(true),
+                _ => true,
+            };
+            if !enabled {
+                disabled(ui, r, caption, layout.font);
+                continue;
+            }
             let mut response = button_font(ui, which, r, caption, active(on), layout.font);
             if let Some(tip) = tip {
                 response = response.on_hover_text(tip);
@@ -361,18 +439,25 @@ impl Editor {
         {
             self.analyzer.freeze = !self.analyzer.freeze;
         }
-        // A status message takes the hint's place. Either is cut to the space left, never
-        // clipped mid-letter by the window edge.
-        let text = self.status.as_ref().map_or(HINT, |(msg, _)| msg.as_str());
+        // A status message takes the hints' place and is cut to the space left, never clipped
+        // mid-letter by the window edge. The hints drop whole, from the last.
         let x = rect.left() + 614.;
-        let text = elide(ui, text, mono(10.5), rect.right() - 6. - x);
-        ui.painter_at(rect).text(
+        let room = rect.right() - 6. - x;
+        let text = match &self.status {
+            Some((msg, _)) => elide(ui, msg, mono(BAR_FONT), room),
+            None => hints(ui, mono(BAR_FONT), room),
+        };
+        let drawn = ui.painter_at(rect).text(
             pos2(x, rect.center().y),
             Align2::LEFT_CENTER,
             text,
-            mono(10.5),
+            mono(BAR_FONT),
             col(t.dim),
         );
+        if self.status.is_none() {
+            ui.interact(drawn, ui.scope_id().with("eq-hints"), Sense::hover())
+                .on_hover_text(HINT_TIP);
+        }
     }
 }
 
@@ -409,6 +494,26 @@ mod tests {
         assert!(right + 4. <= width - 6. - readout, "readout overlaps: {l:?}");
     }
 
+    #[test]
+    fn the_three_phase_modes_shorten_together() {
+        let forms = [
+            ["Zero Latency", "Zero Lat.", "Zero"],
+            ["Natural Phase", "Natural", "Nat."],
+            ["Linear Phase", "Linear", "Lin."],
+        ];
+        for (mode, resolution) in [(Mode::ZeroLatency, 0), (Mode::NaturalPhase, 0), (Mode::LinearPhase, 3)] {
+            for width in (760..=1200).step_by(4) {
+                let l = top_layout(width as f32, &settings(mode, resolution), 12, 85.3);
+                let levels: Vec<usize> = l
+                    .buttons
+                    .iter()
+                    .filter_map(|(_, _, c)| forms.iter().find_map(|f| f.iter().position(|x| x == c)))
+                    .collect();
+                assert_eq!(levels.len(), 3, "{mode:?} at {width}: {l:?}");
+                assert!(levels.iter().all(|&i| i == levels[0]), "{mode:?} at {width}: {l:?}");
+            }
+        }
+    }
     #[test]
     fn top_bar_at_the_minimum_width_in_every_mode() {
         for (mode, resolution) in [

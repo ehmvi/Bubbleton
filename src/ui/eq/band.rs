@@ -2,14 +2,14 @@
 //! band box (the hovered band, edits only that band).
 use super::{
     Axes, Editor, band_color,
-    bars::{button, cross, hold},
+    bars::{BAR_FONT, button, cross, hold},
     interaction::scroll,
     menu::{Edit, List},
     numeric::{Entry, Field},
 };
 use crate::{
     dsp::eq::{Band, Settings},
-    ui::style::{col, col_a, mono, theme},
+    ui::style::{col, mono, theme},
 };
 use eframe::egui::{self, Align2, Color32, Id, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 
@@ -176,7 +176,7 @@ impl Editor {
         // Clicks on the bar's background must not add bands on the graph below.
         ui.interact(r, ui.scope_id().with("eq-bar"), Sense::click());
         let p = ui.painter();
-        p.rect_filled(r, 4., col_a(t.panel, 242));
+        p.rect_filled(r, 4., col(t.panel));
         p.rect_stroke(r, 4., Stroke::new(1., band_color(&t, i)), StrokeKind::Inside);
         let x = r.left() + 6.;
         let row = |y: f32| move |dx: f32, w: f32| Rect::from_min_size(pos2(x + dx, r.top() + y), vec2(w, 18.));
@@ -235,7 +235,7 @@ impl Editor {
                 pos2(r.right() - 8., r.top() + 38.),
                 Align2::RIGHT_CENTER,
                 format!("{now:+.1} dB now"),
-                mono(10.5),
+                mono(BAR_FONT),
                 now_color(now),
             );
         }
@@ -279,7 +279,7 @@ impl Editor {
         let b = s.bands[i];
         let t = theme();
         ui.interact(r, ui.scope_id().with("eq-box"), Sense::click());
-        ui.painter().rect_filled(r, 2., col_a(t.panel, 247));
+        ui.painter().rect_filled(r, 2., col(t.panel));
         let at = |dx: f32, y: f32, w: f32| Rect::from_min_size(pos2(r.left() + dx, r.top() + y), vec2(w, 17.));
         let scope = ui.scope_id();
         let id = |name: &str| scope.with(("eqh", name));
@@ -335,7 +335,7 @@ impl Editor {
                 pos2(r.left() + 170., r.top() + 30.5),
                 Align2::RIGHT_CENTER,
                 format!("{now:+.1} now"),
-                mono(10.5),
+                mono(BAR_FONT),
                 now_color(now),
             );
         }

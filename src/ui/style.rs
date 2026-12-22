@@ -99,6 +99,19 @@ pub fn contrast(a: Color32, b: Color32) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
+/// Text in `preferred` when it reaches 4.5:1 on `bg`, else the theme's colour that reads
+/// best there (text, field or window background).
+pub fn readable_on(t: &Theme, preferred: [u8; 3], bg: Color32) -> Color32 {
+    if contrast(col(preferred), bg) >= 4.5 {
+        return col(preferred);
+    }
+    [t.text, t.field, t.win_bg]
+        .into_iter()
+        .map(col)
+        .max_by(|a, b| contrast(*a, bg).total_cmp(&contrast(*b, bg)))
+        .unwrap_or(col(t.text))
+}
+
 /// `[r, g, b]` in OKLab (lightness 0 to 1, then a and b).
 fn oklab(c: [u8; 3]) -> [f32; 3] {
     let [r, g, b] = c.map(egui::ecolor::linear_f32_from_gamma_u8);

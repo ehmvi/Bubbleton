@@ -129,10 +129,17 @@ fn check_sources(app: &App, devices: &mut [PluginDesc]) {
     });
 }
 
+/// The live side of pasted devices: the built-ins at once, the plugins on the loader thread
+/// (behind "LOADING PLUGINS...", which then names the failures), so a slow plugin cannot
+/// freeze the window. Their slots are filled in place once loaded.
 fn load(app: &mut App, devices: &[PluginDesc], active: bool, failed: &mut Vec<String>) -> Vec<Live> {
     let (sr, block) = rate(app);
-    let live = device::load_chain_active(devices, active, sr, block, &mut Vec::new());
-    crate::ui::app::record_failures(devices, &live, active, &mut app.missing_plugins, failed);
+    let mut errors = Vec::new();
+    let live = device::load_builtins_active(devices, active, sr, block, &mut errors);
+    crate::ui::app::record_builtin_failures(devices, &live, active, &mut app.missing_plugins, failed);
+    if device::wants_plugin(devices, active) {
+        app.load_added(devices);
+    }
     live
 }
 

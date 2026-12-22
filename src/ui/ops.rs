@@ -1272,12 +1272,97 @@ fn delete_chain(app: &mut App, strip: usize, rack: usize, c: usize) {
     app.touch_structure();
 }
 
+/// Devices from the browser or a drop that wait for the loader thread: inserted, as one
+/// edit, once loaded.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct PendingInsert {
+    /// Id of the strip `target` names: the result is installed on the strip with this id.
+    pub(super) strip_id: u32,
+    pub(super) target: BrowserTarget,
+    pub(super) gap: Option<usize>,
+    /// Whether the list inserted into runs, so the devices should run too.
+    pub(super) active: bool,
+    pub(super) devices: Vec<PluginDesc>,
+}
+
+/// One inserted description after its load, made on any thread: the slot, or the error that
+/// keeps it out, and the plugins to mark as missing or found.
+pub(super) struct Inserted {
+    live: Result<Live, String>,
+    failed: Vec<String>,
+    missing: std::collections::HashSet<String>,
+    found: bool,
+}
+
+impl Inserted {
+    pub(super) fn failed(e: &str) -> Inserted {
+        Inserted {
+            live: Err(e.into()),
+            failed: Vec::new(),
+            missing: Default::default(),
+            found: false,
+        }
+    }
+
+    /// Prepares the loaded devices again for a rate or block size that changed meanwhile.
+    pub(super) fn prepare(&mut self, (sr, block): (f64, usize)) {
+        if let Ok(live) = &self.live {
+            device::for_each(std::slice::from_ref(live), &mut |d| d.imp.prepare(sr, block));
+        }
+    }
+}
+
+/// Inserts devices (from the browser or a drop) into the list `t` names, at `gap` or at the
+/// end. When a plugin among them should run, the insertion waits for the loader thread
+/// ("LOADING PLUGINS..."): a plugin's load can take seconds, and the window must not freeze.
+/// Built-ins alone are inserted at once.
 fn insert_devices(app: &mut App, t: BrowserTarget, gap: Option<usize>, devices: impl IntoIterator<Item = PluginDesc>) {
     super::browser::close(app);
     let Some(ch) = app.chans.get(t.strip) else { return };
     let audio_track = ch.s.kind == Kind::Track && !ch.s.is_midi();
+    let strip_id = ch.s.id;
+    let active = list_active(ch, t.chain);
+    let devices: Vec<PluginDesc> = devices
+        .into_iter()
+        .filter(|desc| !(desc.is_rack() && (t.chain.is_some() || gap.is_some())))
+        .map(|mut desc| {
+            if desc.path == model::BUILTIN_GATE && desc.sidechain.is_none() && audio_track {
+                desc.sidechain = Some(0);
+            }
+            desc
+        })
+        .collect();
+    let Some((list, _)) = list_mut(app, t.strip, t.chain) else {
+        return;
+    };
+    if gap.is_some_and(|g| g > list.len()) {
+        return;
+    }
+    if device::wants_plugin(&devices, active) {
+        app.load_insert(PendingInsert {
+            strip_id,
+            target: t,
+            gap,
+            active,
+            devices,
+        });
+        return;
+    }
+    let rate = rate(app);
+    let loaded = devices
+        .into_iter()
+        .map(|mut desc| {
+            let l = load_inserted(&mut desc, active, rate);
+            (desc, l)
+        })
+        .collect();
+    insert_loaded(app, t, gap, loaded);
+}
+
+/// Puts devices loaded for an insertion in place. A plugin that did not load is left out and
+/// leaves no gap.
+pub(super) fn insert_loaded(app: &mut App, t: BrowserTarget, gap: Option<usize>, devices: Vec<(PluginDesc, Inserted)>) {
     let chain = t.chain;
-    let active = list_active(ch, chain);
     let Some((list, _)) = list_mut(app, t.strip, chain) else {
         return;
     };
@@ -1289,14 +1374,8 @@ fn insert_devices(app: &mut App, t: BrowserTarget, gap: Option<usize>, devices: 
     let mut at = start;
     // Names of the plugins that did not load, and the message of a top-level failure.
     let (mut failed, mut error) = (Vec::new(), None);
-    for mut desc in devices {
-        if desc.is_rack() && (chain.is_some() || gap.is_some()) {
-            continue;
-        }
-        if desc.path == model::BUILTIN_GATE && desc.sidechain.is_none() && audio_track {
-            desc.sidechain = Some(0);
-        }
-        let live = match load_for_insert(app, &mut desc, active, &mut failed) {
+    for (mut desc, loaded) in devices {
+        let live = match apply_inserted(app, &mut desc, loaded, &mut failed) {
             Ok(live) => live,
             Err(e) => {
                 failed.push(display_name(&desc));
@@ -1338,38 +1417,62 @@ fn insert_devices(app: &mut App, t: BrowserTarget, gap: Option<usize>, devices: 
     app.touch_structure();
 }
 
-fn load_for_insert(
-    app: &mut App,
-    desc: &mut PluginDesc,
-    active: bool,
-    failed: &mut Vec<String>,
-) -> Result<Live, String> {
+/// Loads one inserted description at `rate`; needs no `App`, so it runs on the loader thread.
+pub(super) fn load_inserted(desc: &mut PluginDesc, active: bool, (sr, block): (f64, usize)) -> Inserted {
+    let mut out = Inserted::failed("");
     if desc.is_rack() {
-        let (sr, block) = rate(app);
         let mut errs = Vec::new();
         let plugins = std::slice::from_ref(desc);
         let live = device::load_chain_active(plugins, active, sr, block, &mut errs);
-        super::app::record_failures(plugins, &live, active, &mut app.missing_plugins, failed);
-        return live
+        super::app::record_failures(plugins, &live, active, &mut out.missing, &mut out.failed);
+        out.live = live
             .into_iter()
             .next()
             .ok_or_else(|| format!("Could not load {}", desc.name));
+        return out;
     }
     if !active || !desc.enabled {
-        return Ok(Live::Unloaded);
+        out.live = Ok(Live::Unloaded);
+        return out;
     }
-    let dev = app.load_device(desc)?;
-    app.missing_plugins.remove(&desc.path);
-    if desc.name.is_empty() {
-        desc.name = dev.name.clone();
+    match device::load(desc, sr, block) {
+        Ok(dev) => {
+            out.found = true;
+            if desc.name.is_empty() {
+                desc.name = dev.name.clone();
+            }
+            if desc.cid.is_empty() {
+                desc.cid = dev.cid.clone();
+            }
+            out.live = Ok(Live::Dev(dev));
+        }
+        Err(e) => out.live = Err(e),
     }
-    if desc.cid.is_empty() {
-        desc.cid = dev.cid.clone();
+    out
+}
+
+/// The UI side of an inserted description's load: records what is missing or found again,
+/// and opens a new plugin's editor.
+fn apply_inserted(
+    app: &mut App,
+    desc: &mut PluginDesc,
+    loaded: Inserted,
+    failed: &mut Vec<String>,
+) -> Result<Live, String> {
+    if desc.is_rack() {
+        // A rack's own description cannot fail; its missing devices stay as empty slots.
+        app.missing_plugins.extend(loaded.missing);
+        failed.extend(loaded.failed);
+    } else if loaded.found {
+        app.missing_plugins.remove(&desc.path);
     }
-    if matches!(dev.kind, DevKind::Vst2 | DevKind::Vst3 | DevKind::Clap) {
+    let live = loaded.live?;
+    if let Live::Dev(dev) = &live
+        && matches!(dev.kind, DevKind::Vst2 | DevKind::Vst3 | DevKind::Clap)
+    {
         dev.imp.open_editor();
     }
-    Ok(Live::Dev(dev))
+    Ok(live)
 }
 
 /// A plugin's name for a message: its own, else its file name.
