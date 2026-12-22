@@ -8,9 +8,11 @@ use super::{
 pub fn available(snap: &Snap, client: &str, pid: u32) -> bool {
     snap.connected
         && snap.has_metadata
-        && snap.nodes.values().any(|n| {
+        && snap.nodes.iter().any(|(id, n)| {
             n.get("client.api").is_some_and(|v| v == "jack")
-                && n.get("node.name").is_some_and(|v| v == client)
+                // A name collision (including a quickly replaced client) makes
+                // pipewire-jack append the node id to its local client name.
+                && n.get("node.name").is_some_and(|v| v == client || format!("{v}-{id}")==client)
                 && n.get("client.id")
                     .and_then(|v| v.parse().ok())
                     .and_then(|id| snap.clients.get(&id))
@@ -178,6 +180,8 @@ mod tests {
         assert!(!available(&s, "Mixer", 42));
         s.clients.insert(2, props(&[("application.process.id", "42")]));
         assert!(available(&s, "Mixer", 42));
+        assert!(available(&s, "Mixer-1", 42));
+        assert!(!available(&s, "Mixer-2", 42));
         assert!(!available(&s, "Mixer", 41));
         assert!(!available(&s, "Other", 42));
         s.has_metadata = false;
