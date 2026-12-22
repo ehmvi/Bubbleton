@@ -817,3 +817,34 @@ fn db_labels_sit_on_the_graph_background() {
         }
     }
 }
+
+#[test]
+fn eq_undo_and_redo_are_disabled_with_nothing_to_step_to() {
+    let color = |out: &egui::FullOutput, text: &str| {
+        out.shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.job.text == text => Some(t.fallback_color),
+                _ => None,
+            })
+            .expect("drawn")
+    };
+    let mut rig = Rig::new(Settings::default());
+    let (_, out) = rig.frame_out(0.016, vec![]);
+    let reset = color(&out, "Reset");
+    assert_ne!(color(&out, "Undo"), reset, "Undo looks enabled with an empty history");
+    assert_ne!(color(&out, "Redo"), reset);
+    let (undo, redo) = (find_text(&out, "Undo").unwrap(), find_text(&out, "Redo").unwrap());
+    assert!(!rig.click(undo, Modifiers::NONE) && !rig.click(redo, Modifiers::NONE));
+    assert!(rig.editor.history_request.is_none());
+    // A band added: Undo can take it away, and then Redo bring it back.
+    assert!(rig.click(pos2(300., 200.), Modifiers::NONE));
+    let (_, out) = rig.frame_out(1., vec![]);
+    assert_eq!(color(&out, "Undo"), reset);
+    assert_ne!(color(&out, "Redo"), reset);
+    assert!(rig.click(undo, Modifiers::NONE));
+    assert!(rig.eq.settings().bands.is_empty());
+    let (_, out) = rig.frame_out(1., vec![]);
+    assert_ne!(color(&out, "Undo"), reset);
+    assert_eq!(color(&out, "Redo"), reset);
+}

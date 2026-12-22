@@ -187,6 +187,8 @@ What changed in each version of Bubbleton. The format follows
 - The RL-EQ band box and band bar are opaque: handles and graph labels no longer show through.
 - The RL-EQ graph marks Nyquist with a dashed line instead of shading above it, so the dB labels
   sit on the graph background in every theme.
+- Undo and Redo look disabled and do nothing when there is nothing to undo or redo, in the Edit
+  menu and in the RL-EQ top bar.
 
 ## [0.1.0] - 2026-12-19
 

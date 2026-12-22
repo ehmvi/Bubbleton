@@ -133,7 +133,13 @@ fn entries(app: &mut App, ui: &mut egui::Ui, list: &[Entry]) {
     for e in list {
         match e {
             Some((label, a, p)) => {
-                if ui.button(*label).clicked() {
+                // Undo and Redo with nothing to step to look disabled and do nothing.
+                let enabled = match a {
+                    Action::Undo => app.can_step(false),
+                    Action::Redo => app.can_step(true),
+                    _ => true,
+                };
+                if ui.add_enabled(enabled, egui::Button::new(*label)).clicked() {
                     queue(app, ui, *a, *p);
                 }
             }
@@ -298,5 +304,79 @@ mod tests {
         );
         assert_eq!(folders[1].1, crate::paths::racks_dir());
         assert_eq!(folders[2].1, crate::paths::ir_dir());
+    }
+
+    /// The Edit menu's entries drawn in a plain panel, with `events`: the colour each label
+    /// was drawn in, by its first word, and where.
+    fn edit_menu(
+        app: &mut App,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Color32, egui::Pos2)> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400., 600.))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| entries(app, ui, &EDIT_MENU));
+        out.textures_delta.clear();
+        out.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley
+                        .job
+                        .text
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    t.fallback_color,
+                    t.pos + t.galley.rect.center().to_vec2(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn color_of(drawn: &[(String, egui::Color32, egui::Pos2)], word: &str) -> (egui::Color32, egui::Pos2) {
+        drawn
+            .iter()
+            .find(|(w, ..)| w == word)
+            .map(|(_, c, p)| (*c, *p))
+            .unwrap_or_else(|| panic!("{word} not drawn: {drawn:?}"))
+    }
+
+    #[test]
+    fn undo_and_redo_are_disabled_with_nothing_to_step_to() {
+        use crate::model::Session;
+        let mut app = App::blank(Session::default());
+        app.begin_edits();
+        let ctx = egui::Context::default();
+        let drawn = edit_menu(&mut app, &ctx, vec![]);
+        let (copy, _) = color_of(&drawn, "Copy");
+        let (undo, at) = color_of(&drawn, "Undo");
+        assert_ne!(undo, copy, "Undo looks enabled with an empty history");
+        assert_ne!(color_of(&drawn, "Redo").0, copy);
+        // A click on it queues nothing.
+        let click = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        edit_menu(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        edit_menu(&mut app, &ctx, vec![click(true)]);
+        edit_menu(&mut app, &ctx, vec![click(false)]);
+        assert!(app.cmds.is_empty());
+        // An edit not recorded yet is there to undo; once undone, Redo has it.
+        app.chans[0].s.vol = -6.;
+        let drawn = edit_menu(&mut app, &ctx, vec![]);
+        assert_eq!(color_of(&drawn, "Undo").0, copy);
+        assert_ne!(color_of(&drawn, "Redo").0, copy);
+        app.undo_redo(false);
+        let drawn = edit_menu(&mut app, &ctx, vec![]);
+        assert_ne!(color_of(&drawn, "Undo").0, copy);
+        assert_eq!(color_of(&drawn, "Redo").0, copy);
     }
 }

@@ -111,6 +111,13 @@ fn button_font(
     response
 }
 
+/// A button with nothing to do: its caption dimmed, and it takes no click.
+fn disabled(ui: &Ui, r: Rect, text: &str, font: f32) {
+    let t = theme();
+    ui.painter_at(r).rect_filled(r, 1., col(t.off));
+    label(ui, r, text, col(t.dim), font);
+}
+
 /// Listen: true while the pointer button is held on it. The response carries the drag.
 pub(super) fn hold(ui: &Ui, id: Id, r: Rect, text: &str) -> (bool, Response) {
     let t = theme();
@@ -340,6 +347,16 @@ impl Editor {
                 ),
                 _ => (false, None),
             };
+            // Undo and Redo with nothing to step to look disabled and do nothing.
+            let enabled = match which {
+                Top::Undo => self.history.can(false),
+                Top::Redo => self.history.can(true),
+                _ => true,
+            };
+            if !enabled {
+                disabled(ui, r, caption, layout.font);
+                continue;
+            }
             let mut response = button_font(ui, which, r, caption, active(on), layout.font);
             if let Some(tip) = tip {
                 response = response.on_hover_text(tip);

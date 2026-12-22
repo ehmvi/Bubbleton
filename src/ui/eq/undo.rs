@@ -40,6 +40,11 @@ impl History {
         true
     }
 
+    /// Whether Undo (or Redo) has a step to take.
+    pub(super) fn can(&self, redo: bool) -> bool {
+        !if redo { &self.redo } else { &self.undo }.is_empty()
+    }
+
     /// Call once per frame in which an edit changed the settings, with the state from
     /// the frame's start.
     pub(super) fn record(&mut self, before: &Settings, now: f64) {
