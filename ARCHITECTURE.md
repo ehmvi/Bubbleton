@@ -26,6 +26,7 @@ has to keep.
 | `shell::*` | single instance, `--tray`, tray icon, show/hide loop, autostart, icon |
 | `ui::*` | everything drawn, and the application state `ui::App` |
 | `ui::device_windows` | immediate egui viewports for built-in editors, one per live device |
+| `ui::eq` | RL-EQ tile and editor window: graph, band bar and box, numeric fields, top and bottom bars, the editor's own undo |
 | `ui::leveler` | shared RL-2A controls and meters for the tile and editor |
 | `ui::perfmon` | Performance Monitor, per-device usage samples and parking control |
 
