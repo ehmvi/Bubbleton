@@ -5,6 +5,7 @@ mod interaction;
 mod menu;
 mod numeric;
 mod tile;
+mod undo;
 mod window;
 pub(super) use window::{Editor, windows};
 
