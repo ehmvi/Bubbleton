@@ -46,6 +46,10 @@ pub struct Session {
     pub strips: Vec<Strip>,
     pub audio: AudioCfg,
     pub plugin_dirs: Vec<String>,
+    /// Bubbleton has its own version numbers. Remember this migration even
+    /// after a user removes every CLAP folder in Preferences.
+    #[serde(default)]
+    pub clap_dirs_added: bool,
     /// Plugin catalogue shown in the browser (result of the last scan).
     pub plugins: Vec<Entry>,
     pub autostart_set: bool,
@@ -147,9 +151,9 @@ pub enum Out {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct PluginDesc {
-    /// `builtin:*`, a `.vst3` bundle path, a VST2 plugin path, or "" for a rack.
+    /// `builtin:*`, a `.vst3` bundle path, a CLAP or VST2 plugin path, or "" for a rack.
     pub path: String,
-    /// VST3 class id as 32 upper-case hex digits, otherwise "".
+    /// VST3 class id as 32 upper-case hex digits or CLAP descriptor id, otherwise "".
     pub cid: String,
     pub name: String,
     pub enabled: bool,
@@ -485,6 +489,7 @@ impl Default for Session {
             ],
             audio: AudioCfg::default(),
             plugin_dirs: default_plugin_dirs(),
+            clap_dirs_added: true,
             plugins: Vec::new(),
             autostart_set: false,
             midi_in: Vec::new(),
@@ -509,6 +514,7 @@ pub fn default_plugin_dirs() -> Vec<String> {
         }
         dirs.push(path);
     }
+    add_clap_dirs(&mut dirs);
     dirs
 }
 
@@ -534,7 +540,39 @@ pub fn default_plugin_dirs() -> Vec<String> {
         }
         v.push(format!("/run/current-system/sw/lib/{sub}"));
     }
+    add_clap_dirs(&mut v);
     v
+}
+
+/// Add native CLAP search paths without duplicating user folders.
+pub(crate) fn add_clap_dirs(dirs: &mut Vec<String>) {
+    let mut add = |path: String| {
+        if !path.is_empty() && !dirs.iter().any(|d| d.eq_ignore_ascii_case(&path)) {
+            dirs.push(path);
+        }
+    };
+    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty());
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(home) = home {
+            add(format!("{home}/.clap"));
+        }
+        add("/usr/lib/clap".into());
+        add("/usr/local/lib/clap".into());
+        if let Some(paths) = std::env::var_os("CLAP_PATH") {
+            for path in std::env::split_paths(&paths) {
+                add(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let path = "/Library/Audio/Plug-Ins/CLAP";
+        if let Some(home) = home {
+            add(format!("{home}{path}"));
+        }
+        add(path.into());
+    }
 }
 
 /// Highest volume the fader reaches (dB).
