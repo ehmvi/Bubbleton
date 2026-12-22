@@ -29,6 +29,8 @@ has to keep.
 | `ui::eq` | RL-EQ tile and editor window: graph, band bar and box, numeric fields, top and bottom bars, the editor's own undo |
 | `ui::leveler` | shared RL-2A controls and meters for the tile and editor |
 | `ui::perfmon` | Performance Monitor, per-device usage samples and parking control |
+| `ui::history` | undo and redo: whole-mixer snapshots, checkpoints after each gesture, restore around running devices (matched by runtime device uid) |
+| `ui::ops::clipboard`, `ui::ops::selection` | internal copy, cut and paste of devices and strips; device focus, Shift range and Ctrl set |
 
 Threads: main/UI thread (egui, `ui::App`), audio callback (engine), MIDI mapping thread,
 Linux plugin and tray threads, instance-socket thread, short-lived workers (plugin loader, scan).

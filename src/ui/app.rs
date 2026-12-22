@@ -57,6 +57,8 @@ struct Loader {
 /// State owned by this module (worker thread handles, timers, ...).
 #[derive(Default)]
 pub struct State {
+    pub(super) clipboard: super::ops::Clipboard,
+    pub(super) history: super::history::History,
     /// Number of `tick` calls so far (the first load waits for the second one).
     ticks: u64,
     /// A load request not started yet.
@@ -80,7 +82,7 @@ pub struct State {
 
 /// Copies the state of the built-in devices of a chain (racks included) into their
 /// descriptions; plugins are left alone.
-fn sync_builtin_states(descs: &mut [PluginDesc], live: &[Live]) {
+pub(super) fn sync_builtin_states(descs: &mut [PluginDesc], live: &[Live]) {
     let builtin = |d: &DeviceRef| {
         !matches!(
             d.kind,
@@ -358,6 +360,11 @@ impl App {
     /// scan -> MIDI messages (apply mappings to the model, or learn) -> IR capture tick ->
     /// `flush_engine` -> refresh the shared MIDI maps -> session save timer.
     pub fn tick(&mut self) {
+        self.tick_before_ui();
+        self.finish_edits(false);
+    }
+
+    pub(super) fn tick_before_ui(&mut self) {
         self.core.ticks += 1;
         self.poll_loader();
         if self.audio.as_ref().is_some_and(|a| a.restart_wanted()) {
@@ -392,6 +399,7 @@ impl App {
         self.flush_engine();
         // After the flush: a rebuild may have pruned maps of deleted strips.
         self.midi.set_maps(&self.sess.maps);
+        self.core.history.pending |= self.dirty;
         if !self.loading && save_due(self.dirty, plugin_edited(), self.last_save.elapsed()) {
             self.save_session(false);
         }
@@ -695,6 +703,7 @@ impl App {
         let dev = ch.s.plugins.len();
         ch.s.plugins.push(rack);
         ch.live.extend(live);
+        self.dev_ui.selection = Default::default();
         self.devsel = Some(DevLoc {
             strip,
             dev,
@@ -765,7 +774,9 @@ impl App {
             return;
         }
         let lives: Vec<Vec<Live>> = self.chans.iter_mut().map(|c| std::mem::take(&mut c.live)).collect();
+        let history = std::mem::take(&mut self.core.history);
         let release = move || {
+            drop(history);
             for l in &lives {
                 device::close_editors(l);
             }
@@ -825,6 +836,7 @@ impl App {
 
     /// Replaces the mixer with a preset and queues its plugins for loading.
     fn apply_preset(&mut self, name: &str, p: Preset) {
+        self.checkpoint();
         for c in &self.chans {
             device::close_editors(&c.live);
         }
@@ -840,6 +852,7 @@ impl App {
         self.sel = vec![0];
         self.cur = 0;
         self.devsel = None;
+        self.dev_ui = Default::default();
         self.rename = None;
         self.armed = None;
         // Choice: an open browser would target a strip of the old list.
@@ -973,6 +986,7 @@ impl App {
                 self.rebuild_engine();
             }
         }
+        self.checkpoint();
     }
 
     fn poll_scan(&mut self) {
@@ -1065,6 +1079,7 @@ impl App {
             }
         }
         if any {
+            self.core.history.midi_change = Some(Instant::now());
             self.touch();
         }
     }
@@ -1279,6 +1294,7 @@ mod tests {
     fn missing_plugins_keep_their_state_when_saved() {
         let mut app = default_app();
         let win = PluginDesc {
+            uid: 0,
             path: r"C:\Program Files\Common Files\VST3\Pro-Q 3.vst3".into(),
             cid: "72C4DB717A4D459AB97E51745D84B39D".into(),
             name: "Pro-Q 3".into(),
@@ -2000,6 +2016,12 @@ mod tests {
         app.sess.preset.clear();
         app.chans[0].s.plugins.push(PluginDesc::rack());
         super::super::dialogs::open_save_rack(&mut app, 0, 0, "Rack".into());
+        let json = |app: &App| {
+            let mut session = app.sess.clone();
+            session.strips = app.chans.iter().map(|ch| ch.s.clone()).collect();
+            serde_json::to_value(session).unwrap()
+        };
+        let before = json(&app);
         app.load_preset("Live Set");
         assert_eq!(app.chans[0].s.name, "Voice");
         assert_eq!(app.chans[0].s.vol, -3.0);
@@ -2024,6 +2046,12 @@ mod tests {
         }
         assert!(!app.loading);
         assert_eq!(app.status, "Loaded preset 'Live Set'");
+
+        let after = json(&app);
+        app.undo_redo(false);
+        assert_eq!(json(&app), before);
+        app.undo_redo(true);
+        assert_eq!(json(&app), after);
 
         app.load_preset("Nope");
         assert!(app.status.starts_with("Could not load preset: "));

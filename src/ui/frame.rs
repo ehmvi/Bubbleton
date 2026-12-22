@@ -39,7 +39,10 @@ const N: Modifiers = Modifiers::NONE;
 
 /// The global shortcuts, tested in this order (ui-main 2.2). Specific patterns come before
 /// the patterns they contain, since egui ignores extra Shift and Alt.
-pub const SHORTCUTS: [(Modifiers, Key, Action, i32); 28] = [
+pub const SHORTCUTS: [(Modifiers, Key, Action, i32); 31] = [
+    (CS, Key::Z, Action::Redo, 0),
+    (C, Key::Z, Action::Undo, 0),
+    (C, Key::Y, Action::Redo, 0),
     (CS, Key::S, Action::SavePresetAs, 0),
     (C, Key::S, Action::SavePreset, 0),
     (CA, Key::T, Action::InsertReturn, 0),
@@ -92,7 +95,8 @@ pub fn status_text(map_mode: bool, midi_open: bool, status: &str) -> String {
 /// Draws one frame into the root `ui` of the window. Called by the eframe wrapper in `shell`.
 pub fn frame(app: &mut App, ui: &mut egui::Ui) {
     app.map_ctrls.clear();
-    app.tick();
+    app.begin_edits();
+    app.tick_before_ui();
 
     let k = decay_factor(ui.input(|i| i.unstable_dt));
     for ch in &mut app.chans {
@@ -134,7 +138,15 @@ pub fn frame(app: &mut App, ui: &mut egui::Ui) {
     ops::run(app);
     super::leveler::windows(app, ui.ctx());
     super::eq::windows(app, ui.ctx());
+    if let Some(label) = app.core.clipboard.label.take() {
+        ui.ctx().copy_text(label);
+    }
     app.flush_engine();
+    // One gesture is one undo entry: nothing is committed while a button is held, in this
+    // window or in an editor window, nor in the frame of its release.
+    let main = ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
+    let editors = super::device_windows::take_pointer_busy();
+    app.finish_edits(main || editors);
     super::style::draw_scanlines(ui.ctx());
 }
 
@@ -189,7 +201,7 @@ fn loading_overlay(ui: &mut egui::Ui) {
     );
 }
 
-/// Tests the shortcut table, only while no widget has keyboard focus. Every match is consumed
+/// Tests the shortcut table, only while no widget has keyboard focus. The first match is consumed
 /// and queued, in table order. While a menu or combo popup is open, Escape is left to egui so it
 /// closes the popup (observed on the original, runtime-ui 2.4) and does not run action 16.
 /// Likewise while a save dialog is open: egui drops the focus of its name field on
@@ -199,11 +211,11 @@ fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     let popup = egui::Popup::is_any_open(ui.ctx()) || app.dialog_ui.save.is_some() || app.dialog_ui.save_rack.is_some();
-    let hits: Vec<(Action, i32)> = ui.input_mut(|i| {
+    let hit = ui.input_mut(|i| {
         SHORTCUTS
             .iter()
             .filter(|(_, key, _, _)| !(popup && *key == Key::Escape))
-            .filter(|(m, key, _, _)| {
+            .find(|(m, key, _, _)| {
                 // Also accept Command on Mac. Leave Cmd+M to the system for Minimize.
                 i.consume_key(*m, *key)
                     || (cfg!(target_os = "macos")
@@ -219,11 +231,23 @@ fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
                         ))
             })
             .map(|&(_, _, a, p)| (a, p))
-            .collect()
     });
-    for (a, p) in hits {
+    if let Some((a, p)) = hit {
         app.queue(Cmd::Action(a, p));
     }
+    // egui turns Ctrl+C/X/V into these events, never into key presses. The pasted text is
+    // not read: the clipboard is internal, the system clipboard only carries its label. A
+    // copied image arrives as `PasteImage` and still means Paste.
+    ui.input(|i| {
+        for event in &i.events {
+            match event {
+                egui::Event::Copy => app.act(Action::Copy),
+                egui::Event::Cut => app.queue(Cmd::Cut),
+                egui::Event::Paste(_) | egui::Event::PasteImage(_) => app.act(Action::Paste),
+                _ => {}
+            }
+        }
+    });
 }
 
 fn status_bar(app: &mut App, ui: &mut egui::Ui) {
@@ -265,21 +289,24 @@ mod tests {
 
     #[test]
     fn shortcut_table_order() {
-        assert_eq!(SHORTCUTS.len(), 28);
-        assert_eq!(SHORTCUTS[0], (CS, Key::S, Action::SavePresetAs, 0));
-        assert_eq!(SHORTCUTS[1], (C, Key::S, Action::SavePreset, 0));
-        assert_eq!(SHORTCUTS[2], (CA, Key::T, Action::InsertReturn, 0));
-        assert_eq!(SHORTCUTS[6], (C, Key::Comma, Action::Preferences, 0));
-        assert_eq!(SHORTCUTS[11], (C, Key::M, Action::MapMode, 0));
-        assert_eq!(SHORTCUTS[13], (N, Key::Backspace, Action::Delete, 0));
-        assert_eq!(SHORTCUTS[16], (N, Key::Num0, Action::ActiveSelected, 0));
-        assert_eq!(SHORTCUTS[18], (N, Key::ArrowLeft, Action::Move, -1));
-        assert_eq!(SHORTCUTS[19], (N, Key::ArrowRight, Action::Move, 1));
+        assert_eq!(SHORTCUTS.len(), 31);
+        assert_eq!(SHORTCUTS[0], (CS, Key::Z, Action::Redo, 0));
+        assert_eq!(SHORTCUTS[1], (C, Key::Z, Action::Undo, 0));
+        assert_eq!(SHORTCUTS[2], (C, Key::Y, Action::Redo, 0));
+        assert_eq!(SHORTCUTS[3], (CS, Key::S, Action::SavePresetAs, 0));
+        assert_eq!(SHORTCUTS[4], (C, Key::S, Action::SavePreset, 0));
+        assert_eq!(SHORTCUTS[5], (CA, Key::T, Action::InsertReturn, 0));
+        assert_eq!(SHORTCUTS[9], (C, Key::Comma, Action::Preferences, 0));
+        assert_eq!(SHORTCUTS[14], (C, Key::M, Action::MapMode, 0));
+        assert_eq!(SHORTCUTS[16], (N, Key::Backspace, Action::Delete, 0));
+        assert_eq!(SHORTCUTS[19], (N, Key::Num0, Action::ActiveSelected, 0));
+        assert_eq!(SHORTCUTS[21], (N, Key::ArrowLeft, Action::Move, -1));
+        assert_eq!(SHORTCUTS[22], (N, Key::ArrowRight, Action::Move, 1));
         for n in 0..8 {
-            let (m, _, a, p) = SHORTCUTS[20 + n];
+            let (m, _, a, p) = SHORTCUTS[23 + n];
             assert_eq!((m, a, p), (N, Action::ToggleActive, n as i32));
         }
-        assert_eq!(SHORTCUTS[27].1, Key::F8);
+        assert_eq!(SHORTCUTS[30].1, Key::F8);
     }
 
     #[test]
@@ -552,6 +579,58 @@ mod headless {
         run(&mut app, &ctx, vec![key(Key::Escape, N)], 1, &mut frame);
         assert!(app.dialog_ui.save_rack.is_none());
         assert!(app.map_mode);
+    }
+
+    /// Copy sends the label to the system clipboard; Cut without a device does nothing; Paste
+    /// ignores the pasted text, and a focused text field keeps its paste.
+    #[test]
+    fn clipboard_events_send_a_label_and_ignore_paste_text() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        let name = app.chans[0].s.name.clone();
+        let mut out = ctx.run_ui(input(0.0, vec![egui::Event::Copy]), |ui| frame(&mut app, ui));
+        out.textures_delta.clear();
+        assert!(
+            out.platform_output
+                .commands
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == &name))
+        );
+        assert_eq!(app.status, format!("Copied {name}"));
+        let n = app.chans.len();
+        run(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Cut, egui::Event::Paste("other".into())],
+            1,
+            &mut frame,
+        );
+        assert_eq!(app.chans.len(), n + 1);
+        assert_eq!(app.chans[1].s.name, name);
+        run(&mut app, &ctx, vec![key(Key::R, C)], 2, &mut frame);
+        run(&mut app, &ctx, vec![egui::Event::Paste("field".into())], 1, &mut frame);
+        assert_eq!(app.chans.len(), n + 1);
+        assert!(app.rename.as_ref().unwrap().1.contains("field"));
+    }
+
+    #[test]
+    fn history_keys_use_the_first_match_and_respect_text_focus() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        let initial = app.chans.len();
+        for (events, added) in [
+            (vec![key(Key::T, C)], 1),
+            (vec![key(Key::Z, C), key(Key::T, C)], 0),
+            (vec![key(Key::Z, CS)], 1),
+            (vec![key(Key::Z, C)], 0),
+            (vec![key(Key::Y, C)], 1),
+            (vec![key(Key::R, C)], 1),
+            (vec![key(Key::Z, C)], 1),
+        ] {
+            run(&mut app, &ctx, events, 2, &mut frame);
+            assert_eq!(app.chans.len(), initial + added);
+        }
+        assert!(app.rename.is_some());
     }
 
     /// Whole frames: idle, a shortcut going through `ops::run`, both windows open, loading.

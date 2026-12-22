@@ -5,6 +5,18 @@ use crate::device::{self, Device, DeviceRef};
 use eframe::egui::{Context, Ui, ViewportBuilder, ViewportCommand, ViewportId};
 use std::sync::{Arc, Weak};
 
+thread_local! {
+    /// A pointer button held or released in an editor window. Those windows have their own
+    /// input, which the main window's pointer state does not show, and a knob drag there
+    /// must still give one undo entry.
+    static POINTER_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a pointer button was held or released in an editor window since the last call.
+pub(super) fn take_pointer_busy() -> bool {
+    POINTER_BUSY.take()
+}
+
 /// Per-instance UI state, independent of the current strip or visible rack chain.
 #[derive(Default)]
 pub(super) struct Windows<T>(Vec<(Weak<Device>, T)>);
@@ -54,6 +66,9 @@ impl<T: Default> Windows<T> {
             ctx.show_viewport_immediate(viewport, builder, |ui, _| {
                 if ui.input(|i| i.viewport().close_requested()) {
                     return false;
+                }
+                if ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
+                    POINTER_BUSY.set(true);
                 }
                 changed |= draw(ui, &dev, state);
                 true
@@ -109,6 +124,47 @@ mod tests {
         assert!(after[0] > before[1]);
         app.chans[0].live.clear();
         assert!(frame(&ctx, &app.chans).is_empty());
+    }
+
+    /// A press in an editor window holds back the undo checkpoint until a frame after the
+    /// release, and a frame without editor windows reports nothing.
+    #[test]
+    fn editor_pointer_state_reaches_the_checkpoint() {
+        let desc = PluginDesc::builtin(BUILTIN_2A, "RL-2A");
+        let dev = device::load(&desc, 48000.0, 128).unwrap();
+        let mut app = App::blank(Session::default());
+        app.chans[0].live = vec![Live::Dev(dev.clone())];
+        let ctx = Context::default();
+        let mut windows = Windows::<()>::default();
+        windows.open(&ctx, &dev);
+        let button = |pressed| eframe::egui::Event::PointerButton {
+            pos: eframe::egui::pos2(5.0, 5.0),
+            button: eframe::egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let _ = take_pointer_busy();
+        let mut busy = Vec::new();
+        for events in [vec![button(true)], vec![], vec![button(false)], vec![]] {
+            let input = eframe::egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |_| {
+                windows.show(
+                    &ctx,
+                    &app.chans,
+                    "RL-2A".into(),
+                    ViewportBuilder::default(),
+                    |_, _, _| false,
+                );
+            })
+            .textures_delta
+            .clear();
+            busy.push(take_pointer_busy());
+        }
+        assert_eq!(busy, [true, true, true, false]);
+        assert!(!take_pointer_busy());
     }
 
     #[test]

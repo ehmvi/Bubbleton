@@ -485,6 +485,7 @@ fn probe_cfg() -> AudioCfg {
 
 fn plugin(path: &str) -> PluginDesc {
     PluginDesc {
+        uid: 0,
         path: path.into(),
         cid: String::new(),
         name: String::new(),

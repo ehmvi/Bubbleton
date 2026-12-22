@@ -47,6 +47,7 @@ const DROP_TEXT: &str = "Drop Audio Effects Here\n(click to browse plugins or ad
 #[derive(Default)]
 pub struct State {
     overflow: bool,
+    pub(super) selection: super::ops::Selection,
     /// Selected chain per rack, keyed by (strip id, rack index). Absent means chain 0.
     pub(super) chain_sel: HashMap<(u32, usize), usize>,
 }
@@ -143,7 +144,10 @@ struct DropSlots {
 }
 
 impl DropSlots {
-    fn target(&self, from: DevLoc, rack: bool, pointer: Pos2) -> Option<(DevLoc, Rect)> {
+    /// The gap a block dragged from `(first device, count)` drops into, and its marker. With
+    /// `rack` (the block holds a rack) a rack and its chain are one slot, so the gap stays at
+    /// the top level. A gap inside the block or at either of its ends changes nothing.
+    fn target(&self, (from, count): (DevLoc, usize), rack: bool, pointer: Pos2) -> Option<(DevLoc, Rect)> {
         let (to, marker) = self.gap(rack, pointer)?;
         let list_index = |loc: DevLoc| match loc.chain {
             None => (None, loc.dev),
@@ -151,7 +155,7 @@ impl DropSlots {
         };
         let (source, old) = list_index(from);
         let (target, new) = list_index(to);
-        if source == target && (new == old || new == old + 1) {
+        if source == target && (old..=old + count).contains(&new) {
             return None;
         }
         Some((to, marker))
@@ -731,6 +735,31 @@ fn apply_chain_edits(app: &mut App, ctx: &RowCtx, edits: Vec<(usize, usize, Chai
     }
 }
 
+fn click_command(ui: &egui::Ui, loc: DevLoc) -> Cmd {
+    // The modifier can already be up by the time the frame reaches the panel.
+    let mods = ui.input(|i| {
+        i.events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                egui::Event::PointerButton {
+                    pressed: false,
+                    modifiers,
+                    ..
+                } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or(i.modifiers)
+    });
+    if mods.shift {
+        Cmd::ExtendDev(loc)
+    } else if mods.command || (!cfg!(target_os = "macos") && mods.ctrl) {
+        Cmd::ToggleSelection(loc)
+    } else {
+        Cmd::SelectDev(loc)
+    }
+}
+
 /// Only the title (the whole tile when folded) can start a drag.
 fn device_tile(app: &mut App, ui: &mut egui::Ui, ctx: &RowCtx, r: Rect, loc: DevLoc, v: &DevView) -> Response {
     let t = style::theme();
@@ -749,7 +778,7 @@ fn device_tile(app: &mut App, ui: &mut egui::Ui, ctx: &RowCtx, r: Rect, loc: Dev
     if resp.double_clicked() {
         app.queue(Cmd::ToggleDevFold(loc));
     } else if resp.clicked() {
-        app.queue(Cmd::SelectDev(loc));
+        app.queue(click_command(ui, loc));
     }
     context_menu(app, &resp, loc, is_rack);
     if v.folded {
@@ -784,8 +813,8 @@ fn device_tile(app: &mut App, ui: &mut egui::Ui, ctx: &RowCtx, r: Rect, loc: Dev
         painter.rect_filled(f, 2.0, style::col(t.field));
         device_body(app, ui, id, f, loc, v);
     }
-    if app.devsel == Some(loc) {
-        painter.rect_stroke(r, 3.0, Stroke::new(1.0, style::col(t.orange)), StrokeKind::Inside);
+    if app.selected(loc) {
+        painter.rect_stroke(r, 3.0, Stroke::new(1.0, style::col(t.amber)), StrokeKind::Inside);
     }
 
     let dr = dot_rect(r);
@@ -827,7 +856,7 @@ fn device_body(app: &mut App, ui: &mut egui::Ui, id: Id, f: Rect, loc: DevLoc, v
     let body = ui.interact(area, id.with("body"), Sense::click());
     context_menu(app, &body, loc, matches!(v.body, Body::Rack));
     if body.clicked() {
-        app.queue(Cmd::SelectDev(loc));
+        app.queue(click_command(ui, loc));
     }
     let painter = ui.painter();
     match &v.body {
@@ -874,6 +903,8 @@ fn context_menu(app: &mut App, resp: &Response, loc: DevLoc, rack: bool) {
         let items = [
             ("Move Left", true, Cmd::MoveDev(loc, -1)),
             ("Move Right", true, Cmd::MoveDev(loc, 1)),
+            ("Copy                   Ctrl+C", true, Cmd::CopyDev(loc)),
+            ("Paste                  Ctrl+V", true, Cmd::PasteDev(loc)),
             ("Duplicate              Ctrl+D", true, Cmd::DuplicateDev(loc)),
             (
                 "Group into Rack        Ctrl+G",
@@ -881,7 +912,7 @@ fn context_menu(app: &mut App, resp: &Response, loc: DevLoc, rack: bool) {
                 Cmd::GroupIntoRack(loc),
             ),
             ("Save Rack...", rack, Cmd::OpenSaveRack(loc.strip, loc.dev)),
-            ("Delete                 Del", true, Cmd::DeleteDev(loc)),
+            ("Delete                 Del", true, Cmd::DeleteBlock(loc)),
         ];
         for (label, shown, cmd) in items {
             if shown && ui.button(label).clicked() {
@@ -897,6 +928,11 @@ fn drag_device(app: &mut App, ui: &egui::Ui, slots: &DropSlots, from: DevLoc, v:
         return;
     };
     let t = style::theme();
+    // A grabbed device of the selected range takes the whole range along.
+    let (block, rack) = match app.block_at(from) {
+        Some(b) => ((b.first, b.count), b.has_rack(app)),
+        None => ((from, 1), matches!(v.body, Body::Rack)),
+    };
     if !released {
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         let g = Rect::from_center_size(pointer, r.size());
@@ -905,15 +941,20 @@ fn drag_device(app: &mut App, ui: &egui::Ui, slots: &DropSlots, from: DevLoc, v:
             .layer_painter(LayerId::new(Order::Tooltip, Id::unique("dev_drag_ghost")));
         lp.rect_filled(g, 3.0, style::col(t.strip_sel).gamma_multiply(0.9));
         lp.rect_stroke(g, 3.0, Stroke::new(1.0, style::col(t.orange)), StrokeKind::Inside);
+        let label = if block.1 > 1 {
+            format!("{} devices", block.1)
+        } else {
+            v.name.clone()
+        };
         lp.text(
             pos2(g.min.x + 8.0, g.center().y),
             egui::Align2::LEFT_CENTER,
-            &v.name,
+            label,
             style::mono(11.5),
             style::col(t.text),
         );
     }
-    if let Some((to, marker)) = slots.target(from, matches!(v.body, Body::Rack), pointer) {
+    if let Some((to, marker)) = slots.target(block, rack, pointer) {
         if released {
             app.queue(Cmd::MoveDevTo { from, to });
         } else {
@@ -1168,8 +1209,8 @@ mod tests {
             ],
             rows: vec![(child(1, 3), row)],
         };
-        let target = |from, x| slots.target(from, false, pos2(x, 10.0));
-        let (to, marker) = slots.target(top(0), false, row.center()).unwrap();
+        let target = |from, x| slots.target((from, 1), false, pos2(x, 10.0));
+        let (to, marker) = slots.target((top(0), 1), false, row.center()).unwrap();
         assert_eq!(to, child(1, 3));
         assert_eq!(marker, Rect::from_min_size(row.min, vec2(4.0, 17.0)));
         assert_eq!(target(top(0), 440.0).unwrap().0, child(0, 0));
@@ -1179,18 +1220,26 @@ mod tests {
         assert_eq!(target(child(0, 1), 50.0).unwrap().0, top(0));
         assert_eq!(target(child(0, 1), 1600.0).unwrap().0, top(3));
         assert_eq!(target(child(0, 1), 440.0).unwrap().0, child(0, 0));
-        assert_eq!(slots.target(child(0, 0), false, row.center()).unwrap().0, child(1, 3));
-        assert_eq!(slots.target(top(2), true, row.center()).unwrap().0, top(1));
-        assert_eq!(slots.target(top(2), true, pos2(450.0, 10.0)).unwrap().0, top(1));
-        assert!(slots.target(top(2), true, pos2(700.0, 10.0)).is_none());
+        assert_eq!(
+            slots.target((child(0, 0), 1), false, row.center()).unwrap().0,
+            child(1, 3)
+        );
+        assert_eq!(slots.target((top(2), 1), true, row.center()).unwrap().0, top(1));
+        assert_eq!(slots.target((top(2), 1), true, pos2(450.0, 10.0)).unwrap().0, top(1));
+        assert!(slots.target((top(2), 1), true, pos2(700.0, 10.0)).is_none());
         for x in [450.0, 530.0, 600.0] {
             assert!(target(child(0, 0), x).is_none());
         }
+        // A two-device block of the chain: a gap at its end is no target either.
+        let pair = |x| slots.target((child(0, 0), 2), false, pos2(x, 10.0));
+        assert_eq!(target(child(0, 0), 700.0).unwrap().0, child(0, 2));
+        assert!(pair(700.0).is_none());
+        assert_eq!(pair(50.0).unwrap().0, top(0));
         assert!(target(top(0), 10.0).is_none());
         assert!(target(top(0), 160.0).is_none());
         assert!(
             slots
-                .target(top(0), false, pos2(rack.left() + 29.0, row.center().y))
+                .target((top(0), 1), false, pos2(rack.left() + 29.0, row.center().y))
                 .is_none()
         );
     }
@@ -1261,6 +1310,7 @@ mod tests {
             PluginDesc::builtin(crate::model::BUILTIN_UTILITY, "Utility"),
             PluginDesc::builtin(crate::model::BUILTIN_LIMITER, "Limiter"),
             PluginDesc {
+                uid: 0,
                 path: "/nonexistent/Missing.so".into(),
                 cid: String::new(),
                 name: "Missing".into(),

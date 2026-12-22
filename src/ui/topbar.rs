@@ -32,7 +32,12 @@ pub const CREATE_MENU: [Entry; 3] = [
     Some(("Insert Return Track    Ctrl+Alt+T", Action::InsertReturn, 0)),
 ];
 
-pub const EDIT_MENU: [Entry; 14] = [
+pub const EDIT_MENU: [Entry; 19] = [
+    Some(("Undo                            Ctrl+Z", Action::Undo, 0)),
+    Some(("Redo                            Ctrl+Y", Action::Redo, 0)),
+    None,
+    Some(("Copy                            Ctrl+C", Action::Copy, 0)),
+    Some(("Paste                           Ctrl+V", Action::Paste, 0)),
     Some(("Duplicate                       Ctrl+D", Action::Duplicate, 0)),
     Some(("Delete                          Del", Action::Delete, 0)),
     Some(("Move Left                         ←", Action::Move, -1)),
@@ -262,11 +267,11 @@ mod tests {
     #[test]
     fn menu_strings() {
         let labels: Vec<&str> = EDIT_MENU.iter().flatten().map(|e| e.0).collect();
-        assert_eq!(labels.len(), 12);
-        assert_eq!(EDIT_MENU.iter().filter(|e| e.is_none()).count(), 2);
-        assert_eq!(labels[2], "Move Left                         ←");
-        assert_eq!(EDIT_MENU[2].map(|e| e.2), Some(-1));
-        assert_eq!(EDIT_MENU[3].map(|e| e.2), Some(1));
+        assert_eq!(labels.len(), 16);
+        assert_eq!(EDIT_MENU.iter().filter(|e| e.is_none()).count(), 3);
+        assert_eq!(labels[6], "Move Left                         ←");
+        assert_eq!(EDIT_MENU[7].map(|e| e.2), Some(-1));
+        assert_eq!(EDIT_MENU[8].map(|e| e.2), Some(1));
         assert_eq!(SAVE_PRESET.len(), 36);
         assert_eq!(SAVE_PRESET_AS.len(), 36);
         assert_eq!(CREATE_MENU[1].map(|e| e.0), Some("Insert MIDI Track    Ctrl+Shift+T"));

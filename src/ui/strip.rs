@@ -812,6 +812,14 @@ fn context_menu(app: &mut App, resp: &egui::Response, i: usize, kind: Kind) {
             rename = true;
         }
         if tracklike {
+            if ui.button("Copy                  Ctrl+C").clicked() {
+                pick = Some(Cmd::Action(Action::Copy, 0));
+                ui.close();
+            }
+            if ui.button("Paste                 Ctrl+V").clicked() {
+                pick = Some(Cmd::Action(Action::Paste, 0));
+                ui.close();
+            }
             if ui.button("Duplicate             Ctrl+D").clicked() {
                 pick = Some(Cmd::Action(Action::Duplicate, 0));
             }
