@@ -206,6 +206,7 @@ What changed in each version of Bubbleton. The format follows
   cut on both sides.
 - The IR Loader and IR Capture status line fits whole under the buttons (one line, ending in
   "…" with the full text on hover) instead of showing two pixel rows at the tile's bottom.
+- The Strobe Tuner says "Play a note" where "Pluck a string" would run under the strobe.
 
 ## [0.1.0] - 2026-12-19
 

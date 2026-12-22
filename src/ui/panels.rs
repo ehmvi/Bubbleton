@@ -453,10 +453,13 @@ fn strobe(painter: &egui::Painter, rect: Rect, snap: tuner::Snapshot) {
         readout_column(painter, rect, &lines);
     } else {
         painter.text(inner.min, Align2::LEFT_TOP, "--", mono(24.0), col(t.dim));
+        // The prompt keeps clear of the strobe, 84 pt to the right: a shorter one where the
+        // first does not fit.
+        let prompt = fitting(painter, &["Pluck a string", "Play a note"], prop(FONT), 80.0);
         painter.text(
             inner.min + vec2(0.0, 31.0),
             Align2::LEFT_TOP,
-            "Pluck a string",
+            prompt,
             prop(FONT),
             col(t.dim),
         );
@@ -1117,7 +1120,8 @@ mod tests {
             let text = labels(&out);
             assert!(text.contains(&label));
             assert!(!text.contains(&"A4 = 440 Hz"));
-            assert!(text.contains(&if snap.has_note { "A4" } else { "Pluck a string" }));
+            assert!(snap.has_note || text.contains(&"Pluck a string") || text.contains(&"Play a note"));
+            assert!(!snap.has_note || text.contains(&"A4"));
             let bars = out
                 .shapes
                 .iter()
@@ -1540,6 +1544,32 @@ mod tests {
                 "{name}: {line:?} at {r:?}"
             );
             assert!(!line.contains('\n'), "{name}: one line");
+        }
+    }
+
+    /// With no note, the tuner's prompt stays whole to the left of the strobe.
+    #[test]
+    fn tuner_prompt_keeps_clear_of_the_strobe() {
+        let ctx = egui::Context::default();
+        // The app's fonts: its proportional face is Hack too, wider than egui's default.
+        ctx.set_fonts(crate::ui::style::fonts());
+        for w in [240.0, crate::ui::devices::W_TUNER - 8.0, 420.0] {
+            let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(w, 83.0));
+            let strobe_left = rect.shrink(6.0).left() + 84.0;
+            let mut out = ctx.run_ui(input(vec![], 0.0), |ui| {
+                strobe(ui.painter(), rect, tuner::Snapshot::default());
+            });
+            out.textures_delta.clear();
+            let texts = text_rects(&out);
+            let (prompt, r) = texts
+                .iter()
+                .find(|(t, _)| t == "Pluck a string" || t == "Play a note")
+                .expect("prompt drawn");
+            assert!(
+                r.right() <= strobe_left - 2.0,
+                "{w}: {prompt:?} ends at {} under the strobe",
+                r.right()
+            );
         }
     }
 }
