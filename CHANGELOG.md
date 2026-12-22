@@ -99,6 +99,8 @@ What changed in each version of Bubbleton. The format follows
   A crashed or stalled CLAP or VST3 plugin no longer prevents scanning the next module.
 - Deleting RL-EQ bands from the band bar or the right-click menu no longer crashes while the
   band box shows another band, and a menu over a band no longer highlights that band.
+- A Shift-selected range of devices keeps naming the same devices when a device inside it is
+  deleted or a plugin is dropped into it, so Delete and Copy never take a device you did not select.
 
 - Send letters now sit beside the knobs in the expanded mixer so the arcs stay clear of the labels.
 - A NaN or infinite sample from a plugin no longer becomes full-scale DC in the Limiter, and

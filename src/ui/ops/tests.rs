@@ -2183,6 +2183,46 @@ fn repeated_strip_paste_gets_fresh_ids_devices_and_group_membership() {
     assert_eq!((n.cur, n.sel.as_slice()), (4, &[4][..]));
 }
 
+fn util(name: &str) -> PluginDesc {
+    PluginDesc::builtin(BUILTIN_UTILITY, name)
+}
+
+fn selected_names(app: &App) -> Vec<&str> {
+    let list = &app.chans[0].s.plugins;
+    (0..list.len())
+        .filter(|&i| app.selected(top(0, i)))
+        .map(|i| list[i].name.as_str())
+        .collect()
+}
+
+#[test]
+fn a_range_names_the_same_devices_after_an_edit_beside_it() {
+    // Focus at the lower end: the "x" on a device inside the range.
+    let mut a = plugins(&["A", "B", "C", "D", "E"]);
+    range(&mut a, top(0, 2), top(0, 0));
+    exec(&mut a, Cmd::DeleteDev(top(0, 1)));
+    assert_eq!(selected_names(&a), ["A", "C"]);
+    act(&mut a, Action::Delete);
+    assert_eq!(dev_names(&a), ["D", "E"]);
+    // Focus at the upper end: the edit moves the focus, and the range follows it.
+    let mut a = plugins(&["A", "B", "C", "D", "E"]);
+    range(&mut a, top(0, 0), top(0, 2));
+    exec(&mut a, Cmd::DeleteDev(top(0, 1)));
+    assert_eq!(selected_names(&a), ["A", "C"]);
+    // A browser drop at a gap inside the range is not selected, and the range keeps its end.
+    let mut a = plugins(&["A", "B", "C", "D"]);
+    range(&mut a, top(0, 2), top(0, 0));
+    exec(&mut a, Cmd::DropPlugins(top(0, 1), vec![util("New")]));
+    assert_eq!(dev_names(&a), ["A", "New", "B", "C", "D"]);
+    assert!(a.selected(top(0, 3)), "C is still selected");
+    assert!(!a.selected(top(0, 4)), "D was never selected");
+    // A deleted far end leaves the focus alone.
+    let mut a = plugins(&["A", "B", "C"]);
+    range(&mut a, top(0, 0), top(0, 2));
+    exec(&mut a, Cmd::DeleteDev(top(0, 0)));
+    assert_eq!(selected_names(&a), ["C"]);
+}
+
 #[test]
 fn range_moves_one_place_and_stays_selected() {
     let mut a = plugins(&["A", "B", "C", "D", "E"]);
