@@ -9,7 +9,7 @@ use crate::audio::Backend;
 use crate::device::{self, DeviceRef, Live};
 use crate::engine::{Chain, Ports, RackSlot, Slot, StripCfg};
 use crate::midi;
-use crate::model::{self, Entry, Input, Map, Out, PluginDesc, Preset, Strip, Target};
+use crate::model::{self, Input, Map, Out, PluginDesc, Preset, Strip, Target};
 use crate::persist;
 use std::collections::HashSet;
 use std::path::Path;
@@ -62,7 +62,7 @@ pub struct State {
     /// A load request not started yet.
     pending: Option<LoadWhy>,
     loader: Option<Loader>,
-    scan: Option<JoinHandle<Vec<Entry>>>,
+    scan: Option<JoinHandle<crate::plugin::scan::Report>>,
     /// Extra audio devices last given to `Backend::set_extra`.
     extra: Option<Vec<(String, bool)>>,
     /// egui context of the current window, for re-styling after a dropped theme.
@@ -81,7 +81,12 @@ pub struct State {
 /// Copies the state of the built-in devices of a chain (racks included) into their
 /// descriptions; plugins are left alone.
 fn sync_builtin_states(descs: &mut [PluginDesc], live: &[Live]) {
-    let builtin = |d: &DeviceRef| !matches!(d.kind, device::DevKind::Vst2 | device::DevKind::Vst3);
+    let builtin = |d: &DeviceRef| {
+        !matches!(
+            d.kind,
+            device::DevKind::Vst2 | device::DevKind::Vst3 | device::DevKind::Clap
+        )
+    };
     for (desc, l) in descs.iter_mut().zip(live) {
         match l {
             Live::Dev(d) if builtin(d) => desc.state = model::hex_encode(&d.imp.state()),
@@ -105,20 +110,22 @@ const SAVE_DIRTY: Duration = Duration::from_secs(2);
 /// Quiet time after a plugin reported an edit before the session is saved.
 const SAVE_EDITED: Duration = Duration::from_secs(5);
 
-/// The autosave rule of app-shell 2.10 (strictly greater, so exactly 2 s does not save).
+/// Session edits save at two seconds. Plugin-only edits wait beyond five seconds.
 fn save_due(dirty: bool, edited: bool, elapsed: Duration) -> bool {
-    (dirty && elapsed > SAVE_DIRTY) || (edited && elapsed > SAVE_EDITED)
+    (dirty && elapsed >= SAVE_DIRTY) || (edited && elapsed > SAVE_EDITED)
 }
 
 /// True when a plugin reported a parameter change since the last save.
 fn plugin_edited() -> bool {
     crate::plugin::vst2::PLUGIN_EDITED.load(Ordering::Relaxed)
         || crate::plugin::vst3::PLUGIN_EDITED.load(Ordering::Relaxed)
+        || crate::plugin::clap::PLUGIN_EDITED.load(Ordering::Relaxed)
 }
 
 fn clear_plugin_edited() {
     crate::plugin::vst2::PLUGIN_EDITED.store(false, Ordering::Relaxed);
     crate::plugin::vst3::PLUGIN_EDITED.store(false, Ordering::Relaxed);
+    crate::plugin::clap::PLUGIN_EDITED.store(false, Ordering::Relaxed);
 }
 
 /// Only an active rack slot with no instance represents a load failure.
@@ -346,7 +353,7 @@ impl App {
     }
 
     /// Everything that must happen regularly whether or not a window exists. Called at the
-    /// start of every frame, and about every 50 ms by `shell` while the window is hidden.
+    /// start of every frame, and once per second while hidden (50 ms while loading).
     /// Order: finished plugin loads (then start audio) -> audio restart if wanted -> finished
     /// scan -> MIDI messages (apply mappings to the model, or learn) -> IR capture tick ->
     /// `flush_engine` -> refresh the shared MIDI maps -> session save timer.
@@ -488,6 +495,7 @@ impl App {
     /// devices now switch on: the engine never gets a strip switched on with the devices it
     /// needs still unloaded, which would play it dry for a frame.
     pub fn flush_engine(&mut self) {
+        self.engine.park.store(self.sess.park, Ordering::Relaxed);
         self.sync_unloaded_devices();
         if self.need_rebuild {
             self.rebuild_engine();
@@ -778,7 +786,7 @@ impl App {
     // ---- private -------------------------------------------------------------------------
 
     /// Rate and block size of the running audio, else of the settings (0 = 48000 / 128).
-    fn rate_block(&self) -> (f64, usize) {
+    pub(super) fn rate_block(&self) -> (f64, usize) {
         match &self.audio {
             Some(b) => (b.info().sr, b.info().block),
             None => {
@@ -975,8 +983,8 @@ impl App {
         self.scanning = false;
         // A panicked scan changes nothing (plugins-vst2-scan 2.9).
         if let Ok(list) = h.join() {
-            self.status = format!("Found {} plugins", list.len());
-            self.sess.plugins = list;
+            self.status = list.status();
+            self.sess.plugins = list.entries;
             self.dirty = true;
         }
     }
@@ -1097,7 +1105,8 @@ mod tests {
     #[test]
     fn save_rule() {
         let s = Duration::from_secs;
-        assert!(!save_due(true, false, s(2)));
+        assert!(!save_due(true, false, s(2) - Duration::from_nanos(1)));
+        assert!(save_due(true, false, s(2)));
         assert!(save_due(true, false, s(2) + Duration::from_nanos(1)));
         assert!(!save_due(false, false, s(100)));
         assert!(!save_due(false, true, s(5)));
@@ -1731,6 +1740,7 @@ mod tests {
             name: "Stuck".into(),
             kind: device::DevKind::Vst3,
             enabled: std::sync::atomic::AtomicBool::new(true),
+            busy_ns: Default::default(),
             imp: Box::new(Stuck),
         }))];
         app.chans[2].s.vol = -7.0;

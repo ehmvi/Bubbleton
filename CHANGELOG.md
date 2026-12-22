@@ -9,8 +9,29 @@ What changed in each version of Bubbleton. The format follows
 ### Added
 
 - Sessions preserve EQ analyzer settings, strip device IDs and additional compatibility fields.
+- RL-EQ now plays saved settings for up to 100 bands, including dynamic and spectral processing,
+  Mid/Side routing and linear phase. The device panel shows a placeholder until the editor is ready.
+- **RL-2A** is a built-in tube-style leveling compressor with Comp and Limit modes,
+  HF emphasis and a dry/wet mix. Click the gain reduction or output meter
+  to open a larger, resizable window.
+- Voice Cleaner reduces steady hum and background noise on microphone tracks. It can follow
+  the room automatically or learn its sound from three seconds of quiet.
+- Click CPU to open the Performance Monitor. Check each device's CPU use, latency and
+  location, switch devices on or off, and see which strips are parked.
+- Idle strips pause their plugins after 30 seconds of quiet input and output. Sound and
+  MIDI wake them immediately. Held notes, effect tails, noise learning and IR capture
+  keep them awake. You can turn off parking in the Performance Monitor.
+- Load CLAP plugins on Linux and macOS, including modules with several effects or
+  instruments. Open their editors, route MIDI and sidechains, and save settings in sessions.
+
+### Changed
+
+- The mixer draws at most about 60 frames per second and wakes less often in the tray.
 
 ### Fixed
+
+- Rescan retries plugins that failed to open and lists their paths in the status bar.
+  A crashed or stalled CLAP or VST3 plugin no longer prevents scanning the next module.
 
 - Send letters now sit beside the knobs in the expanded mixer so the arcs stay clear of the labels.
 - A NaN or infinite sample from a plugin no longer becomes full-scale DC in the Limiter, and

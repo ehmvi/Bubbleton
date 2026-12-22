@@ -5,7 +5,11 @@ use super::style::{col, mono, theme};
 use super::widgets;
 use super::{App, Cmd, DevLoc};
 use crate::builtin::{self, ircapture, ircapture::IrCapture, irloader::IrLoader};
-use crate::builtin::{gate::AdaptiveGate, tuner::StrobeTuner};
+use crate::builtin::{
+    gate::AdaptiveGate,
+    tuner::StrobeTuner,
+    voice::{LOOKAHEAD, VoiceCleaner},
+};
 use crate::device::{DevKind, DeviceRef, Param};
 use crate::dsp::tuner;
 use eframe::egui;
@@ -30,6 +34,7 @@ const HINT_CAPTURE: &str = "Use two: IR Capture, then the plugin to copy, then I
 /// State owned by this module.
 #[derive(Default)]
 pub struct State {
+    pub(super) levelers: super::device_windows::Windows<()>,
     /// Per-gate trigger level in dB and last display time.
     triggers: std::collections::HashMap<usize, (f32, f64)>,
     /// The value bar whose typed entry is open, with its edit buffer and whether it still has to
@@ -48,7 +53,17 @@ pub struct State {
 /// Sets `app.dirty` when a value changes.
 pub fn show(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, dev: &DeviceRef, loc: DevLoc, sidechain: Option<u32>) {
     poll_dialog(app, ui);
+    if dev.kind == DevKind::Leveler {
+        app.dirty |= super::leveler::dashboard(ui, rect, dev);
+        return;
+    }
     let base = ui.scope_id().with(("panel", Arc::as_ptr(dev) as *const () as usize));
+    if dev.kind == DevKind::Voice {
+        if let Some(voice) = dev.imp.as_any().downcast_ref::<VoiceCleaner>() {
+            voice_panel(app, ui, rect, base, dev, voice);
+        }
+        return;
+    }
     let gate = dev.imp.as_any().downcast_ref::<AdaptiveGate>();
     if gate.is_some_and(|g| g.poll_learn().is_some()) {
         app.touch();
@@ -78,6 +93,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, dev: &DeviceRef,
         }
     }
     match dev.kind {
+        DevKind::Eq => {
+            painter.text(rect.center(), Align2::CENTER_CENTER, "RL-EQ", mono(FONT), col(t.text));
+            painter.text(
+                rect.center_bottom() - vec2(0., 6.),
+                Align2::CENTER_BOTTOM,
+                "Click to open",
+                mono(FONT),
+                col(t.dim),
+            );
+        }
         DevKind::Gate => {
             if let Some(gate) = gate {
                 gate_panel(app, ui, rect, gate, loc, sidechain);
@@ -134,6 +159,130 @@ pub fn sidechain_combo(
         }
     });
     (value != current).then_some(value)
+}
+
+// Shrink the pitch with the scrolling device row so the last controls stay usable.
+fn voice_row(f: Rect, row: usize) -> Option<Rect> {
+    let pitch = ((f.height() - 3.) / 5.).min(PITCH);
+    let top = f.top() + 3. + pitch * row as f32;
+    let bottom = top + pitch - 2.;
+    (bottom > top && bottom <= f.bottom())
+        .then(|| Rect::from_min_max(pos2(f.left() + 4., top), pos2(f.right() - 4., bottom)))
+}
+
+fn voice_panel(app: &mut App, ui: &mut egui::Ui, f: Rect, id: Id, dev: &DeviceRef, voice: &VoiceCleaner) {
+    if voice.poll_learn() {
+        app.dirty = true;
+    }
+    let t = theme();
+    let painter = ui.painter_at(f);
+    let width = (f.width() - 16.) / 2.;
+    for (row, column, i) in [
+        (0, 0, 0),
+        (0, 1, 2),
+        (1, 0, 1),
+        (1, 1, 3),
+        (2, 0, 4),
+        (2, 1, 5),
+        (4, 0, LOOKAHEAD),
+    ] {
+        let Some(mut cell) = voice_row(f, row) else { continue };
+        cell.min.x += column as f32 * (width + 8.);
+        cell.set_width(width);
+        let p = &dev.imp.params()[i];
+        painter.text(cell.left_center(), Align2::LEFT_CENTER, p.name, mono(FONT), col(t.text));
+        cell.min.x = cell.right() - CTRL_W;
+        if value_bar(app, ui, id.with(("fx", i)), cell, p) {
+            if i == LOOKAHEAD {
+                // Engine sync rechecks latency and rebuilds sidechain delays when needed.
+                app.touch();
+            } else {
+                app.dirty = true;
+            }
+        }
+    }
+    if let Some(row) = voice_row(f, 3) {
+        voice_learn(app, ui, id, row, voice);
+    }
+    if let Some(row) = voice_row(f, 4) {
+        let y = row.center().y;
+        painter.text(
+            pos2(f.center().x + 4., y),
+            Align2::LEFT_CENTER,
+            "Removing",
+            mono(FONT),
+            col(t.text),
+        );
+        let mut track = Rect::from_min_max(pos2(f.center().x + 66., y - 5.), pos2(row.right(), y + 5.));
+        painter.rect_filled(track, 1., col(t.panel));
+        let frac = (voice.removing() / -40.).clamp(0., 1.);
+        if frac > 0. {
+            track.min.x = track.right() - frac * track.width();
+            painter.rect_filled(track, 1., col(t.orange));
+        }
+        if dev.is_on() && app.audio.is_some() && ui.is_rect_visible(f) {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
+    }
+}
+
+fn voice_learn(app: &mut App, ui: &mut egui::Ui, id: Id, row: Rect, voice: &VoiceCleaner) {
+    let t = theme();
+    let remaining = voice.learn_remaining_secs();
+    let listening = remaining.is_some();
+    let mut button = row;
+    button.set_width(76.);
+    let label = if listening { "Listening" } else { "Learn Noise" };
+    if widgets::button(ui, button, label, listening).clicked() && !listening {
+        voice.start_learn();
+    }
+    let tones = voice.profile_tones();
+    let text = if let Some(secs) = remaining {
+        format!("Stay quiet: {} s", secs.ceil().max(1.) as u32)
+    } else {
+        match tones.as_deref() {
+            None => "Finding the noise itself".into(),
+            Some([]) => "Learned your room".into(),
+            Some(hz) => format!("Learned, {} tones", hz.len()),
+        }
+    };
+    let status = Rect::from_min_max(
+        pos2(button.right() + 2., row.top()),
+        pos2(row.right() - 18., row.bottom()),
+    );
+    let colour = if listening { t.orange } else { t.dim };
+    ui.painter_at(status)
+        .text(status.left_center(), Align2::LEFT_CENTER, text, mono(FONT), col(colour));
+    if listening {
+        return;
+    }
+    ui.interact(status, id.with("tones"), Sense::hover()).on_hover_ui(|ui| {
+        match tones.as_deref() {
+            None => ui.label(concat!(
+                "Click Learn Noise and stay quiet for 3 seconds, so it knows your room. ",
+                "Until then it treats the quietest moments as noise."
+            )),
+            Some([]) => ui.label("It learned your room's noise in 27 bands."),
+            Some(freqs) => {
+                let list = freqs.iter().map(|hz| format!("{hz:.0}")).collect::<Vec<_>>().join(", ");
+                ui.label(format!("Steady tones it takes out, Hz: {list}"))
+            }
+        };
+    });
+    if tones.is_some() {
+        let mut forget = row;
+        forget.min.x = forget.right() - 14.;
+        let response = ui
+            .interact(forget, id.with("forget"), Sense::click())
+            .on_hover_text("Forget the noise");
+        let colour = if response.hovered() { t.text } else { t.dim };
+        ui.painter()
+            .text(forget.center(), Align2::CENTER_CENTER, "x", mono(12.), col(colour));
+        if response.clicked() {
+            voice.forget_noise();
+            app.dirty = true;
+        }
+    }
 }
 
 fn gate_panel(app: &mut App, ui: &mut egui::Ui, f: Rect, gate: &AdaptiveGate, loc: DevLoc, sidechain: Option<u32>) {
@@ -667,6 +816,75 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn short_voice_tile_with_learn_forget_meter_and_lookahead() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        let desc = PluginDesc::builtin(crate::model::BUILTIN_VOICE, "Voice Cleaner");
+        let dev = crate::device::load(&desc, 8000., 160).unwrap();
+        let voice = dev.imp.as_any().downcast_ref::<VoiceCleaner>().unwrap();
+        let loc = DevLoc {
+            strip: 0,
+            dev: 1,
+            chain: None,
+        };
+        let mut f = Rect::from_min_size(pos2(20., 20.), vec2(322., 100.));
+        assert_eq!(voice_row(f, 4).unwrap().height(), 15.);
+        f.set_height(73.);
+        let last = voice_row(f, 4).unwrap();
+        assert_eq!((last.top(), last.bottom()), (79., 91.));
+        assert!(voice_row(f, 5).is_none());
+        let mut time = 0.;
+        let mut step = |app: &mut App, events| {
+            time += 0.05;
+            let mut out = ctx.run_ui(input(events, time), |ui| show(app, ui, f, &dev, loc, None));
+            out.textures_delta.clear();
+            out
+        };
+        let idle = step(&mut app, vec![]);
+        let text = labels(&idle);
+        for p in dev.imp.params() {
+            assert!(text.contains(&p.name));
+        }
+        assert!(text.contains(&"Finding the noise itself") && text.contains(&"Removing"));
+        assert!(!text.contains(&"Listens to") && !text.contains(&"x"));
+        let learn = pos2(55., 71.);
+        step(&mut app, vec![egui::Event::PointerMoved(learn)]);
+        step(&mut app, vec![press(learn, true), press(learn, false)]);
+        for second in (1..=3).rev() {
+            let frame = step(&mut app, vec![]);
+            assert!(labels(&frame).contains(&"Listening"));
+            assert!(labels(&frame).contains(&format!("Stay quiet: {second} s").as_str()));
+            for _ in 0..50 {
+                dev.imp.process(&mut [0.; 160], &mut [0.; 160]);
+            }
+        }
+        let learned = step(&mut app, vec![]);
+        assert!(labels(&learned).contains(&"Learned your room"));
+        assert!(labels(&learned).contains(&"x") && app.dirty);
+        let width = (f.right() - 4. - f.center().x - 66.) * voice.removing() / -40.;
+        assert!(width > 0.);
+        assert!(learned.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Rect(r)
+            if r.rect.right()==f.right()-4. && r.rect.height()==10. && (r.rect.width()-width).abs()<0.001)));
+        app.dirty = false;
+        let forget = pos2(330., 71.);
+        step(&mut app, vec![egui::Event::PointerMoved(forget)]);
+        step(&mut app, vec![press(forget, true), press(forget, false)]);
+        assert!(app.dirty && voice.profile_tones().is_none());
+        app.need_sync = false;
+        let slider = pos2(140., 85.);
+        step(&mut app, vec![egui::Event::PointerMoved(slider)]);
+        step(&mut app, vec![press(slider, true)]);
+        for i in 1..=4 {
+            step(
+                &mut app,
+                vec![egui::Event::PointerMoved(slider - vec2(0., 5. * i as f32))],
+            );
+        }
+        step(&mut app, vec![press(slider - vec2(0., 20.), false)]);
+        assert!(app.need_sync && dev.imp.latency_samples() > 64);
     }
 
     #[test]

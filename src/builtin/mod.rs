@@ -1,14 +1,18 @@
 //! Built-in devices. The DSP itself lives in `crate::dsp`.
 use crate::device::{DevKind, Processor};
 use crate::model::{
-    BUILTIN_GATE, BUILTIN_IRCAPTURE, BUILTIN_IRLOADER, BUILTIN_LIMITER, BUILTIN_TUNER, BUILTIN_UTILITY,
+    BUILTIN_2A, BUILTIN_EQ, BUILTIN_GATE, BUILTIN_IRCAPTURE, BUILTIN_IRLOADER, BUILTIN_LIMITER, BUILTIN_TUNER,
+    BUILTIN_UTILITY, BUILTIN_VOICE,
 };
 
+pub mod eq;
 pub mod gate;
 pub mod ircapture;
 pub mod irloader;
+pub mod leveler;
 pub mod simple;
 pub mod tuner;
+pub mod voice;
 
 /// `(path, display name)` of the built-in devices, in browser order.
 pub use crate::model::BUILTINS as LIST;
@@ -16,9 +20,12 @@ pub use crate::model::BUILTINS as LIST;
 /// Creates a built-in device with default parameters, or `None` for an unknown path.
 pub fn create(path: &str) -> Option<(DevKind, Box<dyn Processor>)> {
     Some(match path {
+        BUILTIN_EQ => (DevKind::Eq, Box::new(eq::Eq::new())),
+        BUILTIN_2A => (DevKind::Leveler, Box::new(leveler::Leveler::default())),
         BUILTIN_LIMITER => (DevKind::Limiter, Box::new(simple::Limiter::new())),
         BUILTIN_UTILITY => (DevKind::Utility, Box::new(simple::Utility::new())),
         BUILTIN_GATE => (DevKind::Gate, Box::new(gate::AdaptiveGate::new())),
+        BUILTIN_VOICE => (DevKind::Voice, Box::new(voice::VoiceCleaner::new())),
         BUILTIN_TUNER => (DevKind::Tuner, Box::new(tuner::StrobeTuner::new())),
         BUILTIN_IRLOADER => (DevKind::IrLoader, Box::new(irloader::IrLoader::new())),
         BUILTIN_IRCAPTURE => (DevKind::IrCapture, Box::new(ircapture::IrCapture::new())),
