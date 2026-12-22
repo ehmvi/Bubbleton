@@ -81,7 +81,7 @@ static char log_path[4096], order[64];
 static const Host *host;
 static unsigned gain, activations, limit;
 static int64_t time_seen;
-static bool mono, called, ticked, readable, flushed;
+static bool active, mono, called, ticked, readable, flushed;
 static int pipefd[2];
 static const struct Threads {
     bool (*main)(const Host *), (*audio)(const Host *);
@@ -115,20 +115,26 @@ static bool init(const Plugin *p) {
     return timers->add(host, 5, &timer) && !pipe(pipefd) && fds->add(host,pipefd[0],0)
         && fds->modify(host,pipefd[0],1) && write(pipefd[1],"x",1) == 1;
 }
-static void main_thread(const Plugin *p) { called = threads->main(host); }
-static void on_timer(const Plugin *p, uint32_t id) { ticked = threads->main(host) && timers->remove(host,id); }
+static void notify_latency(void) {
+    const struct { void (*changed)(const Host *); } *lat = host->extension(host,"clap.latency");
+    if (called && ticked && readable) lat->changed(host);
+}
+static void main_thread(const Plugin *p) { called = threads->main(host); notify_latency(); }
+static void on_timer(const Plugin *p, uint32_t id) { ticked = threads->main(host) && timers->remove(host,id); notify_latency(); }
 static void on_fd(const Plugin *p, int fd, uint32_t flags) {
     readable = threads->main(host) && fd == pipefd[0] && (flags & 1) && fds->remove(host,fd);
+    notify_latency();
 }
 static bool activate(const Plugin *p, double rate, uint32_t min, uint32_t max) {
     record('A');
     limit = max;
     activations++;
-    return threads->main(host) && rate == 48000 && min == 1 && max == 4;
+    active = threads->main(host) && rate == 48000 && min == 1 && max == 4;
+    return active;
 }
 static bool start(const Plugin *p) { record('S'); return threads->audio(host); }
 static void stop(const Plugin *p) { record(threads->audio(host) ? 'T' : '!'); }
-static void deactivate(const Plugin *p) { record(threads->main(host) ? 'D' : '!'); }
+static void deactivate(const Plugin *p) { active = false; record(threads->main(host) ? 'D' : '!'); }
 static void destroy(const Plugin *p) {
     record(threads && threads->main(host) ? 'X' : '!');
     close(pipefd[0]);
@@ -137,6 +143,7 @@ static void destroy(const Plugin *p) {
     if (f) { fprintf(f, "%s\n",order); fclose(f); }
 }
 static uint32_t latency(const Plugin *p) {
+    if (!active) record('!');
     return threads->main(host) && called && ticked && readable ? 36 + activations : 0;
 }
 static uint32_t port_count(const Plugin *p, bool input) { return input ? 2 : 1; }

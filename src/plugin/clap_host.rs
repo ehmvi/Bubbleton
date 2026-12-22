@@ -16,6 +16,7 @@ pub static PLUGIN_EDITED: AtomicBool = AtomicBool::new(false);
 pub(super) struct Data {
     pub callback: AtomicBool,
     pub restart: AtomicBool,
+    pub latency_changed: AtomicBool,
     pub flush: AtomicBool,
     pub window: AtomicU64,
     pub resize: AtomicU64,
@@ -84,6 +85,9 @@ unsafe extern "C" fn request_callback(h: H) {
 unsafe extern "C" fn request_restart(h: H) {
     unsafe { data(h) }.restart.store(true, Release);
 }
+unsafe extern "C" fn latency_changed(h: H) {
+    unsafe { data(h) }.latency_changed.store(true, Release);
+}
 unsafe extern "C" fn request_flush(h: H) {
     unsafe { data(h) }.flush.store(true, Release);
 }
@@ -122,8 +126,9 @@ unsafe extern "C" fn get_extension(_: H, id: *const c_char) -> *const c_void {
         clear,
         request_flush,
     };
-    // Latency is read afresh at graph construction and sync.
-    static LATENCY: HostLatency = HostLatency { changed: ignore };
+    static LATENCY: HostLatency = HostLatency {
+        changed: latency_changed,
+    };
     static THREAD: ThreadCheck = ThreadCheck { is_main, is_audio };
     if id.is_null() {
         return ptr::null();

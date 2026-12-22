@@ -13,7 +13,7 @@ use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{
-    AtomicBool, AtomicU64,
+    AtomicBool, AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed},
 };
 use std::sync::{Arc, Weak};
@@ -403,6 +403,7 @@ struct Shared {
     name: String,
     audio: Mutex<Audio>,
     events: Mutex<Vec<Event>>,
+    latency: AtomicU32,
     sidechain: AtomicBool,
     routed: AtomicBool,
     has_editor: bool,
@@ -424,8 +425,24 @@ impl Shared {
     fn prepare(&self, rate: f64, block: usize) {
         let mut a = self.audio.lock();
         a.prepare(self.p(), rate, block);
+        self.refresh_latency(a.active);
         self.sidechain
             .store(a.inputs.counts.get(1).is_some_and(|&n| n > 0), Relaxed);
+    }
+
+    fn refresh_latency(&self, active: bool) {
+        // CLAP permits this query only on the plugin thread after activation.
+        let samples = if active {
+            unsafe {
+                self.p()
+                    .extension::<Latency>(c"clap.latency")
+                    .and_then(|l| l.get)
+                    .map_or(0, |get| get(self.plugin))
+            }
+        } else {
+            0
+        };
+        self.latency.store(samples, Relaxed);
     }
 
     fn service(&self) {
@@ -443,6 +460,10 @@ impl Shared {
             if block != 0 {
                 self.prepare(rate, block);
             }
+        }
+        if self.data.latency_changed.swap(false, Acquire) {
+            let active = self.audio.lock().active;
+            self.refresh_latency(active);
         }
         let size = self.data.resize.swap(0, Relaxed);
         if size != 0 {
@@ -660,14 +681,7 @@ impl Processor for Clap {
     }
 
     fn latency_samples(&self) -> usize {
-        let s = Arc::clone(&self.0);
-        // SAFETY: latency is a main-thread query, including during graph sync.
-        host_thread::call(move || unsafe {
-            s.p()
-                .extension::<Latency>(c"clap.latency")
-                .and_then(|l| l.get)
-                .map_or(0, |get| get(s.plugin) as usize)
-        })
+        self.0.latency.load(Relaxed) as usize
     }
 
     fn state(&self) -> Vec<u8> {
@@ -742,6 +756,7 @@ fn load_here(path: &str, cid: &str) -> Result<Loaded, String> {
         name: name.clone(),
         audio: Mutex::default(),
         events: Mutex::new(Vec::with_capacity(256)),
+        latency: AtomicU32::new(0),
         sidechain: AtomicBool::new(false),
         routed: AtomicBool::new(false),
         has_editor: p.gui().is_some(),

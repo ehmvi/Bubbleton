@@ -308,6 +308,8 @@ fn clap_audio_state_and_lifecycle() {
         }
     };
     wait_latency(37);
+    // Engine sync holds the mixer lock. Even queueing a plugin-thread job here is unsafe.
+    realtime::without_allocating(|| assert_eq!(dev.imp.latency_samples(), 37));
     assert!(dev.imp.has_sidechain());
     assert_eq!(dev.imp.state(), [2, 0xab]);
     dev.imp.set_sidechain_active(true);
@@ -358,6 +360,8 @@ fn clap_audio_state_and_lifecycle() {
     assert_eq!(invalid, [0.0; 4]);
     assert_eq!(silence, invalid);
     mono.imp.prepare(48000.0, 4);
+    mono.imp.prepare(48000.0, 0);
+    assert_eq!(mono.imp.latency_samples(), 0);
     drop(mono);
     assert_eq!(std::fs::read_to_string(trace).unwrap(), "IASMTDASTDX\nIASTDADX\n");
     std::fs::remove_dir_all(dir).unwrap();
