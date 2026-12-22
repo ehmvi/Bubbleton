@@ -131,27 +131,20 @@ mod tests {
             .or_default()
             .events
             .push(eframe::egui::ViewportEvent::Close);
-        let _ = ctx.run_ui(input, |_| {
-            windows.show(
-                &ctx,
-                &app.chans,
-                "RL-EQ".into(),
-                ViewportBuilder::default(),
-                |_, _, _| false,
-            );
-        });
+        let frame = |input, channels: &[Channel], windows: &mut Windows<usize>| {
+            ctx.run_ui(input, |_| {
+                windows.show(&ctx, channels, "RL-EQ".into(), ViewportBuilder::default(), |_, _, _| {
+                    false
+                });
+            })
+            .textures_delta
+            .clear();
+        };
+        frame(input, &app.chans, &mut windows);
         assert!(windows.is_empty());
         windows.open(&ctx, &dev);
         app.chans[0].live.clear();
-        let _ = ctx.run_ui(Default::default(), |_| {
-            windows.show(
-                &ctx,
-                &app.chans,
-                "RL-EQ".into(),
-                ViewportBuilder::default(),
-                |_, _, _| false,
-            );
-        });
+        frame(Default::default(), &app.chans, &mut windows);
         assert!(windows.is_empty());
     }
 }
