@@ -81,13 +81,17 @@ pub fn exec(app: &mut App, cmd: Cmd) {
         Cmd::GroupIntoRack(loc) => group_into_rack(app, loc),
         Cmd::AddChain(s, r) => add_chain(app, s, r),
         Cmd::DeleteChain(s, r, c) => delete_chain(app, s, r, c),
-        Cmd::InsertDev(t, desc) => insert_dev(app, t, desc),
+        Cmd::InsertDev(t, desc) => insert_devices(app, t, None, [desc]),
+        Cmd::DropPlugins(to, plugins) => {
+            let (chain, at) = split(to);
+            insert_devices(app, BrowserTarget { strip: to.strip, chain }, Some(at), plugins);
+        }
         Cmd::LoadPreset(name) => app.load_preset(&name),
     }
     // The browser names its strip by index: any change of the strip list may make that index
     // name another strip (a Return, the Master), so the browser closes (not in the original).
     if app.browser.is_some() && strip_ids(app) != ids_before {
-        app.browser = None;
+        super::browser::close(app);
     }
     // The inline rename names its strip by index too: when that index now names another strip
     // (after an insert, duplicate, group, ungroup, delete or move), the rename ends, so its
@@ -137,7 +141,7 @@ fn close_browser_after_dev_edit(
         _ => false,
     };
     if hit {
-        app.browser = None;
+        super::browser::close(app);
     }
 }
 
@@ -220,7 +224,7 @@ fn action(app: &mut App, a: Action, p: i32) {
             // browser; selection, current strip and device selection are kept.
             set_map_mode(app, false);
             app.show_prefs = false;
-            app.browser = None;
+            super::browser::close(app);
         }
         Action::ToggleActive => {
             if p >= 0 && (p as usize) < app.n_tracks() {
@@ -1206,56 +1210,79 @@ fn delete_chain(app: &mut App, strip: usize, rack: usize, c: usize) {
     app.touch_structure();
 }
 
-fn insert_dev(app: &mut App, t: BrowserTarget, mut desc: PluginDesc) {
-    app.browser = None;
+fn insert_devices(app: &mut App, t: BrowserTarget, gap: Option<usize>, devices: impl IntoIterator<Item = PluginDesc>) {
+    super::browser::close(app);
     let Some(ch) = app.chans.get(t.strip) else { return };
-    if desc.path == model::BUILTIN_GATE && desc.sidechain.is_none() && ch.s.kind == Kind::Track && !ch.s.is_midi() {
-        desc.sidechain = Some(0);
-    }
+    let audio_track = ch.s.kind == Kind::Track && !ch.s.is_midi();
     let chain = t.chain;
     let active = list_active(ch, chain);
-    if list_mut(app, t.strip, chain).is_none() {
+    let Some((list, _)) = list_mut(app, t.strip, chain) else {
+        return;
+    };
+    let len = list.len();
+    let start = gap.unwrap_or(len);
+    if start > len {
         return;
     }
-    if desc.is_rack() {
-        // Racks do not nest.
-        if chain.is_some() {
-            return;
+    let mut at = start;
+    for mut desc in devices {
+        if desc.is_rack() && (chain.is_some() || gap.is_some()) {
+            continue;
         }
+        if desc.path == model::BUILTIN_GATE && desc.sidechain.is_none() && audio_track {
+            desc.sidechain = Some(0);
+        }
+        let Some(live) = load_for_insert(app, &mut desc, active) else {
+            continue;
+        };
+        if desc.is_rack() {
+            app.devsel = Some(DevLoc {
+                strip: t.strip,
+                dev: at,
+                chain: None,
+            });
+        }
+        let Some((descs, mut ll)) = list_mut(app, t.strip, chain) else {
+            break;
+        };
+        descs.insert(at, desc);
+        ll.insert(at, live);
+        at += 1;
+    }
+    if at == start {
+        return;
+    }
+    // Failed loads leave no gap. Shift existing references by the successful count only.
+    if start < len {
+        let shift = |i| if i >= start { i + (at - start) } else { i };
+        if chain.is_none() {
+            top_devs_moved(app, t.strip, |i| Some(shift(i)));
+            shift_rack_devsel(app, t.strip, |i| Some(shift(i)));
+        }
+        if let Some(i) = devsel_in(app, t.strip, chain) {
+            set_devsel_index(app, shift(i));
+        }
+    }
+    app.touch_structure();
+}
+
+fn load_for_insert(app: &mut App, desc: &mut PluginDesc, active: bool) -> Option<Live> {
+    if desc.is_rack() {
         let (sr, block) = rate(app);
         let mut errs = Vec::new();
-        let plugins = std::slice::from_ref(&desc);
+        let plugins = std::slice::from_ref(desc);
         let live = device::load_chain_active(plugins, active, sr, block, &mut errs);
         super::app::record_failures(plugins, &live, active, &mut app.missing_plugins, &mut Vec::new());
-        let Some((descs, mut ll)) = list_mut(app, t.strip, None) else {
-            return;
-        };
-        let at = descs.len();
-        descs.push(desc);
-        if let Some(l) = live.into_iter().next() {
-            ll.insert(at, l);
-        }
-        app.devsel = Some(DevLoc {
-            strip: t.strip,
-            dev: at,
-            chain: None,
-        });
-        app.touch_structure();
-        return;
+        return live.into_iter().next();
     }
     if !active || !desc.enabled {
-        if let Some((descs, mut ll)) = list_mut(app, t.strip, chain) {
-            ll.insert(descs.len(), Live::Unloaded);
-            descs.push(desc);
-            app.touch_structure();
-        }
-        return;
+        return Some(Live::Unloaded);
     }
-    let dev = match app.load_device(&desc) {
+    let dev = match app.load_device(desc) {
         Ok(d) => d,
         Err(e) => {
             app.status = e;
-            return;
+            return None;
         }
     };
     app.missing_plugins.remove(&desc.path);
@@ -1265,16 +1292,10 @@ fn insert_dev(app: &mut App, t: BrowserTarget, mut desc: PluginDesc) {
     if desc.cid.is_empty() {
         desc.cid = dev.cid.clone();
     }
-    let Some((descs, mut ll)) = list_mut(app, t.strip, chain) else {
-        return;
-    };
-    let at = descs.len();
-    descs.push(desc);
-    ll.insert(at, Live::Dev(dev.clone()));
     if matches!(dev.kind, DevKind::Vst2 | DevKind::Vst3 | DevKind::Clap) {
         dev.imp.open_editor();
     }
-    app.touch_structure();
+    Some(Live::Dev(dev))
 }
 
 // ---- MIDI maps that carry an index (not copied from the original, ARCHITECTURE.md 2.15) -------

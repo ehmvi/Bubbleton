@@ -134,6 +134,8 @@ pub enum Cmd {
     DeleteChain(usize, usize, usize),
     /// Insert a new device at the end of the target's list: a plugin, a built-in or a rack.
     InsertDev(BrowserTarget, PluginDesc),
+    /// Insert the browser selection at a gap in a strip or rack chain.
+    DropPlugins(DevLoc, Vec<PluginDesc>),
     /// Load the named preset from the presets folder.
     LoadPreset(String),
     /// Toggle a device or rack's folded (collapsed) visual state.

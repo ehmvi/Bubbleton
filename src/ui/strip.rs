@@ -683,6 +683,15 @@ fn draw_header(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, hc: [u8; 3])
     let hp = ui.painter().with_clip_rect(clip.intersect(g.header));
     hp.rect_filled(g.header, 0.0, col(hc));
     let resp = ui.interact(g.header, Id::unique(("strip", sid, "hdr")), Sense::click_and_drag());
+    if super::browser::drag_pointer(ui, g.header).is_some() {
+        hp.rect_stroke(g.header, 0.0, Stroke::new(2.0, col(theme().orange)), StrokeKind::Inside);
+        let to = super::DevLoc {
+            strip: i,
+            dev: app.chans[i].s.plugins.len(),
+            chain: None,
+        };
+        super::browser::drop_at(app, ui, to);
+    }
     let name = match kind {
         Kind::Return => format!("{} {}", return_letter(app, i), app.chans[i].s.name),
         _ => app.chans[i].s.name.clone(),
