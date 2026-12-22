@@ -376,6 +376,7 @@ impl Biquad {
 mod tests {
     use super::*;
     use crate::dsp::eq::{Band, SLOPES};
+    use std::f64::consts::FRAC_1_SQRT_2;
 
     fn digital(f: Filter, sr: f64, hz: f64) -> f64 {
         f.design(sr).iter().map(|b| b.magnitude(TAU * hz / sr)).product()
@@ -595,6 +596,74 @@ mod tests {
                 _ => 4.,
             };
             assert_eq!(b.scaled(150.).gain, expected);
+        }
+    }
+
+    /// The shelf resonance is qs = 2^(5·qn − 2.5), 5.657 at Q = 40 (eq-filters.md §2.1): a 12 dB/oct
+    /// low shelf is then A²(s² + 2dA·s + A²)/(A²s² + 2dA·s + 1) with d = sin(π/4)/qs, A⁴ = gain.
+    #[test]
+    fn shelf_resonance_at_full_q() {
+        let f = Filter {
+            shape: Shape::LowShelf,
+            gain: 12.,
+            hz: 1000.,
+            q: 40.,
+            slope: 12.,
+            ..Filter::default()
+        };
+        let h = f.prototype();
+        let qs = 2f64.powf(2.5);
+        let (a, d) = (amp(3.), FRAC_1_SQRT_2 / qs);
+        for w in [0.25, 0.5, 0.8, 0.9, 1., 1.1, 1.25, 2., 4.] {
+            let s = C::new(0., w);
+            let expected = a * a * (s * s + 2. * d * a * s + a * a) / (a * a * s * s + 2. * d * a * s + 1.);
+            let got = h.magnitude(w * 1000.);
+            assert!(
+                (got / expected.norm() - 1.).abs() < 1e-9,
+                "{w}: {got} {}",
+                expected.norm()
+            );
+        }
+    }
+
+    /// A Tilt Shelf sits at −G below its frequency, 0 dB at it and +G above it (eq-filters.md §2.3).
+    #[test]
+    fn tilt_shelf_spans_plus_and_minus_gain() {
+        for gain in [-9., 6., 15.] {
+            let h = Filter {
+                shape: Shape::TiltShelf,
+                gain,
+                hz: 1000.,
+                ..Filter::default()
+            }
+            .prototype();
+            let db = |hz| 20. * h.magnitude(hz).log10();
+            assert!((db(0.1) + gain).abs() < 1e-3, "{gain}: {}", db(0.1));
+            assert!(db(1000.).abs() < 1e-9);
+            assert!((db(1e7) - gain).abs() < 1e-3, "{gain}: {}", db(1e7));
+        }
+    }
+
+    /// Flat Tilt rises 2G/9.9658 dB per octave, so its total over 20 Hz–20 kHz is 2G
+    /// (eq-filters.md §2.3).
+    #[test]
+    fn flat_tilt_slope() {
+        for gain in [-12., 30.] {
+            let hz = (20f64 * 20000.).sqrt();
+            let h = Filter {
+                shape: Shape::FlatTilt,
+                gain,
+                hz,
+                ..Filter::default()
+            }
+            .prototype();
+            let db = |hz| 20. * h.magnitude(hz).log10();
+            assert!(db(hz).abs() < 1e-9);
+            let slope = 2. * gain / 1000f64.log2();
+            for octaves in -3..=3 {
+                let at = db(hz * 2f64.powi(octaves));
+                assert!((at - slope * octaves as f64).abs() < 0.01, "{gain} {octaves}: {at}");
+            }
         }
     }
 }

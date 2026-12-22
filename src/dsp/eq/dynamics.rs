@@ -182,4 +182,26 @@ mod tests {
         e.process_with_sidechain(&mut l, &mut r, Some((&sine, &sine)));
         assert_eq!(e.live_gain(0), -8.);
     }
+
+    /// Auto threshold sits 3 dB over the running average, 9 dB for spectral bands
+    /// (eq-dynamics-analyzer.md §2.3).
+    #[test]
+    fn auto_threshold_offsets() {
+        let sr = 48000.;
+        let k = 0.5 * CHUNK as f64 / sr;
+        for (spectral, offset) in [(false, 3.), (true, 9.)] {
+            let b = Band {
+                dynamic: true,
+                auto: true,
+                spectral,
+                range: -30.,
+                ..Band::default()
+            };
+            // A steady −20 dB level whose average still lags 20 dB behind.
+            let mut env = Envelope { power: 0.01, avg: -40. };
+            let expected = -0.5 * (20. * (1. - k) - offset);
+            assert!((env.read(&b, sr, 1.) - expected).abs() < 1e-9, "{spectral}");
+            assert!((env.avg - (-40. + 20. * k)).abs() < 1e-12);
+        }
+    }
 }

@@ -655,4 +655,36 @@ mod tests {
         let fading = window(edit + 64..edit + FADE);
         assert!(fading <= 6 * 128 + 5 * 1024 + 8192, "{fading}");
     }
+
+    /// The kernel's Tukey window tapers the outer 10 % at each end (eq-phase-modes.md §2.2.3).
+    #[test]
+    fn kernel_tapers_its_outer_tenth() {
+        let mut s = settings();
+        s.bands[0].f = Filter {
+            gain: 12.,
+            hz: 60.,
+            q: 20.,
+            ..Filter::default()
+        };
+        let n = s.fir_len();
+        let taps = impulses(&s, 48000.);
+        let h = s.bands[0].scaled(s.scale).prototype();
+        let mut raw: Vec<_> = (0..n)
+            .map(|i| Complex64::from(h.magnitude((48000. * i.min(n - i) as f64 / n as f64).max(1.))))
+            .collect();
+        FftPlanner::new().plan_fft_inverse(n).process(&mut raw);
+        let peak = raw.iter().map(|x| x.re.abs()).fold(0., f64::max);
+        let mut checked = 0;
+        for i in (0..n / 2).step_by(7) {
+            let raw = raw[(i + n / 2) % n].re / n as f64;
+            if raw.abs() < 1e-4 * peak / n as f64 {
+                continue;
+            }
+            let t = (i as f64 + 0.5) / n as f64;
+            let expected = if t < 0.1 { 0.5 - 0.5 * (PI * t / 0.1).cos() } else { 1. };
+            assert!((f64::from(taps[0][i]) / raw - expected).abs() < 1e-4, "{i}");
+            checked += usize::from(t > 0.05 && t < 0.1);
+        }
+        assert!(checked > 20, "{checked}");
+    }
 }
