@@ -341,6 +341,10 @@ fn save(dir: &Path, ir: &Rendered, float: bool) -> String {
 }
 
 impl Processor for IrCapture {
+    fn is_busy(&self) -> bool {
+        is_capturing()
+    }
+
     fn prepare(&self, sr: f64, _max_block: usize) {
         self.rate.store(sr.to_bits(), Ordering::Relaxed);
     }
@@ -457,6 +461,7 @@ mod tests {
         let mut fake = Fake { hist: [[0.0; 3]; 2] };
         a.start_capture();
         assert!(is_capturing());
+        assert!(a.is_busy() && b.is_busy());
         assert_eq!(status(), "Capturing...");
         let (mut l, mut r) = (vec![0.0f32; 64], vec![0.0f32; 64]);
         let mut first = true;
@@ -478,6 +483,7 @@ mod tests {
         }
         assert_eq!(STATE.load(Ordering::Acquire), DONE);
         assert!(!is_capturing());
+        assert!(!a.is_busy() && !b.is_busy());
         // Done: both devices pass audio through.
         l.fill(0.3);
         a.process(&mut l, &mut r);

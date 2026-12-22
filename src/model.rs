@@ -59,6 +59,8 @@ pub struct Session {
     pub expanded: bool,
     /// Selected theme label. The colours are stored in theme.json.
     pub theme: String,
+    /// Pause device chains after 30 seconds of silence.
+    pub park: bool,
 }
 
 /// Audio settings. The field names are those of the Windows program so that files stay
@@ -493,6 +495,7 @@ impl Default for Session {
             seen_version: String::new(),
             expanded: false,
             theme: String::new(),
+            park: true,
         }
     }
 }

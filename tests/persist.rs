@@ -121,15 +121,17 @@ fn legacy_and_current_session_fields_round_trip() {
     });
     let (old, existed, d) = load_value("legacy", &legacy);
     assert!(existed && !old.expanded && old.theme.is_empty());
+    assert!(old.park);
     let plugin = &old.strips[0].plugins[0];
     assert_eq!(plugin.sidechain, None);
     assert!(!plugin.folded);
     let file = d.join("session.json");
     persist::save_session_to(&file, &old).unwrap();
-    assert!(read(&file).ends_with(r#""seen_version":"0.1.0","expanded":false,"theme":""}"#));
+    assert!(read(&file).ends_with(r#""seen_version":"0.1.0","expanded":false,"theme":"","park":true}"#));
 
     legacy["seen_version"] = "0.2.0".into();
     legacy["expanded"] = true.into();
+    legacy["park"] = false.into();
     legacy["theme"] = "Warm Dark".into();
     legacy["strips"][0]["plugins"] = serde_json::json!([
         {"path":"builtin:gate","cid":"","name":"Adaptive Gate","enabled":true,"state":"01","sidechain":0},
@@ -139,6 +141,7 @@ fn legacy_and_current_session_fields_round_trip() {
     std::fs::write(&file, legacy.to_string()).unwrap();
     let (session, existed) = persist::load_session_from(&file);
     assert!(existed && session.expanded);
+    assert!(!session.park);
     assert_eq!(session.theme, "Warm Dark");
     let plugins = &session.strips[0].plugins;
     assert_eq!(plugins[0].sidechain, Some(0));
@@ -148,7 +151,7 @@ fn legacy_and_current_session_fields_round_trip() {
     assert!(!plugins[2].folded);
     persist::save_session_to(&file, &session).unwrap();
     let text = read(&file);
-    assert!(text.ends_with(r#""seen_version":"0.2.0","expanded":true,"theme":"Warm Dark"}"#));
+    assert!(text.ends_with(r#""seen_version":"0.2.0","expanded":true,"theme":"Warm Dark","park":false}"#));
     assert!(text.contains(r#""state":"02","sidechain":3,"folded":true"#));
     assert!(text.contains(r#""name":"Strobe Tuner","enabled":false,"state":""}"#));
     assert_eq!(persist::load_session_from(&file), (session, true));

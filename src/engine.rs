@@ -11,6 +11,17 @@ use crate::model::{DB_OFF, Input, Kind, Map, Out, SEND_MAX, Target, VOL_MAX};
 use crate::util::AtomicF32;
 use parking_lot::Mutex;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const SILENCE: f32 = 3.2e-5;
+
+fn park_limit(sr: f64, enabled: bool) -> u64 {
+    if enabled { (sr * 30.0) as u64 } else { u64::MAX }
+}
+
+fn audible(l: &[f32], r: &[f32]) -> bool {
+    l.iter().chain(r).any(|x| x.abs() > SILENCE)
+}
 
 /// Lock-free meter cells of one strip, written by the engine and read by the UI. The cells
 /// belong to the UI strip (`ui::Channel::meter`) and survive engine rebuilds.
@@ -19,6 +30,8 @@ pub struct Meter {
     pub peak: [AtomicF32; 2],
     /// Short-term loudness in LUFS, `f32::NEG_INFINITY` when silent or just rebuilt.
     pub lufs: AtomicF32,
+    /// True while the running strip has parked its devices.
+    pub parked: AtomicBool,
 }
 
 impl Default for Meter {
@@ -26,6 +39,7 @@ impl Default for Meter {
         Meter {
             peak: [AtomicF32::new(0.0), AtomicF32::new(0.0)],
             lufs: AtomicF32::new(f32::NEG_INFINITY),
+            parked: AtomicBool::new(false),
         }
     }
 }
@@ -111,13 +125,17 @@ pub struct EngineHandle {
     pub engine: Arc<Mutex<Engine>>,
     /// Smoothed CPU load, 1.0 = the whole block time is used. Written by the audio thread.
     pub cpu: Arc<AtomicF32>,
+    /// Session option, read without locking at the start of each audio callback.
+    pub park: Arc<AtomicBool>,
 }
 
 impl EngineHandle {
     pub fn new() -> EngineHandle {
         let cpu = Arc::new(AtomicF32::new(0.0));
+        let engine = Engine::new(cpu.clone());
         EngineHandle {
-            engine: Arc::new(Mutex::new(Engine::new(cpu.clone()))),
+            park: engine.park.clone(),
+            engine: Arc::new(Mutex::new(engine)),
             cpu,
         }
     }
@@ -179,6 +197,7 @@ pub struct Engine {
     // A MIDI rack toggle changes the bypass flag before UI sync sees it.
     routing_dirty: bool,
     cpu: Arc<AtomicF32>,
+    park: Arc<AtomicBool>,
 }
 
 /// The most MIDI events handed to a chain per block (engine.md 2.9).
@@ -318,7 +337,10 @@ impl RtDevice {
             let history = if k.pre_device { &tap.pre } else { &tap.post };
             history.read(k.delay, l.len())
         });
+        let start = std::time::Instant::now();
         dev.imp.process_with_sidechain(l, r, sc);
+        dev.busy_ns
+            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 }
 
@@ -363,6 +385,8 @@ struct RtStrip {
     r: Vec<f32>,
     /// True during a sub-block once non-silent audio has been written into `l`/`r`.
     has_signal: bool,
+    /// Consecutive frames with quiet chain input and output, even when parking is disabled.
+    silent_samples: u64,
     /// Current fader gains L/R (ramp state).
     cur: [f32; 2],
     lufs: crate::dsp::lufs::Lufs,
@@ -456,6 +480,7 @@ impl RtStrip {
             l: vec![0.0; max_block],
             r: vec![0.0; max_block],
             has_signal: false,
+            silent_samples: 0,
             cur: [0.0; 2],
             lufs: crate::dsp::lufs::Lufs::new(sr),
             held: [0; 16],
@@ -496,23 +521,35 @@ impl RtStrip {
 
     /// The pre-device tap is only read locally. A post-device tap remains
     /// readable by later strips and by earlier strips in the next sub-block.
-    fn process_devices(&mut self, idx: usize, taps: &mut [Taps], m: usize, alive: bool) {
+    fn process_devices(&mut self, idx: usize, taps: &mut [Taps], m: usize, alive: bool, midi: bool, limit: u64) {
         let (l, r) = (&mut self.l[..m], &mut self.r[..m]);
-        if alive {
-            taps[idx].pre.append(l, r, self.has_signal);
-            if has_active_slots(&self.slots) {
-                if !self.has_signal {
-                    l.fill(0.0);
-                    r.fill(0.0);
-                }
-                run_slots(&mut self.slots, l, r, taps);
-                self.has_signal = true;
-            } else if self.has_signal {
-                zero_nonfinite(l);
-                zero_nonfinite(r);
+        let mut active = midi || (self.has_signal && audible(l, r)) || chain_busy(&self.slots);
+        // Verify the output through the block that completes the quiet interval. A late
+        // echo in that block starts a fresh interval. Any new activity wakes us immediately.
+        let run = alive && (active || self.silent_samples < limit);
+        // Keep both delay histories advancing even when passing quiet input through dry.
+        taps[idx].pre.append(l, r, run && self.has_signal);
+        if run && has_active_slots(&self.slots) {
+            if !self.has_signal {
+                l.fill(0.0);
+                r.fill(0.0);
             }
+            run_slots(&mut self.slots, l, r, taps);
+            self.has_signal = true;
+            active = active || audible(l, r);
+        } else if alive && self.has_signal {
+            zero_nonfinite(l);
+            zero_nonfinite(r);
         }
-        taps[idx].post.append(l, r, alive && self.has_signal);
+        taps[idx].post.append(l, r, run && self.has_signal);
+        self.silent_samples = if active {
+            0
+        } else {
+            self.silent_samples.saturating_add(m as u64)
+        };
+        self.meter
+            .parked
+            .store(alive && self.silent_samples >= limit, Ordering::Relaxed);
     }
 
     /// Takes over the running state of the same strip in the previous list (see
@@ -526,6 +563,7 @@ impl RtStrip {
             *c = old.and_then(|k| o.cur_send.get(k)).copied().unwrap_or(0.0);
         }
         if same_rate {
+            self.silent_samples = o.silent_samples;
             self.lufs.clone_from(&o.lufs);
         } else {
             self.lufs.reset();
@@ -775,7 +813,7 @@ impl RtStrip {
     /// MIDI input stage. Delivers, in one list of at most `MAX_EVENTS`, the releases still owed
     /// (sustain-offs first, then note-offs) and, while the track is active, the `events` its
     /// channel filter lets through. Releases that do not fit wait for the next sub-block.
-    /// Returns true when releases were delivered to an inactive track, so its chain runs on them.
+    /// Returns true for any delivery, including releases owed to an inactive track.
     fn midi_input(&mut self, events: &[[u8; 3]]) -> bool {
         let pass = channel_mask(self.midi);
         if self.was_active && !self.active {
@@ -802,7 +840,6 @@ impl RtStrip {
                 *bits &= !(1u128 << note);
             }
         }
-        let released = n > 0;
         if self.active {
             for e in events {
                 if n == MAX_EVENTS {
@@ -827,7 +864,7 @@ impl RtStrip {
         if n > 0 {
             deliver(&self.slots, &list[..n]);
         }
-        released && !self.active
+        n > 0
     }
 
     /// Moves the held notes of the channels in `channels` (bit c = MIDI channel c) to the
@@ -1153,6 +1190,15 @@ fn has_active_slots(slots: &[RtSlot]) -> bool {
     false
 }
 
+/// An armed capture can start after parking, so check even skipped racks.
+fn chain_busy(slots: &[RtSlot]) -> bool {
+    let busy = |d: &RtDevice| d.active().is_some_and(|dev| dev.imp.is_busy());
+    slots.iter().any(|slot| match slot {
+        RtSlot::Dev(d) => busy(d),
+        RtSlot::Rack { enabled, chains } => *enabled && chains.iter().flat_map(|c| &c.devs).any(busy),
+    })
+}
+
 /// Delivers `list` (already filtered and capped by [`RtStrip::midi_input`]) to every enabled
 /// device of the chain, devices in rack chains included.
 fn deliver(slots: &[RtSlot], list: &[[u8; 3]]) {
@@ -1356,6 +1402,7 @@ impl Engine {
             b: Built::empty(),
             any_solo: false,
             routing_dirty: false,
+            park: Arc::new(AtomicBool::new(true)),
             cpu,
         }
     }
@@ -1470,10 +1517,11 @@ impl Engine {
         }
         let mb = self.b.max_block;
         if mb > 0 {
+            let limit = park_limit(self.b.sr, self.park.load(Ordering::Relaxed));
             let mut off = 0;
             while off < frames {
                 let m = (frames - off).min(mb);
-                self.sub_block(ins, outs, off, m, if off == 0 { midi } else { &[] });
+                self.sub_block(ins, outs, off, m, if off == 0 { midi } else { &[] }, limit);
                 off += m;
             }
         }
@@ -1491,7 +1539,15 @@ impl Engine {
     }
 
     /// One sub-block of `m <= max_block` frames at offset `off` (engine.md 2.2).
-    fn sub_block(&mut self, ins: &[&[f32]], outs: &mut [&mut [f32]], off: usize, m: usize, events: &[[u8; 3]]) {
+    fn sub_block(
+        &mut self,
+        ins: &[&[f32]],
+        outs: &mut [&mut [f32]],
+        off: usize,
+        m: usize,
+        events: &[[u8; 3]],
+        limit: u64,
+    ) {
         let any_solo = self.any_solo;
         let Some(fr) = self.b.first_ret else { return };
         let strips = &mut self.b.strips;
@@ -1514,10 +1570,13 @@ impl Engine {
             let (before, rest) = tracks.split_at_mut(i);
             let s = &mut rest[0];
             let mut alive = s.alive();
+            let mut midi = false;
             if s.kind == Kind::Track {
                 // A chain that gets releases while inactive runs so it can act on them. An
                 // audio track only gets the releases it still owed as a MIDI track.
-                alive |= s.midi_input(events);
+                let delivered = s.midi_input(events);
+                alive |= delivered;
+                midi = delivered || (s.midi.is_some() && s.held.iter().any(|&notes| notes != 0));
                 s.has_signal = match s.midi {
                     Some(_) => false,
                     None if alive => s.read_input(ins, off, m),
@@ -1525,7 +1584,7 @@ impl Engine {
                 };
             }
             s.was_active = s.active;
-            s.process_devices(i, taps, m, alive);
+            s.process_devices(i, taps, m, alive, midi, limit);
             let a = if s.active && (!any_solo || s.solo_audible) {
                 1.0
             } else {
@@ -1547,7 +1606,7 @@ impl Engine {
         }
 
         for (j, s) in rets.iter_mut().enumerate() {
-            s.process_devices(fr + j, taps, m, s.alive());
+            s.process_devices(fr + j, taps, m, s.alive(), false, limit);
             s.was_active = s.active;
             // Returns ignore solo.
             s.fader(m, if s.active { 1.0 } else { 0.0 });
@@ -1561,7 +1620,7 @@ impl Engine {
 
         // The Master ignores `active` and always plays, so its devices always run: `alive()`
         // would skip them while its ramp state is still 0, letting the dry mix through.
-        master.process_devices(fr + rets.len(), taps, m, true);
+        master.process_devices(fr + rets.len(), taps, m, true, false, limit);
         master.fader(m, 1.0);
         master.write_ext(outs, off, m);
     }
@@ -1725,6 +1784,7 @@ mod tests {
             name: String::new(),
             kind: DevKind::Utility,
             enabled: AtomicBool::new(true),
+            busy_ns: Default::default(),
             imp: Box::new(p),
         })
     }

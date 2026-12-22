@@ -488,6 +488,7 @@ impl App {
     /// devices now switch on: the engine never gets a strip switched on with the devices it
     /// needs still unloaded, which would play it dry for a frame.
     pub fn flush_engine(&mut self) {
+        self.engine.park.store(self.sess.park, Ordering::Relaxed);
         self.sync_unloaded_devices();
         if self.need_rebuild {
             self.rebuild_engine();
@@ -1731,6 +1732,7 @@ mod tests {
             name: "Stuck".into(),
             kind: device::DevKind::Vst3,
             enabled: std::sync::atomic::AtomicBool::new(true),
+            busy_ns: Default::default(),
             imp: Box::new(Stuck),
         }))];
         app.chans[2].s.vol = -7.0;
