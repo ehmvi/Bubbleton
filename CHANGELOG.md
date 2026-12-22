@@ -8,6 +8,8 @@ What changed in each version of Bubbleton. The format follows
 
 ### Added
 
+- RL-EQ now plays saved settings for up to 100 bands, including dynamic and spectral processing,
+  Mid/Side routing and linear phase. The device panel shows a placeholder until the editor is ready.
 - **RL-2A** is a built-in tube-style leveling compressor with Comp and Limit modes,
   HF emphasis and a dry/wet mix. Click the gain reduction or output meter
   to open a larger, resizable window.

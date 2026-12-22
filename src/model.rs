@@ -19,6 +19,7 @@ pub fn version_newer(entry: &str, seen: &str) -> bool {
 /// Display name and `PluginDesc::name` of a rack. A rack has `path == ""` and `chains == Some(..)`.
 pub const RACK_NAME: &str = "Audio Effect Rack";
 
+pub const BUILTIN_EQ: &str = "builtin:eq";
 /// Tube-style leveling compressor.
 pub const BUILTIN_2A: &str = "builtin:2a";
 pub const BUILTIN_LIMITER: &str = "builtin:limiter";
@@ -31,6 +32,7 @@ pub const BUILTIN_TUNER: &str = "builtin:tuner";
 
 /// Built-in device paths and display names in browser order.
 pub const BUILTINS: &[(&str, &str)] = &[
+    (BUILTIN_EQ, "RL-EQ"),
     (BUILTIN_2A, "RL-2A"),
     (BUILTIN_LIMITER, "Limiter"),
     (BUILTIN_UTILITY, "Utility"),

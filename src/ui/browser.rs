@@ -287,6 +287,7 @@ mod tests {
                 "Audio Effect Rack   (parallel chains)",
                 "GuitarRoomMic   (saved rack)",
                 "Microphone   (saved rack)",
+                "RL-EQ   (built-in)",
                 "RL-2A   (built-in)",
                 "Limiter   (built-in)",
                 "Utility   (built-in)",

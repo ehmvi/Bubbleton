@@ -93,6 +93,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, dev: &DeviceRef,
         }
     }
     match dev.kind {
+        DevKind::Eq => {
+            painter.text(rect.center(), Align2::CENTER_CENTER, "RL-EQ", mono(FONT), col(t.text));
+            painter.text(
+                rect.center_bottom() - vec2(0., 6.),
+                Align2::CENTER_BOTTOM,
+                "Click to open",
+                mono(FONT),
+                col(t.dim),
+            );
+        }
         DevKind::Gate => {
             if let Some(gate) = gate {
                 gate_panel(app, ui, rect, gate, loc, sidechain);
