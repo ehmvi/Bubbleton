@@ -25,6 +25,7 @@ pub mod frame;
 pub mod mixer;
 pub mod ops;
 pub mod panels;
+mod perfmon;
 pub mod prefs;
 pub mod strip;
 pub mod style;
@@ -212,6 +213,7 @@ pub struct App {
     pub core: app::State,
     pub frame_ui: frame::State,
     pub top_ui: topbar::State,
+    perf_ui: perfmon::State,
     pub mixer_ui: mixer::State,
     pub strip_ui: strip::State,
     pub dev_ui: devices::State,
@@ -257,6 +259,7 @@ impl App {
             core: Default::default(),
             frame_ui: Default::default(),
             top_ui: Default::default(),
+            perf_ui: Default::default(),
             mixer_ui: Default::default(),
             strip_ui: Default::default(),
             dev_ui: Default::default(),

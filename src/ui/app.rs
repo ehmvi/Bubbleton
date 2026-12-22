@@ -779,7 +779,7 @@ impl App {
     // ---- private -------------------------------------------------------------------------
 
     /// Rate and block size of the running audio, else of the settings (0 = 48000 / 128).
-    fn rate_block(&self) -> (f64, usize) {
+    pub(super) fn rate_block(&self) -> (f64, usize) {
         match &self.audio {
             Some(b) => (b.info().sr, b.info().block),
             None => {

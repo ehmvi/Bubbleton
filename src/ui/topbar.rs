@@ -15,10 +15,8 @@ pub struct State {}
 /// Top panel height, exact.
 pub const TOP_H: f32 = 28.0;
 
-const CPU_TIP: &str = "Audio processing load (time spent / buffer duration)";
+const CPU_TIP: &str = "Audio processing load (time spent / buffer duration). Click for the Performance Monitor.";
 const MIDI_TIP: &str = "MIDI Map Mode (Ctrl+M): click a control, then press a button on your controller";
-/// CPU text colour from 90 % up.
-const CPU_HOT: Color32 = Color32::from_rgb(240, 80, 60);
 /// How long the MIDI dot stays lit after a message.
 const MIDI_LIT: Duration = Duration::from_millis(200);
 
@@ -78,11 +76,7 @@ pub fn audio_text(info: Option<&Info>) -> String {
 
 /// CPU box text and whether it is drawn in the warning colour. `load` 1.0 = 100 %.
 pub fn cpu_text(load: f32) -> (String, bool) {
-    let pct = if load.is_finite() {
-        (load * 100.0).round() as i64
-    } else {
-        0
-    };
+    let pct = (load * 100.0).round() as i32;
     (format!("CPU {pct} %"), pct >= 90)
 }
 
@@ -188,13 +182,15 @@ fn hide(ui: &egui::Ui) {
 fn indicators(app: &mut App, ui: &mut egui::Ui) {
     let t = theme();
 
-    let (rect, resp) = ui.allocate_exact_size(vec2(78.0, 18.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(78.0, 18.0), Sense::click());
     let (text, hot) = cpu_text(app.engine.cpu.get());
     ui.painter().rect_filled(rect, 2.0, col(t.field));
-    let c = if hot { CPU_HOT } else { col(t.text) };
+    let c = col(if hot { t.orange } else { t.text });
     ui.painter()
         .text(rect.center(), Align2::CENTER_CENTER, text, FontId::monospace(11.5), c);
-    resp.on_hover_text(CPU_TIP);
+    if resp.on_hover_text(CPU_TIP).clicked() {
+        app.perf_ui.open = !app.perf_ui.open;
+    }
 
     let (rect, _) = ui.allocate_exact_size(vec2(8.0, 18.0), Sense::hover());
     let lit = app.last_midi.is_some_and(|t0| t0.elapsed() < MIDI_LIT);
@@ -258,6 +254,7 @@ mod tests {
         assert_eq!(cpu_text(0.894), ("CPU 89 %".to_string(), false));
         assert_eq!(cpu_text(0.896), ("CPU 90 %".to_string(), true));
         assert_eq!(cpu_text(f32::NAN).0, "CPU 0 %");
+        assert_eq!(cpu_text(f32::INFINITY).0, "CPU 2147483647 %");
     }
 
     #[test]
