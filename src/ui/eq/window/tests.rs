@@ -500,3 +500,25 @@ fn a_linear_phase_drag_frame_does_not_wait_for_the_filters() {
     assert!(slowest < Duration::from_millis(25), "slowest drag frame {slowest:?}");
     assert!(rig.eq.wait_for_build(Duration::from_secs(30)), "the last edit is built");
 }
+
+#[test]
+fn escape_in_a_field_only_cancels_the_typing() {
+    let mut rig = Rig::new(Settings {
+        bands: vec![band(1000., 0.)],
+        ..Settings::default()
+    });
+    rig.editor.selection = vec![0];
+    rig.frame(0.016, vec![]);
+    let bar = rig.editor.bar.unwrap();
+    // The Frequency field: x0 + 6 + 258, 76 wide, row 1.
+    rig.click(pos2(bar.left() + 6. + 258. + 38., bar.top() + 14.), Modifiers::NONE);
+    assert!(rig.editor.entry.active());
+    rig.frame(0.016, vec![Event::Text("2k".into())]);
+    rig.key(Key::Escape, Modifiers::NONE);
+    assert!(!rig.editor.entry.active());
+    assert_eq!(rig.eq.settings().bands[0].f.hz, 1000.);
+    assert_eq!(rig.editor.selection, [0]);
+    // With no field open, Escape still clears the selection.
+    rig.key(Key::Escape, Modifiers::NONE);
+    assert!(rig.editor.selection.is_empty());
+}

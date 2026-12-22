@@ -1,7 +1,7 @@
 //! Numeric controls keep knob positions in the model and type in displayed units.
 use crate::ui::style::{col, mono, theme};
 use eframe::egui::{
-    self, Align2, Id, Key, PointerButton, Rect, Sense, Stroke, StrokeKind, TextEdit, Ui, text::CCursorRange,
+    self, Align2, Id, Key, Modifiers, PointerButton, Rect, Sense, Stroke, StrokeKind, TextEdit, Ui, text::CCursorRange,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -232,10 +232,12 @@ impl Entry {
         p.rect_filled(r, 1., col(t.field));
         if let Some((_, buf, opened)) = self.edit.as_mut().filter(|(key, ..)| *key == id) {
             self.seen = true;
-            let (enter, escape, double) = ui.input(|i| {
+            // Escape is taken here, so the window's own Escape (clear the selection) never
+            // sees it: it cancels the typing and nothing else.
+            let (enter, escape, double) = ui.input_mut(|i| {
                 (
                     i.key_pressed(Key::Enter),
-                    i.key_pressed(Key::Escape),
+                    i.consume_key(Modifiers::NONE, Key::Escape),
                     i.pointer.button_double_clicked(PointerButton::Primary)
                         && i.pointer.interact_pos().is_some_and(|pt| r.contains(pt)),
                 )
