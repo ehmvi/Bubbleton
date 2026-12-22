@@ -713,3 +713,46 @@ fn band_bar_band_box_and_bottom_bar_share_one_text_size() {
         }
     }
 }
+
+#[test]
+fn band_numbers_fit_their_handle_at_one_size() {
+    // Bands spread so that no two handles share a centre.
+    let bands = (0..MAX_BANDS)
+        .map(|i| band(20. * 900f64.powf(i as f64 / 99.), (i % 9) as f64 - 4.))
+        .collect();
+    let mut rig = Rig::new(Settings {
+        bands,
+        ..Settings::default()
+    });
+    let (_, out) = rig.frame_out(0.016, vec![]);
+    let discs: Vec<(Pos2, f32)> = out
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Circle(d) if d.fill.a() > 0 => Some((d.center, d.radius)),
+            _ => None,
+        })
+        .collect();
+    let mut seen = vec![];
+    for c in &out.shapes {
+        let egui::Shape::Text(t) = &c.shape else { continue };
+        let drawn = t.galley.rect.translate(t.pos.to_vec2());
+        let Some(&(_, radius)) = discs.iter().find(|(o, _)| o.distance(drawn.center()) < 0.5) else {
+            continue;
+        };
+        let size = t.galley.job.sections[0].format.font_id.size;
+        // The digits' box, their advance across and a digit's height (0.72 of the size) up,
+        // sits inside the disc with a point to spare.
+        let corner = (drawn.width() / 2.).hypot(size * 0.36);
+        assert!(
+            corner + 1. <= radius + 1e-3,
+            "{:?} at {size} pt: {corner} + 1 > {radius}",
+            t.galley.job.text
+        );
+        seen.push((t.galley.job.text.clone(), size));
+    }
+    for n in ["1", "10", "14", "99", "100"] {
+        assert!(seen.iter().any(|(t, _)| t == n), "{n} not drawn on a handle: {seen:?}");
+    }
+    assert!(seen.iter().all(|(_, s)| *s == seen[0].1 && *s >= 9.), "{seen:?}");
+}

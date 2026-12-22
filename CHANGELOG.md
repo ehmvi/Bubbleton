@@ -182,6 +182,8 @@ What changed in each version of Bubbleton. The format follows
 - The RL-EQ phase-mode buttons shorten their names together ("Zero Lat.", "Natural", "Linear"), never one alone.
 - The RL-EQ hint fits whole at 1000 pt; narrower windows show fewer hints, never a cut one, and the
   hover tip holds the full help.
+- RL-EQ band numbers fit their handle at one size: a handle grows for two and three digits
+  instead of "100" shrinking.
 
 ## [0.1.0] - 2026-12-19
 
