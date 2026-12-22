@@ -19,7 +19,7 @@ fn park_limit(sr: f64, enabled: bool) -> u64 {
     if enabled { (sr * 30.0) as u64 } else { u64::MAX }
 }
 
-fn audible(l: &[f32], r: &[f32]) -> bool {
+fn above_silence(l: &[f32], r: &[f32]) -> bool {
     l.iter().chain(r).any(|x| x.abs() > SILENCE)
 }
 
@@ -523,10 +523,11 @@ impl RtStrip {
     /// readable by later strips and by earlier strips in the next sub-block.
     fn process_devices(&mut self, idx: usize, taps: &mut [Taps], m: usize, alive: bool, midi: bool, limit: u64) {
         let (l, r) = (&mut self.l[..m], &mut self.r[..m]);
-        let mut active = midi || (self.has_signal && audible(l, r)) || chain_busy(&self.slots);
+        let mut active = midi || (self.has_signal && above_silence(l, r)) || chain_busy(&self.slots);
         // Verify the output through the block that completes the quiet interval. A late
         // echo in that block starts a fresh interval. Any new activity wakes us immediately.
-        let run = alive && (active || self.silent_samples < limit);
+        let can_park = limit != u64::MAX;
+        let run = alive && (!can_park || active || self.silent_samples < limit);
         // Keep both delay histories advancing even when passing quiet input through dry.
         taps[idx].pre.append(l, r, run && self.has_signal);
         if run && has_active_slots(&self.slots) {
@@ -536,7 +537,7 @@ impl RtStrip {
             }
             run_slots(&mut self.slots, l, r, taps);
             self.has_signal = true;
-            active = active || audible(l, r);
+            active = active || above_silence(l, r);
         } else if alive && self.has_signal {
             zero_nonfinite(l);
             zero_nonfinite(r);
@@ -549,7 +550,7 @@ impl RtStrip {
         };
         self.meter
             .parked
-            .store(alive && self.silent_samples >= limit, Ordering::Relaxed);
+            .store(alive && can_park && self.silent_samples >= limit, Ordering::Relaxed);
     }
 
     /// Takes over the running state of the same strip in the previous list (see
@@ -2873,6 +2874,183 @@ mod tests {
         e.apply_map(&map(Target::DevOn(1, 2)), on, 1);
         e.apply_map(&map(Target::DevOn(1, 9)), on, 1);
         e.apply_map(&map(Target::Vol(42)), cc, 1);
+    }
+
+    fn parked(e: &Engine, index: usize) -> bool {
+        e.b.strips[index].meter.parked.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn parking_counts_frames_including_partial_blocks() {
+        assert_eq!(park_limit(-1.0, true), 0);
+        assert_eq!(park_limit(48000.0, false), u64::MAX);
+        assert_eq!(SILENCE.to_bits(), 0x380637bd);
+        for (sr, block, frames) in [
+            (44100.0, 257, 1_323_000),
+            (48000.0, 64, 1_440_000),
+            (96000.125, 1024, 2_880_003),
+        ] {
+            let mut e = Engine::new(Arc::new(AtomicF32::default()));
+            e.install(Engine::build(vec![track(1), master(2)], sr, block));
+            e.process(&[], &mut [], frames - 1, &[]);
+            assert_eq!(e.b.strips[0].silent_samples, frames as u64 - 1);
+            assert!(!parked(&e, 0));
+            e.process(&[&[f32::NAN], &[-SILENCE]], &mut [], 1, &[]);
+            assert!(parked(&e, 0) && parked(&e, 1));
+            e.process(&[&[0.0], &[-SILENCE.next_up()]], &mut [], 1, &[]);
+            assert_eq!(e.b.strips[0].silent_samples, 0);
+            assert!(!parked(&e, 0) && !parked(&e, 1));
+        }
+    }
+
+    #[test]
+    fn parked_rack_passes_quiet_audio_and_wakes_sample_exactly() {
+        let make = |enabled| {
+            let a = gain(0.5);
+            let b = gain(0.25);
+            let mut t = rack(vec![chain(vec![a.clone()])]);
+            t.slots.push(Slot::Dev(b.clone()));
+            let mut e = engine(vec![t, master(2)], 64);
+            e.park.store(enabled, Ordering::Relaxed);
+            e.process(&[], &mut [], 1_440_000, &[]);
+            (e, a, b)
+        };
+        let (mut e, a, b) = make(true);
+        let (mut reference, _, _) = make(false);
+        assert!(parked(&e, 0));
+        assert!(!parked(&reference, 0));
+        let before = (calls(&a), calls(&b), a.busy_ns.load(Ordering::Relaxed));
+        assert!(before.2 > 0 && b.busy_ns.load(Ordering::Relaxed) > 0);
+        assert_eq!(run(&mut e, &[SILENCE], 1, 64, &[])[0], [SILENCE; 64]);
+        run(&mut reference, &[SILENCE], 1, 64, &[]);
+        assert_eq!(before, (calls(&a), calls(&b), a.busy_ns.load(Ordering::Relaxed)));
+        assert_eq!(e.b.strips[0].meter.peak[0].get(), SILENCE);
+        let mut signal = vec![vec![0.0; 64], vec![0.0; 64]];
+        signal[0][0] = SILENCE;
+        signal[1][63] = -0.75;
+        let output = run_bufs(&mut e, &signal, 2, 64, &[]);
+        assert_eq!(output, run_bufs(&mut reference, &signal, 2, 64, &[]));
+        assert_eq!(output[1][63], -0.75 / 8.0);
+        assert!(!parked(&e, 0));
+        assert_eq!(calls(&a), before.0 + 1);
+        assert_eq!(calls(&b), before.1 + 1);
+    }
+
+    #[test]
+    fn parking_option_counts_while_off_and_timing_skips_disabled_devices() {
+        let g = gain(1.0);
+        let mut t = track(1);
+        t.slots.push(Slot::Dev(g.clone()));
+        let mut e = engine(vec![t, master(2)], 64);
+        e.park.store(false, Ordering::Relaxed);
+        e.b.strips[0].silent_samples = u64::MAX - 1;
+        e.process(&[], &mut [], 640, &[]);
+        assert!(!parked(&e, 0));
+        assert_eq!(e.b.strips[0].silent_samples, u64::MAX);
+        let first = g.busy_ns.load(Ordering::Relaxed);
+        assert!(first > 0);
+        e.process(&[], &mut [], 640, &[]);
+        let second = g.busy_ns.load(Ordering::Relaxed);
+        assert!(second > first);
+        e.park.store(true, Ordering::Relaxed);
+        e.process(&[], &mut [], 64, &[]);
+        assert!(parked(&e, 0));
+        assert_eq!(calls(&g), 20);
+        e.park.store(false, Ordering::Relaxed);
+        g.set_on(false);
+        e.process(&[], &mut [], 64, &[]);
+        assert!(!parked(&e, 0));
+        assert_eq!(g.busy_ns.load(Ordering::Relaxed), second);
+    }
+
+    struct Tail(AtomicF32);
+    impl Processor for Tail {
+        fn prepare(&self, _: f64, _: usize) {}
+        fn process(&self, _: &mut [f32], r: &mut [f32]) {
+            r.fill(self.0.get());
+            self.0.set(self.0.get() * 0.5);
+        }
+        fn state(&self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn set_state(&self, _: &[u8]) {}
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[test]
+    fn tail_must_finish_before_the_quiet_interval_starts() {
+        let mut t = track(1);
+        t.slots.push(Slot::Dev(dev(Tail(AtomicF32::new(4.0 * SILENCE)))));
+        let mut e = engine(vec![t, master(2)], 64);
+        // Even sound in the very last block before parking restarts the clock.
+        e.b.strips[0].silent_samples = 1_440_000 - 64;
+        for _ in 0..2 {
+            e.process(&[], &mut [], 64, &[]);
+            assert!(!parked(&e, 0));
+            assert_eq!(e.b.strips[0].silent_samples, 0);
+        }
+        e.process(&[], &mut [], 1_440_000 - 1, &[]);
+        assert!(!parked(&e, 0));
+        e.process(&[], &mut [], 1, &[]);
+        assert!(parked(&e, 0));
+    }
+
+    #[test]
+    fn midi_wakes_on_events_and_waits_for_release() {
+        let g = gain(1.0);
+        let mut t = track(1);
+        t.midi = Some(2);
+        t.slots.push(Slot::Dev(g.clone()));
+        let mut e = engine(vec![t, master(2)], 64);
+        e.b.strips[0].silent_samples = 1_440_000;
+        e.process(&[], &mut [], 64, &[[0x90, 60, 90]]);
+        assert!(parked(&e, 0));
+        e.process(&[], &mut [], 64, &[[0xb1, 7, 42]]);
+        assert!(!parked(&e, 0));
+        assert_eq!(calls(&g), 1);
+        e.process(&[], &mut [], 64, &[[0x91, 60, 90]]);
+        e.process(&[], &mut [], 1_440_064, &[]);
+        assert_eq!(e.b.strips[0].silent_samples, 0);
+        e.process(&[], &mut [], 64, &[[0x81, 60, 0]]);
+        e.process(&[], &mut [], 1_440_000, &[]);
+        assert!(parked(&e, 0));
+    }
+
+    #[test]
+    fn learning_in_a_parked_rack_wakes_the_strip() {
+        use crate::builtin::gate::AdaptiveGate;
+        let d = dev(AdaptiveGate::new());
+        let gate = d.imp.as_any().downcast_ref::<AdaptiveGate>().unwrap();
+        let mut e = engine(vec![rack(vec![chain(vec![d.clone()])]), master(2)], 64);
+        e.b.strips[0].silent_samples = 1_440_000;
+        e.process(&[], &mut [], 64, &[]);
+        assert!(parked(&e, 0));
+        gate.start_learn();
+        e.process(&[], &mut [], 64, &[]);
+        assert!(!parked(&e, 0));
+        assert!(gate.learn_remaining_secs() < 3.0);
+        assert_eq!(e.b.strips[0].silent_samples, 0);
+    }
+
+    #[test]
+    fn parked_sidechain_delay_histories_advance_with_zeros() {
+        let mut t = track(1);
+        t.slots = vec![Slot::Dev(limiter()), listen(0)];
+        let mut reader = track(2);
+        reader.slots = vec![listen(1)];
+        let mut e = engine(vec![t, reader, master(3)], 32);
+        e.b.strips[0].silent_samples = 1_440_000;
+        e.b.taps[0].pre.l.fill(0.75);
+        e.b.taps[0].post.r.fill(0.75);
+        run(&mut e, &[SILENCE, SILENCE], 2, 128, &[]);
+        assert!(parked(&e, 0));
+        for history in [&e.b.taps[0].pre, &e.b.taps[0].post] {
+            assert!(!history.l.is_empty());
+            assert!(history.l.iter().chain(&history.r).all(|&x| x == 0.0));
+        }
+        assert_eq!(run(&mut e, &[0.25], 2, 32, &[]), [[0.0; 32]; 2]);
     }
 
     #[test]
