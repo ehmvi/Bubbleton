@@ -408,3 +408,129 @@ pub(super) fn dashboard(ui: &mut Ui, rect: Rect, dev: &DeviceRef) -> bool {
     d.meter(mode, meter_db(mode, leveler.meters()));
     changed
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        device,
+        model::{BUILTIN_2A, PluginDesc},
+    };
+    use egui::{Event, pos2};
+
+    #[test]
+    fn angle_and_vertical_travel() {
+        for (value, degrees) in [
+            (0.0, 135.0),
+            (20.0, 189.0),
+            (50.0, 270.0),
+            (80.0, 351.0),
+            (100.0, 405.0),
+        ] {
+            let theta = angle(value);
+            assert!((theta.to_degrees() - degrees).abs() < 0.0001);
+            let unit = Vec2::angled(theta);
+            let fraction = (unit.angle() - angle(0.0)).rem_euclid(2.0 * PI) / (1.5 * PI);
+            assert!((100.0 * fraction - value).abs() < 0.0001);
+            for (shift, distance) in [(false, 240.0), (true, 1200.0)] {
+                let dy = -distance * value / 100.0;
+                assert_eq!(drag(0.0, dy, shift), value);
+                assert_eq!(drag(value, -dy, shift), 0.0);
+            }
+        }
+        assert_eq!(drag(20.0, -240.0, true), 40.0);
+        assert_eq!(drag(80.0, -240.0, false), 100.0);
+        assert_eq!(drag(20.0, 240.0, false), 0.0);
+    }
+
+    #[test]
+    fn layouts_fit_and_have_disjoint_targets() {
+        for (w, h, wide) in [
+            (620.0, 210.0, false),
+            (930.0, 315.0, false),
+            (496.0, 168.0, false),
+            (420.0, 84.0, true),
+            (420.0, 75.0, true),
+            (840.0, 210.0, false),
+        ] {
+            let rect = Rect::from_min_size(pos2(12.0, 16.0), vec2(w, h));
+            let layout = Layout::new(rect);
+            assert_eq!(layout.wide, wide);
+            assert_eq!(layout.area.center(), rect.center());
+            let targets: Vec<_> = (0..4)
+                .map(|i| layout.gauge(i))
+                .chain((0..5).map(|i| layout.button(i)))
+                .collect();
+            for (i, target) in targets.iter().enumerate() {
+                assert!(rect.contains_rect(*target));
+                assert!(targets[..i].iter().all(|other| !target.intersects(*other)));
+            }
+        }
+    }
+
+    #[test]
+    fn meter_modes_and_scale() {
+        assert_eq!(meter_db(0, (-0.049, 0.0)), 0.0);
+        assert_eq!(meter_db(0, (-120.0, 0.0)), -99.9);
+        assert_eq!(meter_db(1, (0.0, 0.0)), -99.9);
+        assert_eq!(meter_db(2, (0.0, f32::NAN)), -99.9);
+        assert_eq!(meter_db(1, (0.0, 10.0_f32.powf(-0.3))), 0.0);
+        assert_eq!(meter_db(2, (0.0, 10.0_f32.powf(-0.6))), 0.0);
+        for (db, expected) in [(-40.0, 0.0), (-20.0, 0.0), (-10.0, 0.5), (0.0, 1.0)] {
+            assert_eq!(meter_position(0, db), expected);
+        }
+        for (db, pos) in [(-20.0, 0.0219), (-10.0, 0.183), (-3.0, 0.4749), (3.0, 1.0)] {
+            assert!((meter_position(1, db) - pos).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn headless_drag_reset_and_selector() {
+        for size in [vec2(420.0, 84.0), vec2(930.0, 315.0)] {
+            let ctx = egui::Context::default();
+            let dev = device::load(&PluginDesc::builtin(BUILTIN_2A, "RL-2A"), 48000.0, 128).unwrap();
+            let rect = Rect::from_min_size(pos2(40.0, 80.0), size);
+            let layout = Layout::new(rect);
+            let mut t = 0.0;
+            let mut frame = |events| {
+                t += 0.025;
+                let input = egui::RawInput {
+                    time: Some(t),
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 600.0))),
+                    ..Default::default()
+                };
+                let mut changed = false;
+                ctx.run_ui(input, |ui| changed |= dashboard(ui, rect, &dev))
+                    .textures_delta
+                    .clear();
+                changed
+            };
+            let press = |pos, pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: Default::default(),
+            };
+            let centre = layout.gauge(1).center();
+            let up = centre - vec2(0.0, 24.0);
+            frame(vec![]);
+            frame(vec![Event::PointerMoved(centre)]);
+            frame(vec![press(centre, true)]);
+            assert!(frame(vec![Event::PointerMoved(up)]));
+            frame(vec![press(up, false)]);
+            assert_eq!(dev.imp.params()[1].get(), 40.0);
+            frame(vec![Event::PointerMoved(centre)]);
+            for _ in 0..2 {
+                frame(vec![press(centre, true)]);
+                frame(vec![press(centre, false)]);
+            }
+            assert_eq!(dev.imp.params()[1].get(), 30.0);
+            let plus4 = layout.button(2).center();
+            frame(vec![Event::PointerMoved(plus4)]);
+            frame(vec![press(plus4, true)]);
+            assert!(frame(vec![press(plus4, false)]));
+            assert_eq!(dev.imp.params()[5].get(), 2.0);
+        }
+    }
+}

@@ -64,3 +64,46 @@ impl<T: Default> Windows<T> {
         changed
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        device::Live,
+        model::{BUILTIN_2A, PluginDesc, Session},
+        ui::App,
+    };
+
+    #[test]
+    fn one_editor_per_live_device_across_contexts() {
+        let desc = PluginDesc::builtin(BUILTIN_2A, "RL-2A");
+        let a = device::load(&desc, 48000.0, 128).unwrap();
+        let b = device::load(&desc, 48000.0, 128).unwrap();
+        let mut app = App::blank(Session::default());
+        app.chans[0].live = vec![Live::Dev(a.clone()), Live::Rack(vec![vec![Some(b.clone())]])];
+        let ctx = Context::default();
+        let mut windows = Windows::<usize>::default();
+        windows.open(&ctx, &a);
+        windows.open(&ctx, &a);
+        windows.open(&ctx, &b);
+        assert_eq!(windows.0.len(), 2);
+        let mut frame = |ctx: &Context, channels: &[Channel]| {
+            ctx.run_ui(Default::default(), |_| {
+                windows.show(ctx, channels, ViewportBuilder::default(), |_, _, counter| {
+                    *counter += 1;
+                    false
+                });
+            })
+            .textures_delta
+            .clear();
+            windows.0.iter().map(|(_, n)| *n).collect::<Vec<_>>()
+        };
+        let before = frame(&ctx, &app.chans);
+        app.chans[0].live.remove(0);
+        let after = frame(&Context::default(), &app.chans);
+        assert_eq!(after.len(), 1);
+        assert!(after[0] > before[1]);
+        app.chans[0].live.clear();
+        assert!(frame(&ctx, &app.chans).is_empty());
+    }
+}

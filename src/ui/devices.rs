@@ -1306,6 +1306,29 @@ mod tests {
     }
 
     #[test]
+    fn leveler_controls_leave_display_clicks_for_the_editor() {
+        let mut app = test_app();
+        let ch = &mut app.chans[app.cur];
+        let desc = PluginDesc::builtin(crate::model::BUILTIN_2A, "RL-2A");
+        let dev = crate::device::load(&desc, 48000.0, 128).unwrap();
+        ch.s.plugins = vec![desc];
+        ch.live = vec![Live::Dev(dev.clone())];
+        let ctx = egui::Context::default();
+        ctx.run_ui(input(0.0, vec![]), |ui| show(&mut app, ui))
+            .textures_delta
+            .clear();
+        let origin = pos2(26.0, 667.0);
+        assert!(click(&mut app, &ctx, 0.2, origin + vec2(306.0, 50.0)).is_empty());
+        assert_eq!(dev.imp.params()[4].get(), 1.0);
+        assert!(app.dirty);
+        assert!(click(&mut app, &ctx, 0.4, origin + vec2(46.0, 45.0)).is_empty());
+        assert!(app.panel_ui.levelers.is_empty());
+        let clicks = click(&mut app, &ctx, 2.0, origin + vec2(208.0, 20.0));
+        assert!(matches!(clicks.as_slice(), [Cmd::SelectDev(_)]));
+        assert!(!app.panel_ui.levelers.is_empty());
+    }
+
+    #[test]
     fn headless_frames_and_clicks() {
         let mut app = test_app();
         let si = app.cur;
