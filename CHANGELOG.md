@@ -29,6 +29,7 @@ What changed in each version of Bubbleton. The format follows
 
 ### Fixed
 
+- An RL-EQ state saved while Listen was held no longer loads with the band stuck in Listen.
 - The RL-2A output meter keeps its reading when the processor recovers from invalid input.
 - A cut-short RL-2A state is ignored as a whole instead of restoring some controls.
 - RL-EQ Linear Phase spreads its work evenly, so high resolutions no longer cause periodic CPU spikes.

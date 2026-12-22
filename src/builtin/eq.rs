@@ -125,7 +125,12 @@ impl Processor for Eq {
         serde_json::to_vec(&self.control.lock().settings).unwrap_or_default()
     }
     fn set_state(&self, bytes: &[u8]) {
-        if let Ok(settings) = serde_json::from_slice(bytes) {
+        if let Ok(mut settings) = serde_json::from_slice::<Settings>(bytes) {
+            // Listen is momentary. A state saved while it was held must not
+            // load as a band soloed for good.
+            for band in &mut settings.bands {
+                band.solo = false;
+            }
             self.set_settings(settings);
         }
     }
@@ -152,6 +157,19 @@ mod tests {
         let copy = Eq::new();
         copy.set_state(&saved);
         assert_eq!(copy.settings(), eq.settings());
+    }
+
+    #[test]
+    fn saved_listen_is_not_restored() {
+        let eq = Eq::new();
+        eq.set_state(br#"{"bands":[{"solo":true},{"solo":true,"f":{"hz":200.0}}]}"#);
+        assert!(eq.settings().bands.iter().all(|b| !b.solo));
+        assert_eq!(eq.settings().bands[1].f.hz, 200.);
+        // A held Listen still reaches the engine through an edit.
+        let mut held = eq.settings();
+        held.bands[0].solo = true;
+        assert!(eq.set_settings(held));
+        assert!(eq.settings().bands[0].solo);
     }
 
     #[test]
