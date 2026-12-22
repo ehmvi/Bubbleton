@@ -10,9 +10,9 @@ has to keep.
 | --- | --- |
 | `model` | serialised types, palette, theme, id repair, hex |
 | `paths`, `persist` | file locations; reading and writing session, presets, theme, scan cache |
-| `dsp::*` | gain/pan/fader laws, LUFS, limiter, utility, adaptive gate, strobe tuner, WAV, sinc resampler, convolver |
+| `dsp::*` | gain/pan/fader laws, LUFS, limiter, utility, adaptive gate, voice cleaner, strobe tuner, WAV, sinc resampler, convolver |
 | `device` | the `Device` shared by UI and engine; `Processor` trait; `Live`; loading a chain |
-| `builtin::*` | Limiter, Utility, Adaptive Gate, IR Loader, IR Capture, Strobe Tuner as devices |
+| `builtin::*` | Limiter, Utility, Adaptive Gate, Voice Cleaner, IR Loader, IR Capture, Strobe Tuner as devices |
 | `engine` | the mixer: routing, sidechain history rings, latency compensation, topological order, ramps, sends, solo, meters, racks, MIDI tracks |
 | `audio` | JACK on Linux, Core Audio and Core MIDI on macOS |
 | `midi` | message routing, mapping thread, mapping rules, texts |
@@ -163,7 +163,7 @@ with a dummy mixer. Three groups of Linux tests are optional:
   data is under `fixtures/` (see `fixtures/README.md`).
 - Tests marked `#[ignore]` in the library need a display: run them under a private X server
   (`Xvfb`), never on a desktop you are using.
-- `tests/audio_server.rs` (all `#[ignore]`) measures the signal path on a private PipeWire
+- The `#[ignore]` tests in `tests/audio_server.rs` measure the signal path on a private PipeWire
   server started by `tools/private-pipewire.sh`; the top of that file has the commands. The
   tests refuse to run against any other server.
 

@@ -6,6 +6,11 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Voice Cleaner reduces steady hum and background noise on microphone tracks. It can follow
+  the room automatically or learn its sound from three seconds of quiet.
+
 ### Fixed
 
 - Send letters now sit beside the knobs in the expanded mixer so the arcs stay clear of the labels.
