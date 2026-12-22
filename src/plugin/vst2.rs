@@ -77,6 +77,13 @@ unsafe extern "C" fn host_callback(
     match opcode {
         AM_AUTOMATE => {
             PLUGIN_EDITED.store(true, Ordering::Relaxed);
+            if !effect.is_null() {
+                // SAFETY: the same reserved host slot used by AM_SIZE_WINDOW below.
+                let shared = unsafe { user_slot(effect) }.load(Ordering::Acquire).cast::<Shared>();
+                if let Some(s) = unsafe { shared.as_ref() } {
+                    s.edited.store(true, Ordering::Release);
+                }
+            }
             0
         }
         AM_VERSION => 2400,
@@ -199,6 +206,7 @@ struct EditorState {
 /// `Vst2::new` points `user` at it; it is freed with the `Vst2`, after effClose.
 #[derive(Default)]
 struct Shared {
+    edited: AtomicBool,
     /// The open editor's window, from before effEditOpen to after effEditClose. Only locked on
     /// the plugin thread.
     win: Mutex<Option<editor::WinId>>,
@@ -645,6 +653,10 @@ impl Processor for Vst2 {
 
     fn close_editor(&self) {
         self.on_plugin(|me| me.close_editor_now());
+    }
+
+    fn is_busy(&self) -> bool {
+        self.shared.edited.swap(false, Ordering::Acquire)
     }
 
     fn editor_open(&self) -> bool {

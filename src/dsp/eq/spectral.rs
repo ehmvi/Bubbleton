@@ -208,4 +208,25 @@ mod tests {
             }
         }
     }
+
+    /// A band of `oct` octaves splits into ⌈oct·(1 + 5·density/100)⌉ cells (eq-dynamics-analyzer.md §2.4).
+    #[test]
+    fn cell_count_follows_density() {
+        let mut b = Band {
+            dynamic: true,
+            spectral: true,
+            range: -6.,
+            f: Filter {
+                hz: 1000.,
+                q: 1.,
+                ..Filter::default()
+            },
+            ..Band::default()
+        };
+        // A Q of 1 spans 2·2·asinh(1/2)/ln 2 = 2.777 octaves.
+        for (density, cells) in [(0., 3), (50., 10), (100., 17)] {
+            b.density = density;
+            assert_eq!(Cell::build(&b, 48000.).len(), cells, "{density}");
+        }
+    }
 }

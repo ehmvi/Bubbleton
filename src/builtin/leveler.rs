@@ -105,10 +105,14 @@ mod tests {
         let restored = Leveler::default();
         restored.set_state(&dev.state());
         assert_eq!(restored.state(), dev.state());
-        restored.set_state(&dev.state()[..10]);
+        // A cut-short state is ignored as a whole, on a fresh or a used device.
+        restored.set_state(&dev.state()[..23]);
+        assert_eq!(restored.state(), dev.state());
+        let fresh = Leveler::default();
+        fresh.set_state(&dev.state()[..10]);
         assert_eq!(
-            restored.params.each_ref().map(Param::get),
-            [51.0, 44.5, 92.0, 50.0, 1.0, 2.0]
+            fresh.params.each_ref().map(Param::get),
+            [25.0, 30.0, 0.0, 100.0, 0.0, 0.0]
         );
         restored.set_state(
             &[f32::NAN, -5.0, 125.0, 101.0, 2.0, 3.0]

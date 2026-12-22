@@ -74,7 +74,27 @@ What changed in each version of Bubbleton. The format follows
 - Incomplete built-in settings no longer restore just some of the controls.
 - MIDI ports whose names carry stray characters at the end, or that are listed twice, show
   once under a clean name, and ports ticked under such names stay ticked.
-
+- Learn Noise in Voice Cleaner and Adaptive Gate no longer drops pieces of its recording
+  while the mixer window redraws.
+- RL-EQ settings from a newer version load with Stereo or Zero Latency in place of a channel
+  or phase mode it does not know, instead of losing every band.
+- The RL-2A window is titled with its strip's name instead of a number.
+- Voice Cleaner keeps its forget button while it relearns the room.
+- Voice Cleaner's Learn row tooltip states how many bands it actually learned.
+- Delay compensation follows a CLAP plugin that changes its own latency.
+- Rescan reports a plugin whose path is not valid UTF-8 as such, without trying to open it.
+- A CLAP plugin reached through two folders or a link now loads from both paths.
+- An RL-EQ state saved while Listen was held no longer loads with the band stuck in Listen.
+- The RL-2A output meter keeps its reading when the processor recovers from invalid input.
+- A cut-short RL-2A state is ignored as a whole instead of restoring some controls.
+- RL-EQ Linear Phase spreads its work evenly, so high resolutions no longer cause periodic CPU spikes.
+- RL-EQ bands set near or above half the sample rate no longer add peaks or dips lower down.
+- CLAP plugins no longer drop notes, or let dry audio through, when their editor changes parameters
+  during playback.
+- Silent strips wake when you enable or edit a device, so generators can start without input.
+- RL-2A now applies the intended high-frequency roll-off in its detector.
+- Steep RL-EQ shelves, tilts and bells follow the displayed curve without unintended dips.
+- Moving mixer controls no longer waits for a busy CLAP editor to report latency.
 - Rescan retries plugins that failed to open and lists their paths in the status bar.
   A crashed or stalled CLAP or VST3 plugin no longer prevents scanning the next module.
 

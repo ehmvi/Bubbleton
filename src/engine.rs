@@ -288,6 +288,8 @@ struct RtDevice {
     slot: RackSlot,
     key: Option<SidechainRef>,
     latency: usize,
+    enabled: bool,
+    editor: bool,
 }
 
 impl RtDevice {
@@ -312,7 +314,33 @@ impl RtDevice {
             .as_ref()
             .filter(|d| d.is_on())
             .map_or(0, |d| d.imp.latency_samples());
-        Self { slot, key, latency }
+        Self {
+            enabled: slot.is_on(),
+            editor: false,
+            slot,
+            key,
+            latency,
+        }
+    }
+
+    fn wake(&mut self) -> bool {
+        let enabled = self.slot.is_on();
+        let changed = self.enabled != enabled;
+        self.enabled = enabled;
+        let Some(dev) = self.slot.dev.as_ref().filter(|_| enabled) else {
+            return changed;
+        };
+        let editor = dev.imp.editor_open();
+        let opened = self.editor != editor;
+        self.editor = editor;
+        changed
+            || opened
+            || dev.imp.is_busy()
+            || dev
+                .imp
+                .params()
+                .iter()
+                .any(|p| p.edited.load(Ordering::Relaxed) && p.edited.swap(false, Ordering::Acquire))
     }
 
     fn same(&self, dev: Option<&DeviceRef>, source: Option<u32>) -> bool {
@@ -523,7 +551,7 @@ impl RtStrip {
     /// readable by later strips and by earlier strips in the next sub-block.
     fn process_devices(&mut self, idx: usize, taps: &mut [Taps], m: usize, alive: bool, midi: bool, limit: u64) {
         let (l, r) = (&mut self.l[..m], &mut self.r[..m]);
-        let mut active = midi || (self.has_signal && above_silence(l, r)) || chain_busy(&self.slots);
+        let mut active = midi || (self.has_signal && above_silence(l, r)) || chain_busy(&mut self.slots);
         // Verify the output through the block that completes the quiet interval. A late
         // echo in that block starts a fresh interval. Any new activity wakes us immediately.
         let can_park = limit != u64::MAX;
@@ -543,10 +571,12 @@ impl RtStrip {
             zero_nonfinite(r);
         }
         taps[idx].post.append(l, r, run && self.has_signal);
-        self.silent_samples = if active {
+        self.silent_samples = if active || !alive {
             0
-        } else {
+        } else if run {
             self.silent_samples.saturating_add(m as u64)
+        } else {
+            self.silent_samples
         };
         self.meter
             .parked
@@ -564,7 +594,10 @@ impl RtStrip {
             *c = old.and_then(|k| o.cur_send.get(k)).copied().unwrap_or(0.0);
         }
         if same_rate {
-            self.silent_samples = o.silent_samples;
+            // Only a chain that actually ran owns the evidence of quiet output.
+            if self.active == o.active && self.same_chain(o) {
+                self.silent_samples = o.silent_samples;
+            }
             self.lufs.clone_from(&o.lufs);
         } else {
             self.lufs.reset();
@@ -597,6 +630,25 @@ impl RtStrip {
                 };
             }
         }
+    }
+
+    fn same_chain(&self, old: &Self) -> bool {
+        let same = |a: &RtDevice, b: &RtDevice| a.enabled == b.enabled && a.same(b.slot.dev.as_ref(), b.slot.sidechain);
+        self.slots.len() == old.slots.len()
+            && self.slots.iter().zip(&old.slots).all(|(a, b)| match (a, b) {
+                (RtSlot::Dev(a), RtSlot::Dev(b)) => same(a, b),
+                (RtSlot::Rack { enabled: e, chains: a }, RtSlot::Rack { enabled: f, chains: b }) => {
+                    e == f
+                        && a.len() == b.len()
+                        && a.iter().zip(b).all(|(x, y)| {
+                            x.active == y.active
+                                && x.gain_lin == y.gain_lin
+                                && x.devs.len() == y.devs.len()
+                                && x.devs.iter().zip(&y.devs).all(|(a, b)| same(a, b))
+                        })
+                }
+                _ => false,
+            })
     }
 
     /// Exact compare with 0, as specified: a strip is processed while anything still sounds.
@@ -648,15 +700,22 @@ impl RtStrip {
                 *lin = send_gain(src);
             }
         }
+        if self.active != c.active {
+            self.silent_samples = 0;
+        }
         self.active = c.active;
         self.solo = c.solo;
         self.pre = c.pre;
         self.set_midi(c.midi);
         for (a, b) in self.slots.iter_mut().zip(&c.slots) {
             if let (RtSlot::Rack { enabled, chains }, Slot::Rack { enabled: e, chains: cs }) = (a, b) {
+                if *enabled != *e {
+                    self.silent_samples = 0;
+                }
                 *enabled = *e;
                 for (x, y) in chains.iter_mut().zip(cs) {
-                    if x.vol != y.vol || x.pan != y.pan {
+                    if x.active != y.active || x.vol != y.vol || x.pan != y.pan {
+                        self.silent_samples = 0;
                         x.vol = y.vol;
                         x.pan = y.pan;
                         x.gain_lin = stereo_gain(y.vol, y.pan);
@@ -1192,11 +1251,10 @@ fn has_active_slots(slots: &[RtSlot]) -> bool {
 }
 
 /// An armed capture can start after parking, so check even skipped racks.
-fn chain_busy(slots: &[RtSlot]) -> bool {
-    let busy = |d: &RtDevice| d.active().is_some_and(|dev| dev.imp.is_busy());
-    slots.iter().any(|slot| match slot {
-        RtSlot::Dev(d) => busy(d),
-        RtSlot::Rack { enabled, chains } => *enabled && chains.iter().flat_map(|c| &c.devs).any(busy),
+fn chain_busy(slots: &mut [RtSlot]) -> bool {
+    slots.iter_mut().any(|slot| match slot {
+        RtSlot::Dev(d) => d.wake(),
+        RtSlot::Rack { enabled, chains } => *enabled && chains.iter_mut().flat_map(|c| &mut c.devs).any(RtDevice::wake),
     })
 }
 
@@ -1702,6 +1760,7 @@ impl Engine {
                 // The Master always plays and has no activator: it stays on.
                 if d2 > 0 && s.kind != Kind::Master {
                     s.active = !s.active;
+                    s.silent_samples = 0;
                 }
             }
             Target::Solo(_) => {
@@ -1719,6 +1778,7 @@ impl Engine {
                         }
                         Some(RtSlot::Rack { enabled, .. }) => {
                             *enabled = !*enabled;
+                            s.silent_samples = 0;
                             self.routing_dirty = self.b.has_sidechains;
                         }
                         None => {}
@@ -2997,6 +3057,46 @@ mod tests {
         fn as_any(&self) -> &dyn Any {
             self
         }
+    }
+
+    #[test]
+    fn generator_runs_after_inactivity_insertion_or_enable() {
+        for case in ["off", "insert", "enable"] {
+            let generator = dev(Tail(AtomicF32::new(0.5)));
+            let mut cfgs = vec![track(1), master(2)];
+            cfgs[0].active = case != "off";
+            generator.set_on(case != "enable");
+            if case != "insert" {
+                cfgs[0].slots.push(Slot::Dev(generator.clone()));
+            }
+            let mut e = engine(copies(&cfgs), 64);
+            e.process(&[], &mut [], 1_440_064, &[]);
+            cfgs[0].active = true;
+            generator.set_on(true);
+            if case == "insert" {
+                cfgs[0].slots.push(Slot::Dev(generator.clone()));
+                e.install(Engine::build(cfgs, SR, 64));
+            } else {
+                assert!(e.sync(&cfgs));
+            }
+            e.process(&[], &mut [], 64, &[]);
+            assert!(!parked(&e, 0), "{case}");
+            assert_eq!(e.b.strips[0].silent_samples, 0);
+            assert_eq!(generator.imp.as_any().downcast_ref::<Tail>().unwrap().0.get(), 0.25);
+        }
+    }
+
+    #[test]
+    fn parameter_edit_wakes_a_parked_rack() {
+        let d = dev(crate::builtin::voice::VoiceCleaner::new());
+        let mut e = engine(vec![rack(vec![chain(vec![d.clone()])]), master(2)], 64);
+        e.b.strips[0].silent_samples = 1_440_000;
+        e.process(&[], &mut [], 64, &[]);
+        assert!(parked(&e, 0));
+        d.imp.params()[0].set(5.);
+        e.process(&[], &mut [], 64, &[]);
+        assert!(!parked(&e, 0));
+        assert!(d.busy_ns.load(Ordering::Relaxed) > 0);
     }
 
     #[test]

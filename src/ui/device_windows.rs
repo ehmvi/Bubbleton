@@ -41,7 +41,8 @@ impl<T: Default> Windows<T> {
         }
     }
 
-    /// Return whether an editor changed the session.
+    /// Return whether an editor changed the session. Each window is titled with `title`
+    /// followed by the name of the strip that holds its device.
     pub fn show(
         &mut self,
         ctx: &Context,
@@ -202,5 +203,34 @@ mod tests {
         app.chans[0].live.clear();
         frame(Default::default(), &app.chans, &mut windows);
         assert!(windows.is_empty());
+    }
+
+    #[test]
+    fn window_title_names_the_device_and_its_strip() {
+        let desc = PluginDesc::builtin(BUILTIN_2A, "RL-2A");
+        let dev = device::load(&desc, 48000.0, 128).unwrap();
+        let mut app = App::blank(Session::default());
+        app.chans[0].s.name = "Vocals".into();
+        app.chans[0].live = vec![Live::Dev(dev.clone())];
+        let ctx = Context::default();
+        let mut windows = Windows::<()>::default();
+        windows.open(&ctx, &dev);
+        // An embedded window is laid out invisibly on its first frame.
+        let titles = (0..2).map(|_| {
+            let mut out = ctx.run_ui(Default::default(), |_| {
+                windows.show(
+                    &ctx,
+                    &app.chans,
+                    "RL-2A".into(),
+                    ViewportBuilder::default(),
+                    |_, _, _| false,
+                );
+            });
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, eframe::egui::Shape::Text(t) if t.galley.text() == "RL-2A Vocals"))
+        });
+        assert_eq!(titles.last(), Some(true));
     }
 }

@@ -1,6 +1,6 @@
 //! Voice Cleaner. Only the UI analyses captures and builds or retires engines.
 use crate::device::{Param, Processor};
-use crate::dsp::gate::{LearnCapture, MAX_TONES, Tone};
+use crate::dsp::gate::{LearnCapture, LearnProgress, MAX_TONES, Tone};
 use crate::dsp::voice::{self, Cleaner, MAX_BANDS, Profile};
 use crate::util::AtomicF32;
 use parking_lot::Mutex;
@@ -19,6 +19,7 @@ pub struct VoiceCleaner {
     pending: Mutex<Option<Cleaner>>,
     ready: AtomicBool,
     capture: Mutex<Option<LearnCapture>>,
+    progress: LearnProgress,
     learning: AtomicBool,
     removing: AtomicF32,
 }
@@ -48,6 +49,7 @@ impl VoiceCleaner {
             pending: Mutex::default(),
             ready: AtomicBool::new(false),
             capture: Mutex::default(),
+            progress: LearnProgress::default(),
             learning: AtomicBool::new(false),
             removing: AtomicF32::default(),
         }
@@ -71,6 +73,7 @@ impl VoiceCleaner {
         if slot.is_none() {
             let capture = LearnCapture::new(self.sample_rate());
             if capture.target > 0 {
+                self.progress.start(&capture);
                 *slot = Some(capture);
                 self.learning.store(true, Ordering::Release);
             }
@@ -79,7 +82,8 @@ impl VoiceCleaner {
 
     /// UI thread. Return true once when a new profile is installed.
     pub fn poll_learn(&self) -> bool {
-        if !self.learning.load(Ordering::Acquire) {
+        // The capture's lock is taken only once the audio thread has finished with it.
+        if !self.learning.load(Ordering::Acquire) || !self.progress.is_complete() {
             return false;
         }
         let mut slot = self.capture.lock();
@@ -95,16 +99,20 @@ impl VoiceCleaner {
 
     /// Seconds remaining while listening.
     pub fn learn_remaining_secs(&self) -> Option<f64> {
-        self.capture
-            .lock()
-            .as_ref()
-            .map(|c| c.remaining_secs(self.sample_rate()))
+        self.learning
+            .load(Ordering::Acquire)
+            .then(|| self.progress.remaining_secs(self.sample_rate()))
     }
 
     /// Frequencies in the saved profile, including an empty list for broadband noise.
     pub fn profile_tones(&self) -> Option<Vec<f32>> {
         let p = self.profile.lock();
         (!p.bands.is_empty()).then(|| p.tones.iter().map(|t| t.freq_hz).collect())
+    }
+
+    /// Bands in the saved profile, 0 when no room is learned.
+    pub fn profile_bands(&self) -> usize {
+        self.profile.lock().bands.len()
     }
 
     /// Resume minimum-statistics tracking.
@@ -154,6 +162,7 @@ impl Processor for VoiceCleaner {
             && let Some(capture) = slot.as_mut()
         {
             capture.push_block(l, r, None);
+            self.progress.update(capture);
         }
         self.removing
             .set(dsp.process(l, r, self.params.each_ref().map(Param::get)));
@@ -416,5 +425,25 @@ mod tests {
         assert!(!v.ready.load(Ordering::Acquire));
         assert!(v.pending.lock().is_some());
         assert!(v.removing() < 0.);
+    }
+
+    /// A UI frame must never hold the capture while the audio thread records into it.
+    #[test]
+    fn learning_progress_reads_skip_the_capture_lock() {
+        let v = VoiceCleaner::new();
+        v.prepare(8000., 160);
+        v.start_learn();
+        v.process(&mut [0.; 160], &mut [0.; 160]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            // Stands in for the audio thread in the middle of a captured block.
+            let held = v.capture.lock();
+            s.spawn(|| tx.send((v.learn_remaining_secs(), v.poll_learn())));
+            let read = rx.recv_timeout(std::time::Duration::from_secs(2));
+            drop(held);
+            let (left, learned) = read.expect("the UI waited for the capture lock");
+            assert_eq!(left, Some((3. * 8000. - 160.) / 8000.));
+            assert!(!learned);
+        });
     }
 }

@@ -1,6 +1,6 @@
 //! Adaptive Gate. The UI owns analysis, profile updates and disposal of retired banks.
 use crate::device::{Param, Processor};
-use crate::dsp::gate::{self, GateState, LearnCapture, NoiseProfile, ToneBank};
+use crate::dsp::gate::{self, GateState, LearnCapture, LearnProgress, NoiseProfile, ToneBank};
 use crate::util::AtomicF32;
 use parking_lot::Mutex;
 use std::any::Any;
@@ -15,6 +15,7 @@ pub struct AdaptiveGate {
     pending: Mutex<Option<Box<ToneBank>>>,
     ready: AtomicBool,
     capture: Mutex<Option<LearnCapture>>,
+    progress: LearnProgress,
     learning: AtomicBool,
     peak: AtomicF32,
     gain: AtomicF32,
@@ -38,6 +39,7 @@ impl AdaptiveGate {
             pending: Mutex::default(),
             ready: AtomicBool::new(false),
             capture: Mutex::default(),
+            progress: LearnProgress::default(),
             learning: AtomicBool::new(false),
             peak: AtomicF32::default(),
             gain: AtomicF32::default(),
@@ -56,6 +58,7 @@ impl AdaptiveGate {
         if slot.is_none() {
             let capture = LearnCapture::new(self.sample_rate());
             if capture.target > 0 {
+                self.progress.start(&capture);
                 *slot = Some(capture);
                 self.learning.store(true, Ordering::Release);
             }
@@ -64,6 +67,10 @@ impl AdaptiveGate {
 
     /// UI thread. Analyse a completed capture once and return the new parameter value.
     pub fn poll_learn(&self) -> Option<f32> {
+        // The capture's lock is taken only once the audio thread has finished with it.
+        if !self.is_learning() || !self.progress.is_complete() {
+            return None;
+        }
         let capture = {
             let mut slot = self.capture.lock();
             if !slot.as_ref()?.is_complete() {
@@ -85,10 +92,11 @@ impl AdaptiveGate {
 
     /// Seconds of audio still needed to complete Learn Noise.
     pub fn learn_remaining_secs(&self) -> f64 {
-        self.capture
-            .lock()
-            .as_ref()
-            .map_or(0.0, |c| c.remaining_secs(self.sample_rate()))
+        if self.is_learning() {
+            self.progress.remaining_secs(self.sample_rate())
+        } else {
+            0.0
+        }
     }
 
     fn set_profile(&self, profile: NoiseProfile) {
@@ -156,6 +164,7 @@ impl Processor for AdaptiveGate {
             && let Some(capture) = slot.as_mut()
         {
             capture.push_block(l, r, sc);
+            self.progress.update(capture);
         }
         let m = dsp.process(l, r, sc, self.nr.get());
         self.peak.raise(m.peak);
@@ -251,5 +260,25 @@ mod tests {
         assert_eq!(peak, 0.25);
         assert!(gain > 0.99 && threshold > 0.0);
         assert_eq!(g.take_meters().0, 0.0);
+    }
+
+    /// A UI frame must never hold the capture while the audio thread records into it.
+    #[test]
+    fn learning_progress_reads_skip_the_capture_lock() {
+        let gate = AdaptiveGate::new();
+        gate.prepare(8000.0, 160);
+        gate.start_learn();
+        gate.process(&mut [0.0; 160], &mut [0.0; 160]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            // Stands in for the audio thread in the middle of a captured block.
+            let held = gate.capture.lock();
+            s.spawn(|| tx.send((gate.learn_remaining_secs(), gate.poll_learn())));
+            let read = rx.recv_timeout(std::time::Duration::from_secs(2));
+            drop(held);
+            let (left, learned) = read.expect("the UI waited for the capture lock");
+            assert_eq!(left, (3.0 * 8000.0 - 160.0) / 8000.0);
+            assert!(learned.is_none());
+        });
     }
 }

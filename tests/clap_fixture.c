@@ -81,7 +81,7 @@ static char log_path[4096], order[64];
 static const Host *host;
 static unsigned gain, activations, limit;
 static int64_t time_seen;
-static bool mono, called, ticked, readable, flushed;
+static bool pending, active, mono, called, ticked, readable, flushed;
 static int pipefd[2];
 static const struct Threads {
     bool (*main)(const Host *), (*audio)(const Host *);
@@ -115,20 +115,32 @@ static bool init(const Plugin *p) {
     return timers->add(host, 5, &timer) && !pipe(pipefd) && fds->add(host,pipefd[0],0)
         && fds->modify(host,pipefd[0],1) && write(pipefd[1],"x",1) == 1;
 }
-static void main_thread(const Plugin *p) { called = threads->main(host); }
-static void on_timer(const Plugin *p, uint32_t id) { ticked = threads->main(host) && timers->remove(host,id); }
+static void notify_latency(void) {
+    const struct { void (*changed)(const Host *); } *lat = host->extension(host,"clap.latency");
+    if (called && ticked && readable) lat->changed(host);
+}
+static void main_thread(const Plugin *p) { called = threads->main(host); notify_latency(); }
+static void on_timer(const Plugin *p, uint32_t id) { ticked = threads->main(host) && timers->remove(host,id); notify_latency(); }
 static void on_fd(const Plugin *p, int fd, uint32_t flags) {
     readable = threads->main(host) && fd == pipefd[0] && (flags & 1) && fds->remove(host,fd);
+    notify_latency();
 }
 static bool activate(const Plugin *p, double rate, uint32_t min, uint32_t max) {
     record('A');
     limit = max;
     activations++;
-    return threads->main(host) && rate == 48000 && min == 1 && max == 4;
+    // The test can hold a restart open while the audio thread delivers MIDI.
+    if (!mono && activations == 2 && !access(log_path,F_OK)) {
+        FILE *f = fopen(log_path, "w");
+        if (f) { fputs("busy", f); fclose(f); }
+        for (int i = 0; i < 5000 && !access(log_path,F_OK); i++) usleep(1000);
+    }
+    active = threads->main(host) && rate == 48000 && min == 1 && max == 4;
+    return active;
 }
 static bool start(const Plugin *p) { record('S'); return threads->audio(host); }
 static void stop(const Plugin *p) { record(threads->audio(host) ? 'T' : '!'); }
-static void deactivate(const Plugin *p) { record(threads->main(host) ? 'D' : '!'); }
+static void deactivate(const Plugin *p) { active = false; record(threads->main(host) ? 'D' : '!'); }
 static void destroy(const Plugin *p) {
     record(threads && threads->main(host) ? 'X' : '!');
     close(pipefd[0]);
@@ -137,6 +149,7 @@ static void destroy(const Plugin *p) {
     if (f) { fprintf(f, "%s\n",order); fclose(f); }
 }
 static uint32_t latency(const Plugin *p) {
+    if (!active) record('!');
     return threads->main(host) && called && ticked && readable ? 36 + activations : 0;
 }
 static uint32_t port_count(const Plugin *p, bool input) { return input ? 2 : 1; }
@@ -182,12 +195,17 @@ static bool value(const Plugin *p, uint32_t id, double *out) { *out = gain; retu
 static void flush(const Plugin *p, const Input *in, const Output *out) {
     Header gesture = {sizeof(Header)+4,0,0,7,0};
     flushed = threads->audio(host) && in->size(in) == 0 && out->push(out,&gesture);
-    if (flushed) gain = 4;
+    if (flushed) { gain = 5; pending = false; }
 }
 static int32_t process(const Plugin *p, const Process *b) {
     if (!threads->audio(host) || b->transport || b->inputs != 2 || b->outputs != 1
         || b->frames > limit || b->time != time_seen) return 0;
     time_seen += b->frames;
+    if (pending) {
+        Header gesture = {sizeof(Header)+4,0,0,7,0};
+        if (b->changes->push(b->changes,&gesture)) gain = 4;
+        pending = false;
+    }
     const Input *ev = b->events;
     uint32_t n = ev->size(ev);
     if (ev->get(ev,n)) return 0;
@@ -209,6 +227,7 @@ static int32_t process(const Plugin *p, const Process *b) {
           case 3: {
               const struct { void *rescan, *clear; void (*request)(const Host *); } *params =
                   host->extension(host,"clap.params");
+              pending = true;
               params->request(host);
               break;
           }

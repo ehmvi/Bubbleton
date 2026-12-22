@@ -4,6 +4,7 @@
 use crate::dsp::gain::db_to_lin;
 use rustfft::{FftPlanner, num_complex::Complex32};
 use std::f32::consts::{PI, TAU};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Maximum number of learned hum frequencies in a profile.
 pub const MAX_TONES: usize = 64;
@@ -402,6 +403,41 @@ impl LearnCapture {
     /// Time left to record at the current sample rate.
     pub fn remaining_secs(&self, sr: f64) -> f64 {
         self.target.saturating_sub(self.mono.len()) as f64 / sr.max(1.0)
+    }
+}
+
+/// Capture progress that the UI reads without the capture's lock, so a UI frame never
+/// makes the audio thread skip a block of the capture.
+#[derive(Default)]
+pub struct LearnProgress {
+    captured: AtomicUsize,
+    target: AtomicUsize,
+}
+
+impl LearnProgress {
+    /// UI thread, before the capture is armed.
+    pub fn start(&self, capture: &LearnCapture) {
+        self.captured.store(capture.mono.len(), Ordering::Relaxed);
+        self.target.store(capture.target, Ordering::Release);
+    }
+
+    /// Audio thread, after each recorded block.
+    pub fn update(&self, capture: &LearnCapture) {
+        self.captured.store(capture.mono.len(), Ordering::Release);
+    }
+
+    /// True when the UI can take the capture for analysis.
+    pub fn is_complete(&self) -> bool {
+        self.captured.load(Ordering::Acquire) >= self.target.load(Ordering::Acquire)
+    }
+
+    /// Time left to record at the current sample rate.
+    pub fn remaining_secs(&self, sr: f64) -> f64 {
+        let left = self
+            .target
+            .load(Ordering::Acquire)
+            .saturating_sub(self.captured.load(Ordering::Acquire));
+        left as f64 / sr.max(1.0)
     }
 }
 

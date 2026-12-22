@@ -41,14 +41,14 @@ struct Biquad {
 }
 
 impl Biquad {
-    // Bilinear transform of (s² + b*s + dc)/(s² + a*s + 1).
-    fn new(sr: f64, hz: f64, b: f64, dc: f64, a: f64) -> Self {
+    // Bilinear transform of (high * s² + b*s + 1)/(s² + a*s + 1).
+    fn new(sr: f64, hz: f64, b: f64, high: f64, a: f64) -> Self {
         // Keep the 5.6 kHz shelf below Nyquist even on low-rate devices.
         let k = (PI * (hz / sr).min(0.49)).tan();
         let k2 = k * k;
         let d = 1.0 + a * k + k2;
         Self {
-            b: [1.0 + b * k + dc * k2, 2.0 * (dc * k2 - 1.0), 1.0 - b * k + dc * k2].map(|v| (v / d) as f32),
+            b: [k2 + b * k + high, 2.0 * (k2 - high), k2 - b * k + high].map(|v| (v / d) as f32),
             a: [2.0 * (k2 - 1.0), 1.0 - a * k + k2].map(|v| (v / d) as f32),
         }
     }
@@ -328,7 +328,10 @@ impl Leveler {
             self.output = 0.0;
         }
         if !self.gain.is_finite() || !left.valid() || !right.valid() {
+            // The VU meter is not part of the processing state a reset rebuilds.
+            let output = self.output;
             *self = Self::new(self.sr);
+            self.output = output;
         }
     }
 }
@@ -395,8 +398,8 @@ mod tests {
             (20.0 * (mag(b.b) / mag([1.0, b.a[0], b.a[1]])).log10()) as f32
         };
         near(response(&d.coeff.filters[0], 139.9), 2.11, 0.01);
-        near(response(&d.coeff.filters[1], 0.0), -3.17, 0.01);
-        near(response(&d.coeff.filters[1], 24000.0), 0.0, 0.001);
+        near(response(&d.coeff.filters[1], 0.0), 0.0, 0.001);
+        near(response(&d.coeff.filters[1], 24000.0), -3.17, 0.01);
         near(response(&Biquad::hf(d.sr, 1.0), 302.2), -15.40, 0.01);
         let centre = (863.7_f64 * 688.6).sqrt();
         let db = 10.0_f32 * (2340.9_f32 * 1529.8 / (5202.1 * 5400.8)).log10();
@@ -405,11 +408,22 @@ mod tests {
 
     #[test]
     fn comp_and_limit_settled_reduction() {
+        near(
+            tone(
+                &mut Leveler::new(48000.0),
+                Settings { peak: 25.0, ..COMP },
+                1000.0,
+                0.3,
+                2000,
+            ),
+            -2.33,
+            0.02,
+        );
         for (amplitude, comp, limit) in [
-            (0.03, 0.0, 0.0),
-            (0.1, -1.952, -2.087),
-            (0.3, -9.075, -9.712),
-            (1.0, -17.696, -19.703),
+            (0.03, -0.012, -0.013),
+            (0.1, -4.096, -4.349),
+            (0.3, -11.671, -12.604),
+            (1.0, -20.299, -23.010),
         ] {
             for (limit, db) in [(false, comp), (true, limit)] {
                 near(
@@ -430,15 +444,15 @@ mod tests {
     #[test]
     fn burst_attack_and_program_dependent_release() {
         for sr in [44100.0, 48000.0, 96000.0] {
-            // A 1 kHz burst crosses 90% of the final 16.1 dB reduction between 5 and 10 ms.
-            for (ms, db) in [(1, -11.08), (5, -14.10), (10, -14.67)] {
+            // A 1 kHz burst crosses 90% of the final 18.71 dB reduction between 5 and 10 ms.
+            for (ms, db) in [(1, -12.88), (5, -16.44), (10, -17.12)] {
                 near(tone(&mut Leveler::new(sr), COMP, 1000.0, 0.8, ms), db, 0.05);
             }
             // Compare the rapid drop in the first 50 ms with the residual charge
             // after 1 and 3 seconds, for short and sustained excitation.
             for (ms, expected) in [
-                (10, [-14.67, -9.79, -4.76, -1.41, -0.43, -0.10]),
-                (2000, [-16.10, -13.61, -9.74, -4.71, -1.22, -0.23]),
+                (10, [-17.12, -11.90, -6.11, -1.87, -0.55, -0.13]),
+                (2000, [-18.71, -15.97, -11.50, -5.30, -1.28, -0.24]),
             ] {
                 let mut d = Leveler::new(sr);
                 near(tone(&mut d, COMP, 1000.0, 0.8, ms), expected[0], 0.02);
@@ -455,8 +469,10 @@ mod tests {
         let (low, high) = (reduction(0.0, 100.0), reduction(0.0, 16000.0));
         let (low_hf, high_hf) = (reduction(100.0, 100.0), reduction(100.0, 16000.0));
         // HF is a dip, not a boost. The high tone keeps nearly all its drive.
-        near(high_hf, high, 0.1);
-        near(low_hf, 1.45, 0.02);
+        near(low, 12.975, 0.005);
+        near(high, 8.746, 0.005);
+        near(high_hf, 8.651, 0.005);
+        near(low_hf, 3.508, 0.005);
         assert!(high_hf - low_hf > high - low + 8.0);
     }
 
@@ -546,10 +562,15 @@ mod tests {
         assert_eq!(d.process(&mut l, &mut r, COMP), (0.0, 0.0));
         assert_eq!(l, r);
         assert_eq!(r, [0.0; 5]);
+        tone(&mut d, COMP, 1000.0, 0.5, 100);
+        let meter = d.output;
+        assert!(meter > 0.1);
         d.channels[1].filters[2][0] = f32::NAN;
-        d.process(&mut [0.5; 5], &mut r, COMP);
+        let (_, vu) = d.process(&mut [0.5; 5], &mut r, COMP);
         assert!(d.previous.is_none());
         assert_eq!(d.gain, 1.0);
+        // The meter is not part of the rebuilt state: it keeps its reading.
+        assert!(vu > 0.9 * meter && d.output == vu, "{vu} after {meter}");
         d.process(&mut [0.5; 5], &mut r, COMP);
         assert!(d.gain < 1.0);
         assert_eq!(r, [0.0; 5]);

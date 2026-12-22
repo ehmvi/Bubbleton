@@ -262,22 +262,24 @@ fn voice_learn(app: &mut App, ui: &mut egui::Ui, id: Id, row: Rect, voice: &Voic
     let colour = if listening { t.orange } else { t.dim };
     ui.painter_at(status)
         .text(status.left_center(), Align2::LEFT_CENTER, text, mono(FONT), col(colour));
-    if listening {
-        return;
+    if !listening {
+        ui.interact(status, id.with("tones"), Sense::hover()).on_hover_ui(|ui| {
+            match tones.as_deref() {
+                None => ui.label(concat!(
+                    "Click Learn Noise and stay quiet for 3 seconds, so it knows your room. ",
+                    "Until then it treats the quietest moments as noise."
+                )),
+                Some([]) => ui.label(format!(
+                    "It learned your room's noise in {} bands.",
+                    voice.profile_bands()
+                )),
+                Some(freqs) => {
+                    let list = freqs.iter().map(|hz| format!("{hz:.0}")).collect::<Vec<_>>().join(", ");
+                    ui.label(format!("Steady tones it takes out, Hz: {list}"))
+                }
+            };
+        });
     }
-    ui.interact(status, id.with("tones"), Sense::hover()).on_hover_ui(|ui| {
-        match tones.as_deref() {
-            None => ui.label(concat!(
-                "Click Learn Noise and stay quiet for 3 seconds, so it knows your room. ",
-                "Until then it treats the quietest moments as noise."
-            )),
-            Some([]) => ui.label("It learned your room's noise in 27 bands."),
-            Some(freqs) => {
-                let list = freqs.iter().map(|hz| format!("{hz:.0}")).collect::<Vec<_>>().join(", ");
-                ui.label(format!("Steady tones it takes out, Hz: {list}"))
-            }
-        };
-    });
     if tones.is_some() {
         let mut forget = row;
         forget.min.x = forget.right() - 14.;
@@ -887,10 +889,25 @@ mod tests {
         let learned = step(&mut app, vec![]);
         assert!(labels(&learned).contains(&"Learned your room"));
         assert!(labels(&learned).contains(&"x") && app.dirty);
+        let bands = voice.profile_bands();
+        assert!(bands > 0 && bands != 27);
+        let status = pos2(150., 71.);
+        let tip = format!("It learned your room's noise in {bands} bands.");
+        step(&mut app, vec![egui::Event::PointerMoved(status)]);
+        assert!((0..40).any(|_| labels(&step(&mut app, vec![])).contains(&tip.as_str())));
+        step(&mut app, vec![egui::Event::PointerGone]);
         let width = (f.right() - 4. - f.center().x - 66.) * voice.removing() / -40.;
         assert!(width > 0.);
         assert!(learned.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Rect(r)
             if r.rect.right()==f.right()-4. && r.rect.height()==10. && (r.rect.width()-width).abs()<0.001)));
+        step(&mut app, vec![egui::Event::PointerMoved(learn)]);
+        step(&mut app, vec![press(learn, true), press(learn, false)]);
+        let relearning = step(&mut app, vec![]);
+        assert!(labels(&relearning).contains(&"Listening") && labels(&relearning).contains(&"x"));
+        for _ in 0..150 {
+            dev.imp.process(&mut [0.; 160], &mut [0.; 160]);
+        }
+        assert!(labels(&step(&mut app, vec![])).contains(&"Learned your room"));
         app.dirty = false;
         let forget = pos2(330., 71.);
         step(&mut app, vec![egui::Event::PointerMoved(forget)]);

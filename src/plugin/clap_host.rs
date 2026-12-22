@@ -12,10 +12,16 @@ use std::sync::atomic::{
 /// A plugin edited a parameter or its non-parameter state since the last save.
 pub static PLUGIN_EDITED: AtomicBool = AtomicBool::new(false);
 
+/// The latency of a CLAP plugin changed. The UI then syncs the engine, so that delay
+/// compensation also follows a restart the plugin asked for itself.
+pub static LATENCY_CHANGED: AtomicBool = AtomicBool::new(false);
+
 #[derive(Default)]
 pub(super) struct Data {
+    pub wake: AtomicBool,
     pub callback: AtomicBool,
     pub restart: AtomicBool,
+    pub latency_changed: AtomicBool,
     pub flush: AtomicBool,
     pub window: AtomicU64,
     pub resize: AtomicU64,
@@ -35,7 +41,7 @@ impl Data {
             host_version: concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast(),
             get_extension,
             request_restart,
-            request_process: ignore,
+            request_process,
             request_callback,
         }
     }
@@ -72,10 +78,15 @@ unsafe extern "C" fn ignore(_: H) {}
 unsafe extern "C" fn log(_: H, _: i32, _: *const c_char) {}
 unsafe extern "C" fn rescan(_: H, _: u32) {}
 unsafe extern "C" fn clear(_: H, _: u32, _: u32) {}
-unsafe extern "C" fn accept(_: H) -> bool {
-    true
+// The editor window belongs to the mixer and opens and closes from it only.
+unsafe extern "C" fn refuse(_: H) -> bool {
+    false
 }
-unsafe extern "C" fn mark_dirty(_: H) {
+unsafe extern "C" fn request_process(h: H) {
+    unsafe { data(h) }.wake.store(true, Release);
+}
+unsafe extern "C" fn mark_dirty(h: H) {
+    unsafe { request_process(h) };
     PLUGIN_EDITED.store(true, Relaxed);
 }
 unsafe extern "C" fn request_callback(h: H) {
@@ -84,7 +95,11 @@ unsafe extern "C" fn request_callback(h: H) {
 unsafe extern "C" fn request_restart(h: H) {
     unsafe { data(h) }.restart.store(true, Release);
 }
+unsafe extern "C" fn latency_changed(h: H) {
+    unsafe { data(h) }.latency_changed.store(true, Release);
+}
 unsafe extern "C" fn request_flush(h: H) {
+    unsafe { request_process(h) };
     unsafe { data(h) }.flush.store(true, Release);
 }
 unsafe extern "C" fn closed(h: H, _: bool) {
@@ -112,8 +127,8 @@ unsafe extern "C" fn get_extension(_: H, id: *const c_char) -> *const c_void {
     static GUI: HostGui = HostGui {
         resize_hints_changed: ignore,
         request_resize,
-        request_show: accept,
-        request_hide: accept,
+        request_show: refuse,
+        request_hide: refuse,
         closed,
     };
     static STATE: HostState = HostState { mark_dirty };
@@ -122,8 +137,9 @@ unsafe extern "C" fn get_extension(_: H, id: *const c_char) -> *const c_void {
         clear,
         request_flush,
     };
-    // Latency is read afresh at graph construction and sync.
-    static LATENCY: HostLatency = HostLatency { changed: ignore };
+    static LATENCY: HostLatency = HostLatency {
+        changed: latency_changed,
+    };
     static THREAD: ThreadCheck = ThreadCheck { is_main, is_audio };
     if id.is_null() {
         return ptr::null();
@@ -222,8 +238,16 @@ mod linux {
         let watches = &unsafe { data(h) }.watches;
         let p = watches.plugin.load(Relaxed);
         let mut fds = watches.fds.lock();
-        if p.is_null() || fds.contains_key(&fd) {
+        if p.is_null() {
             return false;
+        }
+        // A descriptor closed while watched lost its loop watch, and the
+        // plugin may now register the reused number again.
+        if let Some(&token) = fds.get(&fd) {
+            if host_thread::watching(token) {
+                return false;
+            }
+            fds.remove(&fd);
         }
         let mut events = 0;
         if flags & 1 != 0 {
@@ -269,5 +293,53 @@ mod linux {
         };
         host_thread::remove(token);
         true
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::Arc;
+
+        #[test]
+        fn a_descriptor_dropped_by_the_loop_can_be_registered_again() {
+            let data = Arc::new(Data::default());
+            // Never called: nothing is written to the pipe.
+            data.watches.plugin.store(ptr::NonNull::dangling().as_ptr(), Relaxed);
+            let d = Arc::clone(&data);
+            let (first, twice, again) = host_thread::call(move || {
+                let host = d.host();
+                let h = ptr::from_ref(&host);
+                let mut fds = [0; 2];
+                // SAFETY: a valid out array, then CLAP calls with a live host.
+                unsafe {
+                    assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+                    let first = add_fd(h, fds[0], 1);
+                    let twice = add_fd(h, fds[0], 1);
+                    // What the loop does for a descriptor closed while watched.
+                    let token = d.watches.fds.lock()[&fds[0]];
+                    host_thread::remove(token);
+                    let again = add_fd(h, fds[0], 1) && remove_fd(h, fds[0]);
+                    libc::close(fds[0]);
+                    libc::close(fds[1]);
+                    (first, twice, again)
+                }
+            });
+            assert!(first && !twice && again);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn show_and_hide_requests_report_that_nothing_happened() {
+        // SAFETY: the static table outlives the test and ignores the host.
+        unsafe {
+            let gui = &*get_extension(ptr::null(), c"clap.gui".as_ptr()).cast::<HostGui>();
+            assert!(!(gui.request_show)(ptr::null()));
+            assert!(!(gui.request_hide)(ptr::null()));
+        }
     }
 }

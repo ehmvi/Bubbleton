@@ -213,3 +213,41 @@ impl Hq {
         y
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsp::eq::{Filter, Shape};
+
+    /// HQ auto threshold sits 9 dB over the running bin average (eq-dynamics-analyzer.md §2.5).
+    #[test]
+    fn auto_threshold_is_nine_db_over_the_average() {
+        let b = Band {
+            dynamic: true,
+            spectral: true,
+            auto: true,
+            range: -30.,
+            density: 100.,
+            f: Filter {
+                shape: Shape::TiltShelf,
+                gain: 6.,
+                ..Filter::default()
+            },
+            ..Band::default()
+        };
+        let (sr, n) = (48000., 1024);
+        let mut bins = Bins::new(&b, sr, n);
+        let mut io = Stft::new(n);
+        let a = 3.;
+        io.bins[0].fill(C::from(a));
+        io.bins[1].fill(C::from(a));
+        // Every bin at a steady level L whose average still lags 20 dB behind.
+        let level = 10. * (8. * a * a / (n * n) as f64).log10();
+        bins.env.fill(a * a);
+        bins.avg = level - 20.;
+        let k = 0.5 * (n / 4) as f64 / sr;
+        bins.measure(&b, &mut io, false, k);
+        assert!((bins.avg - (level - 20. + 20. * k)).abs() < 1e-9);
+        assert!((bins.live - -0.5 * (20. * (1. - k) - 9.)).abs() < 1e-9, "{}", bins.live);
+    }
+}
