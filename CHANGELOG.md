@@ -177,6 +177,7 @@ What changed in each version of Bubbleton. The format follows
   freezes the window while a slow plugin loads: it loads behind the loading screen.
 - The Strobe Tuner's A4 box no longer covers the detected frequency; the reading shrinks to fit
   above it.
+- The A4 box fills the share of its value like the other value bars, so it is clearly editable.
 
 ## [0.1.0] - 2026-12-19
 

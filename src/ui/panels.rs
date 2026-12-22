@@ -592,7 +592,8 @@ fn typed_value(text: &str, p: &Param) -> Option<f32> {
 }
 
 /// The value bar of one parameter: drawing, drag, typed entry, double-click reset.
-/// With a `tip`, it is a plain box (no filled share) that shows the tip on hover.
+/// A `tip` is shown on hover. Every bar, the tuner's A4 box included, fills the share of its
+/// value in `teal`: on the field-coloured body that fill is what marks it as editable.
 /// Returns true when the value changed.
 fn value_bar(app: &mut App, ui: &mut egui::Ui, id: Id, c: Rect, p: &Param, tip: Option<&str>) -> bool {
     let t = theme();
@@ -665,7 +666,7 @@ fn value_bar(app: &mut App, ui: &mut egui::Ui, id: Id, c: Rect, p: &Param, tip: 
     let painter = ui.painter_at(c);
     painter.rect_filled(c, 1.0, col(t.field));
     let frac = fraction(v, p.min, p.max);
-    if frac > 0.0 && tip.is_none() {
+    if frac > 0.0 {
         let fill = Rect::from_min_max(c.min, pos2(c.left() + frac * c.width(), c.bottom()));
         painter.rect_filled(fill, 1.0, col(t.teal));
     }
@@ -1231,6 +1232,37 @@ mod tests {
         assert_eq!(devs[1].imp.params()[3].get(), 1.0);
         for _ in 0..3 {
             step(&mut app, vec![]);
+        }
+    }
+
+    /// The A4 box looks like every other value bar: the share of its value filled in `teal`,
+    /// which stands out from the field-coloured body in every built-in theme.
+    #[test]
+    fn tuner_a4_box_is_filled_like_the_other_value_bars() {
+        let f = field();
+        let (_, c) = a4_geometry(f);
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        let dev = crate::device::load(&PluginDesc::builtin(BUILTIN_TUNER, ""), 48000.0, 256).unwrap();
+        let loc = DevLoc {
+            strip: 0,
+            dev: 0,
+            chain: None,
+        };
+        let mut out = ctx.run_ui(input(vec![], 0.0), |ui| show(&mut app, ui, f, &dev, loc, None));
+        out.textures_delta.clear();
+        let share = (440.0 - 380.0) / 100.0 * c.width();
+        let filled = out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Rect(r) => {
+                // Other tests change the theme meanwhile: the colour is checked below, per theme.
+                r.rect.min == c.min && (r.rect.width() - share).abs() < 0.01 && r.fill.a() == 255
+            }
+            _ => false,
+        });
+        assert!(filled, "no filled share in the A4 box");
+        for (name, t) in crate::ui::style::PRESETS {
+            let ratio = crate::ui::style::contrast(col(t.teal), col(t.field));
+            assert!(ratio >= 1.5, "{name}: the share is {ratio:.2}:1 on the body");
         }
     }
 
