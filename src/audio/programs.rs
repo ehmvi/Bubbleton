@@ -1,5 +1,7 @@
 //! Strip devices and desktop programs. Only Linux talks to PipeWire.
 #[cfg(target_os = "linux")]
+pub mod graph;
+#[cfg(target_os = "linux")]
 mod server;
 use crate::model::{Input, Kind, Out, Strip};
 #[cfg(target_os = "linux")]
