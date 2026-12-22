@@ -481,6 +481,26 @@ mod tests {
     }
 
     #[test]
+    fn pre_emphasis_and_dc_blocker_on_a_step() {
+        for sr in [44100.0, 48000.0, 96000.0] {
+            let mut d = Leveler::new(sr);
+            let frames = (sr * 0.05) as usize;
+            let mut l = vec![0.1; frames + 2];
+            let mut r = vec![0.0; l.len()];
+            let settings = Settings { peak: 0.0, ..COMP };
+            d.process(&mut l, &mut r, settings);
+            // The first sample sees the FIR's leading coefficient. From the
+            // second sample on, the constant drive leaves just the DC decay.
+            let rho = (sr / 48000.0).powi(2) * 0.0767;
+            let a = (rho + 1.0 - (2.0 * rho + 1.0).sqrt()) / rho;
+            let pole = -2.0 * PI * 2.53;
+            let drive = 0.1 * 10.0_f64.powf(5.527 / 20.0) / (1.0 - a);
+            near(l[0], (parabola(drive) * (pole / sr).exp()) as f32, 1e-6);
+            near(l[frames + 1] / l[1], (pole * 0.05).exp() as f32, 1e-5);
+        }
+    }
+
+    #[test]
     fn dry_meter_and_linear_mix_ramp() {
         let dry = Settings {
             mix: 0.0,
