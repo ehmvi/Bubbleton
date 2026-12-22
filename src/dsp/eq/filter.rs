@@ -416,7 +416,7 @@ mod tests {
         };
         let h = f.prototype();
         for roots in [&h.poles, &h.zeros] {
-            for (group, pair) in groups(roots).iter().zip(roots.chunks_exact(2)) {
+            for (group, pair) in groups(roots).iter().zip(roots.as_chunks::<2>().0) {
                 assert_eq!(group[0].re, pair[0].re);
             }
         }
@@ -609,7 +609,6 @@ mod tests {
             hz: 1000.,
             q: 40.,
             slope: 12.,
-            ..Filter::default()
         };
         let h = f.prototype();
         let qs = 2f64.powf(2.5);
