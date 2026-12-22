@@ -87,7 +87,7 @@ pub fn exec(app: &mut App, cmd: Cmd) {
     // The browser names its strip by index: any change of the strip list may make that index
     // name another strip (a Return, the Master), so the browser closes (not in the original).
     if app.browser.is_some() && strip_ids(app) != ids_before {
-        app.browser = None;
+        super::browser::close(app);
     }
     // The inline rename names its strip by index too: when that index now names another strip
     // (after an insert, duplicate, group, ungroup, delete or move), the rename ends, so its
@@ -137,7 +137,7 @@ fn close_browser_after_dev_edit(
         _ => false,
     };
     if hit {
-        app.browser = None;
+        super::browser::close(app);
     }
 }
 
@@ -220,7 +220,7 @@ fn action(app: &mut App, a: Action, p: i32) {
             // browser; selection, current strip and device selection are kept.
             set_map_mode(app, false);
             app.show_prefs = false;
-            app.browser = None;
+            super::browser::close(app);
         }
         Action::ToggleActive => {
             if p >= 0 && (p as usize) < app.n_tracks() {
@@ -1207,7 +1207,7 @@ fn delete_chain(app: &mut App, strip: usize, rack: usize, c: usize) {
 }
 
 fn insert_dev(app: &mut App, t: BrowserTarget, mut desc: PluginDesc) {
-    app.browser = None;
+    super::browser::close(app);
     let Some(ch) = app.chans.get(t.strip) else { return };
     if desc.path == model::BUILTIN_GATE && desc.sidechain.is_none() && ch.s.kind == Kind::Track && !ch.s.is_midi() {
         desc.sidechain = Some(0);

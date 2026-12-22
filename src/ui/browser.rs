@@ -1,4 +1,4 @@
-//! Plugin browser window. Spec: `ui-devices` section 2.8.
+//! Plugin browser window. Specs: `clap-scan-browser` 2.13 and `select-edits` 2.3.
 use super::style::{col, theme};
 use super::{App, BrowserTarget, Cmd};
 use crate::builtin;
@@ -14,6 +14,9 @@ pub struct State {
     search: String,
     /// The window was shown in the previous frame (the search field takes the focus on open).
     was_open: bool,
+    /// Selection survives filtering and rescans by key. The anchor stays a display index.
+    selected: Vec<String>,
+    anchor: usize,
     /// Cached filtered rows and the inputs they were built from.
     cached_query: String,
     cached_chain: bool,
@@ -22,6 +25,53 @@ pub struct State {
     cached_hidden_racks: Vec<String>,
     cached_racks: Vec<(String, PathBuf)>,
     cached_rows: Vec<Row>,
+}
+
+impl State {
+    /// Only a plain plugin click or a rack click produces an insertion.
+    fn click(&mut self, index: usize, mods: egui::Modifiers) -> Option<Item> {
+        let row = self.cached_rows.get(index)?;
+        let Some(key) = &row.key else { return Some(row.item) };
+        let first = self.cached_rows.partition_point(|r| r.key.is_none());
+        let i = index - first;
+        if mods.shift {
+            let plugins = &self.cached_rows[first..];
+            let end = self.anchor.max(i).min(plugins.len() - 1);
+            self.selected = plugins[self.anchor.min(i)..=end]
+                .iter()
+                .filter_map(|r| r.key.clone())
+                .collect();
+        } else if mods.command || mods.ctrl {
+            toggle(&mut self.selected, key);
+            self.anchor = i;
+        } else {
+            return Some(row.item);
+        }
+        None
+    }
+}
+
+fn release_modifiers(input: &egui::InputState) -> egui::Modifiers {
+    input
+        .events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            egui::Event::PointerButton {
+                pressed: false,
+                modifiers,
+                ..
+            } => Some(*modifiers),
+            _ => None,
+        })
+        .unwrap_or(input.modifiers)
+}
+
+/// Keep the search and anchor across openings, but start with no selected plugins.
+pub(super) fn close(app: &mut App) {
+    app.browser = None;
+    app.browser_ui.was_open = false;
+    app.browser_ui.selected.clear();
 }
 
 fn plugins_sig(plugins: &[Entry]) -> (usize, usize, usize, usize) {
@@ -195,8 +245,7 @@ fn choose(app: &mut App, target: BrowserTarget, item: Item) {
             && let Some((_, path)) = app.browser_ui.cached_racks.get(i)
         {
             app.queue(Cmd::LoadRack(target.strip, path.clone()));
-            app.browser = None;
-            app.browser_ui.was_open = false;
+            close(app);
         }
     } else if let Some(d) = desc(item, &app.sess.plugins) {
         app.queue(Cmd::InsertDev(target, d));
@@ -206,7 +255,7 @@ fn choose(app: &mut App, target: BrowserTarget, item: Item) {
 /// Shows the browser while open. A click queues an insert or a rack load.
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let Some(target) = app.browser else {
-        app.browser_ui.was_open = false;
+        close(app);
         return;
     };
     let just_opened = !app.browser_ui.was_open;
@@ -282,14 +331,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     for index in range {
                         let row = &st.cached_rows[index];
                         let color = col(if row.orange { t.orange } else { t.text });
-                        let mut r = ui.selectable_label(false, egui::RichText::new(&row.text).color(color));
+                        let selected = row.key.as_ref().is_some_and(|key| st.selected.contains(key));
+                        let mut r = ui.selectable_label(selected, egui::RichText::new(&row.text).color(color));
                         if let Item::Plugin(i) = row.item
                             && let Some(e) = plugins.get(i)
                         {
                             r = r.on_hover_text(&e.path);
-                        }
-                        if r.clicked() {
-                            chosen = Some(row.item);
                         }
                         if row.item != Item::Rack {
                             r.context_menu(|ui| {
@@ -298,6 +345,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                     ui.close();
                                 }
                             });
+                        }
+                        if r.clicked() {
+                            chosen = st.click(index, ui.input(release_modifiers));
                         }
                     }
                 },
@@ -313,8 +363,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         choose(app, target, item);
     }
     if !open {
-        app.browser = None;
-        app.browser_ui.was_open = false;
+        close(app);
     }
 }
 
@@ -509,6 +558,38 @@ mod tests {
     }
 
     #[test]
+    fn ranges_use_filtered_plugin_indices_and_keep_the_ctrl_anchor() {
+        let sess = Session {
+            plugins: cat(),
+            ..Default::default()
+        };
+        let racks = vec![("Zam Rack".into(), "Zam Rack.bubbletonrack".into())];
+        let mut st = State {
+            cached_rows: rows(false, &sess, &racks, "Zam"),
+            ..Default::default()
+        };
+        let shift = egui::Modifiers::SHIFT;
+        let ctrl = egui::Modifiers::CTRL;
+        assert_eq!(st.click(0, shift), Some(Item::SavedRack(0)));
+        assert_eq!(st.click(2, shift), None);
+        assert_eq!(st.selected, ["/p/ZamComp.vst3|AB", "/p/max.so|"]);
+        assert_eq!(st.click(2, ctrl), None);
+        assert_eq!(st.selected, ["/p/ZamComp.vst3|AB"]);
+        assert_eq!(st.anchor, 1);
+        assert_eq!(st.click(1, shift | ctrl), None);
+        assert_eq!(st.selected, ["/p/ZamComp.vst3|AB", "/p/max.so|"]);
+        assert_eq!(st.click(2, shift), None);
+        assert_eq!(st.selected, ["/p/max.so|"]);
+        st.cached_rows = rows(false, &sess, &[], "wolf");
+        assert_eq!(st.click(0, egui::Modifiers::COMMAND), None);
+        assert_eq!(st.selected, ["/p/max.so|", "/p/wolf.so|"]);
+        assert_eq!(st.click(0, egui::Modifiers::NONE), Some(Item::Plugin(1)));
+        assert_eq!(st.selected.len(), 2);
+        assert_eq!(st.click(0, shift), None);
+        assert_eq!(st.selected, ["/p/wolf.so|"]);
+    }
+
+    #[test]
     fn descriptions() {
         let c = cat();
         assert_eq!(desc(Item::Rack, &c), Some(PluginDesc::rack()));
@@ -594,14 +675,29 @@ mod tests {
         let at = r.center();
         step(&mut app, vec![egui::Event::PointerMoved(at)]);
         step(&mut app, vec![press(at, true)]);
+        step(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+        );
+        assert!(app.cmds.is_empty());
+        assert_eq!(app.browser_ui.selected, ["builtin:limiter|"]);
+        let anchor = app.browser_ui.anchor;
+        assert_ne!(anchor, 0);
+        step(&mut app, vec![press(at, true)]);
         step(&mut app, vec![press(at, false)]);
         assert_eq!(
             app.cmds,
             vec![Cmd::InsertDev(target, PluginDesc::builtin(BUILTIN_LIMITER, "Limiter"))]
         );
-        // Closing: no browser target means no window and nothing queued.
-        app.browser = None;
-        app.cmds.clear();
+        super::super::ops::run(&mut app);
+        assert!(app.browser.is_none() && app.browser_ui.selected.is_empty());
+        assert_eq!(app.browser_ui.anchor, anchor);
+        assert_eq!(app.chans[1].s.plugins.len(), 1);
         step(&mut app, vec![]);
         assert!(!app.browser_ui.was_open && app.cmds.is_empty());
     }

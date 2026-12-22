@@ -843,7 +843,7 @@ impl App {
         self.rename = None;
         self.armed = None;
         // Choice: an open browser would target a strip of the old list.
-        self.browser = None;
+        super::browser::close(self);
         // The Save Rack dialog names a rack of the old list, perhaps by a strip index and id
         // the preset reuses.
         self.dialog_ui.save_rack = None;
