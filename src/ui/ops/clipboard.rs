@@ -96,7 +96,7 @@ pub(super) fn paste(app: &mut App) {
                 }
             };
             check_sources(app, &mut devices);
-            insert_devices(app, at, devices);
+            paste_devices(app, at, devices);
         }
         Contents::Strips(mut strips) => {
             let (at, parent) = if app.cur < app.n_tracks() {
@@ -179,7 +179,7 @@ pub(super) fn duplicate_selected(app: &mut App) {
     report(app, failed);
 }
 
-pub(super) fn insert_devices(app: &mut App, at: DevLoc, mut plugins: Vec<PluginDesc>) {
+fn paste_devices(app: &mut App, at: DevLoc, mut plugins: Vec<PluginDesc>) {
     let (chain, i) = split(at);
     if plugins.is_empty()
         || at.list(app).is_none_or(|list| i > list.len())
