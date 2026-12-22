@@ -2857,3 +2857,21 @@ fn undo_leaves_a_missing_plugin_missing() {
     assert!(a.missing_plugins.contains("/missing/a.clap"));
     assert_eq!(a.status, "Undone (Ctrl+Y to redo)");
 }
+
+#[test]
+fn a_drop_with_several_failures_counts_them_and_names_the_first() {
+    let bad = |name: &str| PluginDesc::builtin(&format!("builtin:{name}"), name);
+    let mut a = plugins(&["A"]);
+    let drop = vec![bad("w"), util("New"), bad("x"), bad("y"), bad("z")];
+    exec(&mut a, Cmd::DropPlugins(top(0, 1), drop));
+    assert_eq!(dev_names(&a), ["A", "New"]);
+    assert_eq!(a.status, "Could not load 4 plugins: w, x, y and 1 more");
+    let mut a = plugins(&["A"]);
+    exec(&mut a, Cmd::DropPlugins(top(0, 1), vec![bad("w"), bad("x")]));
+    assert_eq!(a.status, "Could not load 2 plugins: w, x");
+    // One failure keeps the loader's own message.
+    let mut a = plugins(&["A"]);
+    exec(&mut a, Cmd::DropPlugins(top(0, 1), vec![bad("w"), util("New")]));
+    let one = a.status.clone();
+    assert!(!one.is_empty() && !one.contains("plugins"), "{one}");
+}

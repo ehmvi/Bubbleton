@@ -132,6 +132,8 @@ What changed in each version of Bubbleton. The format follows
   above all, and the analyser spectrum is drawn dark or light enough to stand out on the graph.
 - Undo no longer looks again for plugins that could not be found, which showed the loading
   overlay on every undo in a session with a missing plugin.
+- Dropping several plugins of which more than one fails to load now says how many failed and
+  names the first ones, instead of showing only the last error.
 
 - Send letters now sit beside the knobs in the expanded mixer so the arcs stay clear of the labels.
 - A NaN or infinite sample from a plugin no longer becomes full-scale DC in the Limiter, and
