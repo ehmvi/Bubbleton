@@ -456,6 +456,25 @@ impl App {
         crate::audio::all_sources(input)
     }
 
+    /// Creation defaults apply only to fresh strips, never to a paste or restore.
+    pub(super) fn new_strip_device(&mut self, s: &mut Strip) {
+        if !self.programs().available {
+            return;
+        }
+        let text = match s.kind {
+            model::Kind::Track if !s.is_midi() => {
+                Dir::Play.select(s);
+                "an output device for other programs. Pick it as a program's output, or choose another Audio From."
+            }
+            model::Kind::Return => {
+                Dir::Rec.select(s);
+                "an input device for other programs. To hear this return in your mix instead, set its Audio To to Master."
+            }
+            _ => return,
+        };
+        self.status = format!(r#""{}" is now {text}"#, s.name);
+    }
+
     pub(super) fn identify_strip_devices(&mut self) {
         if self.programs().available && programs::ensure_wins(self.chans.iter_mut().map(|c| &mut c.s)) {
             self.dirty = true;

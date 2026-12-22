@@ -1,8 +1,10 @@
 //! Preferences window. Spec: `ui-preferences`, `audio-devices`
 //! section 2.3, `midi` sections 2.2 and 2.7.
-use super::{App, style};
+use super::{App, ops, style};
 use crate::audio;
+use crate::audio::programs::{Dir, OWN_DEVICE};
 use crate::midi;
+use crate::model::{Input, Kind, Out, Strip};
 use crate::model::{Target, Theme};
 use crate::persist;
 use crate::shell::autostart;
@@ -36,6 +38,7 @@ const FALLBACK_BLOCKS: [usize; 4] = [64, 128, 256, 512];
 pub struct State {
     /// `show_prefs` of the previous frame, to detect opening.
     was_open: bool,
+    input_at_open: String,
     /// When the device lists were last read.
     listed: Option<Instant>,
     inputs: Vec<String>,
@@ -59,13 +62,14 @@ struct After {
 /// Shows the window while `app.show_prefs` is set.
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if !app.show_prefs {
-        app.prefs_ui.was_open = false;
+        finish_input_change(app);
         return;
     }
     let now = Instant::now();
     if !app.prefs_ui.was_open {
         let st = &mut app.prefs_ui;
         st.was_open = true;
+        st.input_at_open = app.sess.audio.wasapi_in.clone();
         st.midi_ports = audio::midi_inputs();
         st.autostart = autostart::enabled();
         st.listed = None;
@@ -116,6 +120,46 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         app.restart_audio();
         app.dirty = true;
     }
+    if !open {
+        finish_input_change(app);
+    }
+}
+
+// Device edits restart audio immediately. Apply the strip change only once,
+// on closing Preferences, even if the user tried several microphones.
+fn finish_input_change(app: &mut App) {
+    if !std::mem::take(&mut app.prefs_ui.was_open)
+        || !app.programs().available
+        || app.sess.audio.wasapi_in.is_empty()
+        || app.sess.audio.wasapi_in == app.prefs_ui.input_at_open
+    {
+        return;
+    }
+    add_mic(app, app.audio.as_ref().map_or(0, |b| b.info().in_ch));
+}
+
+fn add_mic(app: &mut App, channels: usize) {
+    let external = |s: &Strip| s.kind == Kind::Track && !s.is_midi() && s.in_dev.is_empty() && s.input != Input::None;
+    if app.chans.iter().any(|c| external(&c.s) && c.s.out_dev == OWN_DEVICE) {
+        return;
+    }
+    app.begin_edits();
+    for c in &mut app.chans {
+        let s = &mut c.s;
+        if external(s) && s.name.ends_with(" Audio") && s.plugins.is_empty() && s.out == Out::Master {
+            Dir::Play.select(s);
+        }
+    }
+    let mut mic = Strip::new(Kind::Track, "Mic", 0, app.n_returns());
+    mic.input = if channels == 1 {
+        Input::Mono(0)
+    } else {
+        Input::Stereo(0)
+    };
+    Dir::Rec.select(&mut mic);
+    ops::insert_mic(app, mic);
+    app.status =
+        r#"Your microphone is on the "Mic" track. Pick "Mic" as the microphone in Discord and other programs."#.into();
 }
 
 fn contents(app: &mut App, ui: &mut egui::Ui, after: &mut After) {
@@ -521,5 +565,78 @@ mod tests {
         assert_eq!(range_text(Target::Pan(1), 0.0), "50L");
         assert_eq!(range_text(Target::Pan(1), 1.0), "50R");
         assert_eq!(range_text(Target::Pan(1), 0.6), "10R");
+    }
+
+    #[test]
+    fn new_devices_only_when_available() {
+        use crate::ui::{Action, Cmd};
+        for available in [false, true] {
+            let mut a = App::blank(crate::model::Session::default());
+            a.core.programs.view.available = available;
+            ops::exec(&mut a, Cmd::Action(Action::InsertAudio, 0));
+            let track = &a.chans[a.cur].s;
+            assert_eq!(track.in_dev == OWN_DEVICE, available);
+            if available {
+                assert_eq!(track.input, Input::Stereo(0));
+                assert_eq!(
+                    a.status,
+                    r#""3 Audio" is now an output device for other programs. Pick it as a program's output, or choose another Audio From."#
+                );
+            }
+            ops::exec(&mut a, Cmd::Action(Action::InsertMidi, 0));
+            assert!(a.chans[a.cur].s.in_dev.is_empty());
+            ops::exec(&mut a, Cmd::Action(Action::InsertReturn, 0));
+            let ret = &a.chans[a.cur].s;
+            assert_eq!(ret.out_dev == OWN_DEVICE, available);
+            if available {
+                assert_eq!(ret.out, Out::Ext(Input::Stereo(0)));
+                assert_eq!(
+                    a.status,
+                    r#""Return" is now an input device for other programs. To hear this return in your mix instead, set its Audio To to Master."#
+                );
+            } else {
+                assert_eq!(ret.out, Out::Master);
+            }
+            assert!(a.chans[0].s.in_dev.is_empty());
+        }
+    }
+
+    #[test]
+    fn microphone_only_on_changed_input_and_only_once() {
+        let mut a = App::blank(crate::model::Session::default());
+        a.chans[1].s.name = "Guitar".into();
+        for (available, before, after) in [
+            (false, "", "Mic"),
+            (true, "Mic", "Mic"),
+            (true, "Mic", ""),
+            (true, "", "Mic"),
+            (true, "Mic", "New"),
+        ] {
+            a.prefs_ui.was_open = true;
+            a.prefs_ui.input_at_open = before.into();
+            a.sess.audio.wasapi_in = after.into();
+            a.core.programs.view.available = available;
+            finish_input_change(&mut a);
+            if !(available && !after.is_empty() && after != before) {
+                assert_eq!(a.chans.len(), 5);
+            }
+        }
+        assert_eq!(a.chans.len(), 6);
+        let s = &a.chans[0].s;
+        assert_eq!(
+            (s.name.as_str(), s.id, s.color, s.input, s.out_dev.as_str()),
+            ("Mic", 6, 0, Input::Stereo(0), OWN_DEVICE)
+        );
+        assert_eq!(s.sends, [-70., -70.]);
+        assert_eq!(a.sel, [0]);
+        assert_eq!(a.chans[1].s.in_dev, OWN_DEVICE);
+        assert!(a.chans[2].s.in_dev.is_empty());
+        assert_eq!(
+            a.status,
+            r#"Your microphone is on the "Mic" track. Pick "Mic" as the microphone in Discord and other programs."#
+        );
+        let mut b = App::blank(crate::model::Session::default());
+        add_mic(&mut b, 1);
+        assert_eq!(b.chans[0].s.input, Input::Mono(0));
     }
 }

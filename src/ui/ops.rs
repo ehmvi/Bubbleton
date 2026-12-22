@@ -109,6 +109,10 @@ pub fn exec(app: &mut App, cmd: Cmd) {
         }
         Cmd::LoadPreset(name) => app.load_preset(&name),
     }
+    repair_strip_refs(app, ids_before);
+}
+
+fn repair_strip_refs(app: &mut App, ids_before: Vec<u32>) {
     // The browser names its strip by index: any change of the strip list may make that index
     // name another strip (a Return, the Master), so the browser closes (not in the original).
     if app.browser.is_some() && strip_ids(app) != ids_before {
@@ -474,11 +478,25 @@ fn insert_strip(app: &mut App, kind: Kind, midi: bool) {
         }
     }
     s.id = id;
+    app.new_strip_device(&mut s);
     app.chans.insert(pos, Channel::new(s));
     app.sel = vec![pos];
     app.cur = pos;
     app.devsel = None;
     app.touch_structure();
+}
+
+/// Insert the microphone before the existing strips, preserving index-based dialogs.
+pub(super) fn insert_mic(app: &mut App, mut mic: Strip) {
+    let Some(&id) = fresh_ids(app, 1).first() else { return };
+    let before = strip_ids(app);
+    mic.id = id;
+    app.chans.insert(0, Channel::new(mic));
+    app.sel = vec![0];
+    app.cur = 0;
+    app.devsel = None;
+    app.touch_structure();
+    repair_strip_refs(app, before);
 }
 
 /// Gives every track and group exactly one send level per Return, before an edit of the
