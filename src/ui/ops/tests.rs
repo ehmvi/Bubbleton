@@ -2837,3 +2837,23 @@ fn clipboard_and_undo_carry_vst2_vst3_and_clap_state_alike() {
         assert_eq!(app.chans[0].s.plugins[0].state, "09", "{kind:?}: the state at Delete");
     }
 }
+
+#[test]
+fn undo_leaves_a_missing_plugin_missing() {
+    let mut a = abc();
+    a.chans[0].s.plugins = vec![PluginDesc::builtin("/missing/a.clap", "a")];
+    a.chans[0].live = vec![Live::Missing("not found".into())];
+    a.missing_plugins.insert("/missing/a.clap".into());
+    a.touch_structure();
+    a.checkpoint();
+    let vol = a.chans[0].s.vol;
+    a.chans[0].s.vol = vol - 3.;
+    a.touch();
+    a.checkpoint();
+    act(&mut a, Action::Undo);
+    assert_eq!(a.chans[0].s.vol, vol);
+    // Undoing a fader move must not look for the plugin again, behind the overlay.
+    assert!(!a.loading);
+    assert!(a.missing_plugins.contains("/missing/a.clap"));
+    assert_eq!(a.status, "Undone (Ctrl+Y to redo)");
+}

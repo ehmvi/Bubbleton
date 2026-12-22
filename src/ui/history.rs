@@ -371,7 +371,8 @@ impl Entry {
             })
             .collect();
         app.dev_ui.selection = Default::default();
-        app.missing_plugins.clear();
+        // `missing_plugins` stays: a plugin that failed to load is not looked for again on
+        // every undo. Loading a session or preset, or inserting it again, retries it.
         ops::fix_refs(app);
         // A selected device inside a rack stays in sight.
         if let Some(d) = app.devsel
