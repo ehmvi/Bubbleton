@@ -1,9 +1,10 @@
 //! One mixer strip of any kind, and the MIDI Map Mode overlay.
 //! Spec: `ui-strip`, `midi` section 2.6.
-use super::style::{col, col_a, mono, theme};
+use super::style::{col, col_a, elide, mono, theme};
+use super::topbar::menu_item;
 use super::widgets::{self, BoxOut, TEXT_PT};
 use super::{Action, App, Cmd, ops};
-use crate::audio;
+use crate::audio::programs::{self, Dir, OWN_DEVICE};
 use crate::dsp::gain::{FADER_UNITY, fader_db, fader_pos};
 use crate::model::{DB_OFF, Input, Kind, Out, PALETTE, Strip, Target};
 use eframe::egui;
@@ -404,6 +405,9 @@ pub fn main_channels(running: Option<(usize, usize)>, is_input: bool) -> usize {
 
 /// Channel count of a device for a channel popup. `dev == ""` is the main device.
 fn dev_channels(app: &App, dev: &str, is_input: bool) -> usize {
+    if dev == OWN_DEVICE {
+        return 2;
+    }
     if dev.is_empty() {
         let running = app.audio.as_ref().map(|b| {
             let i = b.info();
@@ -411,7 +415,7 @@ fn dev_channels(app: &App, dev: &str, is_input: bool) -> usize {
         });
         return main_channels(running, is_input);
     }
-    audio::all_sources(is_input)
+    app.strip_sources(is_input)
         .into_iter()
         .find(|d| d.name == dev)
         .map_or(0, |d| d.channels)
@@ -439,6 +443,8 @@ fn item(ui: &mut egui::Ui, selected: bool, text: &str) -> bool {
 
 /// A choice made in one of the routing popups.
 enum Route {
+    Own(Dir),
+    Program(Dir, String),
     In(Input, String),
     Ch(Input),
     Midi(u8),
@@ -506,7 +512,7 @@ pub(super) fn show_in_band(app: &mut App, ui: &mut egui::Ui, i: usize, rect: Rec
     painter.rect_filled(rect, 0.0, col(if selected { t.strip_sel } else { t.strip_bg }));
 
     draw_header(app, ui, i, &g, hc);
-    draw_routing(app, ui, i, &g, edit);
+    draw_routing(app, ui, i, &g, edit, App::strip_sources);
 
     // Lines and send band.
     painter.hline(g.x0..=g.x1, g.line1 + 0.5, Stroke::new(1.0, col(t.win_bg)));
@@ -677,17 +683,35 @@ fn pan_edit(pan: f32, o: &BoxOut) -> Option<f32> {
     (o.drag != 0.0).then(|| from_pos((pan + 1.0) / 2.0 + o.drag))
 }
 
+/// Room for the name in a strip header: from its left inset (after a group's fold arrow) to
+/// the same inset on the right.
+fn header_name_width(g: &Geo, kind: Kind) -> f32 {
+    let left = if kind == Kind::Group { 15.0 } else { 3.0 };
+    (g.header.width() - left - 3.0).max(0.0)
+}
+
 fn draw_header(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, hc: [u8; 3]) {
     let (sid, kind) = (app.chans[i].s.id, app.chans[i].s.kind);
     let clip = ui.clip_rect();
     let hp = ui.painter().with_clip_rect(clip.intersect(g.header));
     hp.rect_filled(g.header, 0.0, col(hc));
     let resp = ui.interact(g.header, Id::unique(("strip", sid, "hdr")), Sense::click_and_drag());
+    if super::browser::drag_pointer(ui, g.header).is_some() {
+        hp.rect_stroke(g.header, 0.0, Stroke::new(2.0, col(theme().orange)), StrokeKind::Inside);
+        let to = super::DevLoc {
+            strip: i,
+            dev: app.chans[i].s.plugins.len(),
+            chain: None,
+        };
+        super::browser::drop_at(app, ui, to);
+    }
     let name = match kind {
         Kind::Return => format!("{} {}", return_letter(app, i), app.chans[i].s.name),
         _ => app.chans[i].s.name.clone(),
     };
     let name_x = if kind == Kind::Group { g.x0 + 15.0 } else { g.x0 + 3.0 };
+    // A name longer than the header ends with an ellipsis; the full name shows while renaming.
+    let name = elide(ui, &name, mono(11.0), header_name_width(g, kind));
     let renaming = matches!(app.rename, Some((r, _)) if r == i);
     if renaming {
         rename_field(app, ui, i, g);
@@ -799,21 +823,29 @@ fn context_menu(app: &mut App, resp: &egui::Response, i: usize, kind: Kind) {
     let mut rename = false;
     egui::Popup::context_menu(resp).show(|ui| {
         let tracklike = matches!(kind, Kind::Track | Kind::Group);
-        if ui.button("Rename                Ctrl+R").clicked() {
+        if ui.add(menu_item("Rename\tCtrl+R")).clicked() {
             rename = true;
         }
         if tracklike {
-            if ui.button("Duplicate             Ctrl+D").clicked() {
+            if ui.add(menu_item("Copy\tCtrl+C")).clicked() {
+                pick = Some(Cmd::Action(Action::Copy, 0));
+                ui.close();
+            }
+            if ui.add(menu_item("Paste\tCtrl+V")).clicked() {
+                pick = Some(Cmd::Action(Action::Paste, 0));
+                ui.close();
+            }
+            if ui.add(menu_item("Duplicate\tCtrl+D")).clicked() {
                 pick = Some(Cmd::Action(Action::Duplicate, 0));
             }
-            if ui.button("Group Tracks          Ctrl+G").clicked() {
+            if ui.add(menu_item("Group Tracks\tCtrl+G")).clicked() {
                 pick = Some(Cmd::Action(Action::Group, 0));
             }
-            if kind == Kind::Group && ui.button("Ungroup Tracks  Ctrl+Shift+G").clicked() {
+            if kind == Kind::Group && ui.add(menu_item("Ungroup Tracks\tCtrl+Shift+G")).clicked() {
                 pick = Some(Cmd::UngroupStrip(i));
             }
         }
-        if kind != Kind::Master && ui.button("Delete                Del").clicked() {
+        if kind != Kind::Master && ui.add(menu_item("Delete\tDel")).clicked() {
             pick = Some(Cmd::DeleteStrip(i));
         }
         ui.separator();
@@ -822,13 +854,13 @@ fn context_menu(app: &mut App, resp: &egui::Response, i: usize, kind: Kind) {
             ui.close();
         }
         ui.separator();
-        if ui.button("Insert Audio Track    Ctrl+T").clicked() {
+        if ui.add(menu_item("Insert Audio Track\tCtrl+T")).clicked() {
             pick = Some(Cmd::Action(Action::InsertAudio, 0));
         }
-        if ui.button("Insert MIDI Track     Ctrl+Shift+T").clicked() {
+        if ui.add(menu_item("Insert MIDI Track\tCtrl+Shift+T")).clicked() {
             pick = Some(Cmd::Action(Action::InsertMidi, 0));
         }
-        if ui.button("Insert Return Track   Ctrl+Alt+T").clicked() {
+        if ui.add(menu_item("Insert Return Track\tCtrl+Alt+T")).clicked() {
             pick = Some(Cmd::Action(Action::InsertReturn, 0));
         }
     });
@@ -869,7 +901,101 @@ fn swatches(ui: &mut egui::Ui) -> Option<usize> {
     hit
 }
 
-fn draw_routing(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, edit: bool) {
+/// Render the part of either menu supplied by the program worker. A saved
+/// route remains intact when unsupported, with no action offered for it.
+fn program_section(app: &App, ui: &mut egui::Ui, i: usize, dir: Dir) -> Option<Route> {
+    let view = app.programs();
+    if !view.supports(dir) {
+        return None;
+    }
+    let s = &app.chans[i].s;
+    let name = programs::device_names(app.chans.iter().map(|c| &c.s), Some((s.id, dir)))
+        .into_iter()
+        .find(|d| d.win == s.win && d.dir == dir)?
+        .name;
+    let (label, tip, title, hover) = match dir {
+        Dir::Play => (
+            format!(r#"Output device "{name}""#),
+            format!(
+                r#"Programs can play into this track: pick "{name}" as their output, in the program or in the system sound settings."#
+            ),
+            "PROGRAMS TO HEAR HERE",
+            "Plays this program into the track. Click again to put it back on your default output.",
+        ),
+        Dir::Rec => (
+            format!(r#"Input device "{name}""#),
+            format!(r#"Programs can record this: pick "{name}" as their microphone or input."#),
+            "PROGRAMS THAT RECORD THIS",
+            "Makes this the program's microphone. Click again to put it back on your default microphone.",
+        ),
+    };
+    let mut route = None;
+    if ui
+        .selectable_label(dir.active(s), egui::RichText::new(label).font(mono(TEXT_PT)))
+        .on_hover_text(tip)
+        .clicked()
+    {
+        route = Some(Route::Own(dir));
+    }
+    let mut rows = view.rows.iter().filter(|row| row.dir == dir).peekable();
+    if rows.peek().is_some() {
+        ui.separator();
+        heading(ui, title);
+    }
+    for row in rows {
+        if ui
+            .selectable_label(
+                row.on.contains(&s.win),
+                egui::RichText::new(&row.name).font(mono(TEXT_PT)),
+            )
+            .on_hover_text(hover)
+            .clicked()
+        {
+            route = Some(Route::Program(dir, row.key.clone()));
+        }
+    }
+    route
+}
+
+impl App {
+    /// A program toggle edits the session only if its device first has to be enabled.
+    pub fn toggle_program(&mut self, i: usize, dir: Dir, key: &str) {
+        let Some(row) = self
+            .programs()
+            .rows
+            .iter()
+            .find(|r| r.key == key && r.dir == dir)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(ch) = self.chans.get(i) else { return };
+        let s = &ch.s;
+        if !self.programs().supports(dir)
+            || s.kind == Kind::Master
+            || (dir == Dir::Play && (s.kind != Kind::Track || s.is_midi()))
+        {
+            return;
+        }
+        if !dir.active(s) && !row.on.contains(&s.win) {
+            self.begin_edits();
+            dir.select(&mut self.chans[i].s);
+            self.identify_strip_devices();
+            self.touch_structure();
+        }
+        let s = &self.chans[i].s;
+        self.core.programs.toggle(&row, s.win, &s.name);
+    }
+}
+
+fn draw_routing(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    i: usize,
+    g: &Geo,
+    edit: bool,
+    sources: fn(&App, bool) -> Vec<crate::audio::Dev>,
+) {
     let t = theme();
     let s = &app.chans[i].s;
     let (sid, kind) = (s.id, s.kind);
@@ -918,7 +1044,7 @@ fn draw_routing(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, edit: bool)
         } else {
             let (input, in_dev) = (s.input, s.in_dev.clone());
             let label = if !in_dev.is_empty() {
-                in_dev.clone()
+                app.programs().collapsed(s, Dir::Play)
             } else if input == Input::None {
                 "No Input".to_string()
             } else {
@@ -933,9 +1059,10 @@ fn draw_routing(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, edit: bool)
                 if item(ui, in_dev.is_empty() && input == Input::None, "No Input") {
                     route = Some(Route::In(Input::None, String::new()));
                 }
+                route = program_section(app, ui, i, Dir::Play).or(route.take());
                 ui.separator();
                 heading(ui, "DEVICES");
-                for d in audio::all_sources(true) {
+                for d in sources(app, true) {
                     if item(ui, d.name == in_dev, &d.name) {
                         route = Some(Route::In(keep, d.name.clone()));
                     }
@@ -969,7 +1096,7 @@ fn draw_routing(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, edit: bool)
         let label = match out {
             Out::Master => master_label.to_string(),
             Out::SendsOnly => "Sends Only".to_string(),
-            Out::Ext(_) if !out_dev.is_empty() => out_dev.clone(),
+            Out::Ext(_) if !out_dev.is_empty() => app.programs().collapsed(s, Dir::Rec),
             Out::Ext(_) => "Ext. Out".to_string(),
         };
         let r1 = widgets::combo_frame(ui, id("out1"), g.out1, &label, edit);
@@ -979,15 +1106,16 @@ fn draw_routing(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, edit: bool)
             if item(ui, out == Out::Master, master_label) {
                 route = Some(Route::Out(Out::Master, String::new()));
             }
-            if kind != Kind::Return && item(ui, out == Out::SendsOnly, "Sends Only") {
+            if kind == Kind::Track && item(ui, out == Out::SendsOnly, "Sends Only") {
                 route = Some(Route::Out(Out::SendsOnly, String::new()));
             }
             if item(ui, pair.is_some() && out_dev.is_empty(), "Ext. Out") {
                 route = Some(Route::Out(ext, String::new()));
             }
+            route = program_section(app, ui, i, Dir::Rec).or(route.take());
             ui.separator();
             heading(ui, "DEVICES");
-            for d in audio::all_sources(false) {
+            for d in sources(app, false) {
                 if item(ui, d.name == out_dev, &d.name) {
                     route = Some(Route::Out(ext, d.name.clone()));
                 }
@@ -1011,6 +1139,11 @@ fn draw_routing(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, edit: bool)
     if let Some(rt) = route {
         let s = &mut app.chans[i].s;
         match rt {
+            Route::Program(dir, key) => {
+                app.toggle_program(i, dir, &key);
+                return;
+            }
+            Route::Own(dir) => dir.select(s),
             Route::In(c, d) => {
                 s.input = c;
                 s.in_dev = d;
@@ -1584,5 +1717,200 @@ mod tests {
         assert_eq!(header_colour(&app, 1), PALETTE[9]);
         assert_eq!(header_colour(&app, 2), PALETTE[8]);
         assert_eq!(return_letter(&app, 4), 'B');
+    }
+
+    fn program_row(dir: Dir, name: &str, on: Vec<u64>) -> programs::Row {
+        programs::Row {
+            key: name.into(),
+            name: name.into(),
+            dir,
+            on,
+        }
+    }
+
+    #[test]
+    fn program_labels_and_undo() {
+        let mut a = App::blank(crate::model::Session::default());
+        let view = &mut a.core.programs.view;
+        view.available = true;
+        view.rows = vec![
+            program_row(Dir::Play, "Browser", vec![]),
+            program_row(Dir::Play, "Game", vec![]),
+            program_row(Dir::Rec, "Voice", vec![]),
+        ];
+        a.toggle_program(0, Dir::Play, "Browser");
+        a.finish_edits(false);
+        let win = a.chans[0].s.win;
+        assert_ne!(win, 0);
+        assert_eq!(a.programs().collapsed(&a.chans[0].s, Dir::Play), "Programs");
+        for r in &mut a.core.programs.view.rows {
+            r.on.push(win);
+        }
+        assert_eq!(a.programs().collapsed(&a.chans[0].s, Dir::Play), "Browser, Game");
+        a.toggle_program(0, Dir::Play, "Browser");
+        a.finish_edits(false);
+        a.undo_redo(false);
+        assert_eq!(a.chans[0].s.in_dev, "");
+        a.undo_redo(true);
+        assert_eq!(a.chans[0].s.win, win);
+        a.toggle_program(2, Dir::Rec, "Voice");
+        assert_eq!(a.chans[2].s.out, Out::Ext(Input::Stereo(0)));
+        assert_eq!(a.chans[2].s.out_dev, OWN_DEVICE);
+        assert_eq!(dev_channels(&a, OWN_DEVICE, false), 2);
+    }
+
+    #[test]
+    fn copied_devices_get_distinct_stable_ids() {
+        for action in [Action::Duplicate, Action::Paste] {
+            let mut a = App::blank(crate::model::Session::default());
+            a.core.programs.view.available = true;
+            Dir::Play.select(&mut a.chans[0].s);
+            a.chans[0].s.win = 12;
+            ops::exec(&mut a, Cmd::Select(0));
+            ops::exec(&mut a, Cmd::Action(Action::Copy, 0));
+            ops::exec(&mut a, Cmd::Action(action, 0));
+            assert_eq!(a.chans[1].s.win, 0);
+            a.finish_edits(false);
+            let id = a.chans[1].s.win;
+            assert!(Dir::Play.active(&a.chans[1].s));
+            assert_ne!(id, 0);
+            assert_ne!(id, 12);
+            a.undo_redo(false);
+            assert_eq!(a.chans[0].s.win, 12);
+            a.undo_redo(true);
+            assert_eq!(a.chans[1].s.win, id);
+        }
+    }
+
+    #[test]
+    fn headless_program_popups() {
+        for dir in [Dir::Play, Dir::Rec] {
+            for (available, saved, streams, paused) in [
+                (false, false, false, false),
+                (false, true, false, false),
+                (true, false, false, false),
+                (true, true, false, false),
+                (true, true, true, false),
+                (true, false, true, false),
+                (true, true, false, true),
+            ] {
+                let mut a = App::blank(crate::model::Session::default());
+                if saved {
+                    dir.select(&mut a.chans[0].s);
+                    a.chans[0].s.win = 5;
+                }
+                let view = &mut a.core.programs.view;
+                view.available = available;
+                if paused {
+                    view.blocked.push(dir);
+                }
+                if streams {
+                    view.rows = vec![
+                        program_row(Dir::Play, "Player", vec![5]),
+                        program_row(Dir::Rec, "Recorder", vec![5]),
+                    ];
+                }
+                let ctx = egui::Context::default();
+                let g = default_geo();
+                let pos = if dir == Dir::Play {
+                    g.in1.center()
+                } else {
+                    g.out1.center()
+                };
+                let button = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let mut texts = vec![];
+                for events in [
+                    vec![],
+                    vec![egui::Event::PointerMoved(pos)],
+                    vec![button(true)],
+                    vec![button(false)],
+                    vec![],
+                    vec![],
+                ] {
+                    let mut output = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 720.))),
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| {
+                            draw_routing(&mut a, ui, 0, &g, true, |_, _| {
+                                vec![crate::audio::Dev {
+                                    name: "Hardware".into(),
+                                    channels: 2,
+                                }]
+                            });
+                        },
+                    );
+                    output.textures_delta.clear();
+                    texts = output
+                        .shapes
+                        .into_iter()
+                        .filter_map(|s| match s.shape {
+                            Shape::Text(t) => Some(t.galley.text().to_string()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                }
+                let (device, title, program, other) = if dir == Dir::Play {
+                    (
+                        r#"Output device "1 Audio""#,
+                        "PROGRAMS TO HEAR HERE",
+                        "Player",
+                        "Recorder",
+                    )
+                } else {
+                    (
+                        r#"Input device "1 Audio""#,
+                        "PROGRAMS THAT RECORD THIS",
+                        "Recorder",
+                        "Player",
+                    )
+                };
+                let has = |s: &str| texts.iter().any(|t| t == s);
+                assert!(has("DEVICES") && has("Hardware"), "{texts:?}");
+                assert_eq!(has(device), available && !paused, "{texts:?}");
+                assert_eq!(has(title), streams);
+                assert_eq!(has(program), streams);
+                assert!(!has(other) && !has(OWN_DEVICE));
+                if streams {
+                    let index = |s: &str| texts.iter().rposition(|t| t == s).unwrap();
+                    assert!(
+                        index(device) < index(title)
+                            && index(title) < index(program)
+                            && index(program) < index("DEVICES")
+                    );
+                }
+            }
+        }
+    }
+    /// A long name is cut to the header with an ellipsis, a short one is drawn whole, and a
+    /// group leaves room for its fold arrow.
+    #[test]
+    fn header_names_fit_the_strip() {
+        let ctx = egui::Context::default();
+        let g = default_geo();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let width = |s: &str| {
+                ui.painter()
+                    .layout_no_wrap(s.into(), mono(11.0), Color32::WHITE)
+                    .size()
+                    .x
+            };
+            for kind in [Kind::Track, Kind::Group, Kind::Return] {
+                let room = header_name_width(&g, kind);
+                let long = elide(ui, "Talkback Microphone", mono(11.0), room);
+                assert!(long.ends_with('…') && width(&long) <= room, "{long:?} in {room}");
+                assert!("Talkback Microphone".starts_with(long.trim_end_matches('…')));
+                assert_eq!(elide(ui, "Keys", mono(11.0), room), "Keys");
+            }
+            assert!(header_name_width(&g, Kind::Group) < header_name_width(&g, Kind::Track));
+        });
+        output.textures_delta.clear();
     }
 }

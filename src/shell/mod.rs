@@ -38,8 +38,18 @@ static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
 /// Repaint interval while the window is shown (spec: 33 ms, about 30 fps).
 const FRAME: Duration = Duration::from_millis(33);
-/// Longest wait between two ticks while hidden; also bounds how late a signal is noticed.
-const HIDDEN_TICK: Duration = Duration::from_millis(50);
+/// Pointer motion and animated panels can request repaints faster than the idle timer.
+const MIN_FRAME: Duration = Duration::from_micros(16_600);
+
+fn tick_interval(hidden: bool, loading: bool) -> Duration {
+    if loading {
+        Duration::from_millis(50)
+    } else if hidden {
+        Duration::from_secs(1)
+    } else {
+        FRAME
+    }
+}
 
 pub fn request_quit() {
     QUIT.store(true, Ordering::SeqCst);
@@ -94,6 +104,10 @@ pub trait Hosted {
     fn frame(&mut self, ui: &mut egui::Ui);
     /// Regular work while no frame is drawn (window hidden, or eframe running logic only).
     fn tick(&mut self);
+    /// Keep polling the loader even when the window is hidden.
+    fn loading(&self) -> bool {
+        false
+    }
     /// Final cleanup, also called from the native Quit action on macOS.
     fn shutdown(&mut self) {}
 }
@@ -112,6 +126,9 @@ impl Hosted for Mixer {
     }
     fn tick(&mut self) {
         self.app.tick();
+    }
+    fn loading(&self) -> bool {
+        self.app.loading
     }
     fn shutdown(&mut self) {
         // The native exit hook and the outer panic guard may both run.
@@ -273,7 +290,7 @@ impl<S: Hosted> eframe::App for Window<S> {
         if !self.quitting && !self.hidden && self.last_frame.elapsed() > 4 * FRAME {
             self.state.borrow_mut().tick();
         }
-        ctx.request_repaint_after(FRAME);
+        ctx.request_repaint_after(tick_interval(self.hidden, self.state.borrow().loading()));
     }
 
     #[cfg(target_os = "macos")]
@@ -287,6 +304,9 @@ impl<S: Hosted> eframe::App for Window<S> {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.quitting || self.hidden {
             return;
+        }
+        if let Some(wait) = MIN_FRAME.checked_sub(self.last_frame.elapsed()) {
+            std::thread::sleep(wait);
         }
         self.last_frame = Instant::now();
         self.state.borrow_mut().frame(ui);
@@ -355,14 +375,14 @@ pub fn run_loop<S: Hosted + 'static>(state: Rc<RefCell<S>>, cfg: LoopCfg) -> Res
                 break;
             }
             state.borrow_mut().tick();
-            wait_wake(HIDDEN_TICK);
+            wait_wake(tick_interval(true, state.borrow().loading()));
         }
     }
     Ok(())
 }
 
 extern "C" fn on_signal(_sig: libc::c_int) {
-    // Only an atomic store: async-signal-safe. The loops notice QUIT within 50 ms.
+    // Only an atomic store: async-signal-safe. The hidden loop checks at least once per second.
     QUIT.store(true, Ordering::SeqCst);
 }
 
@@ -493,6 +513,16 @@ mod tests {
             [Ending::Quit, Ending::NoWindow, Ending::Panic].map(exit_code),
             [0, 1, 101]
         );
+    }
+
+    #[test]
+    fn frame_cap_and_idle_intervals() {
+        assert_eq!(MIN_FRAME, Duration::from_nanos(16_600_000));
+        assert_eq!(tick_interval(false, false), Duration::from_millis(33));
+        assert_eq!(tick_interval(true, false), Duration::from_secs(1));
+        for hidden in [false, true] {
+            assert_eq!(tick_interval(hidden, true), Duration::from_millis(50));
+        }
     }
 
     #[test]

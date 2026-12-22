@@ -1,7 +1,7 @@
 //! One UI frame: order of the parts, keyboard shortcuts, dropped files, loading overlay,
 //! status bar. Spec: `ui-main` sections 2.1 to 2.3, 2.6 and 2.9.
 use super::style::{col, theme};
-use super::{Action, App, Cmd, browser, devices, dialogs, mixer, ops, prefs, strip, topbar};
+use super::{Action, App, Cmd, browser, devices, dialogs, mixer, ops, perfmon, prefs, strip, topbar};
 use eframe::egui;
 use egui::{Color32, Key, Modifiers};
 
@@ -39,7 +39,10 @@ const N: Modifiers = Modifiers::NONE;
 
 /// The global shortcuts, tested in this order (ui-main 2.2). Specific patterns come before
 /// the patterns they contain, since egui ignores extra Shift and Alt.
-pub const SHORTCUTS: [(Modifiers, Key, Action, i32); 28] = [
+pub const SHORTCUTS: [(Modifiers, Key, Action, i32); 31] = [
+    (CS, Key::Z, Action::Redo, 0),
+    (C, Key::Z, Action::Undo, 0),
+    (C, Key::Y, Action::Redo, 0),
     (CS, Key::S, Action::SavePresetAs, 0),
     (C, Key::S, Action::SavePreset, 0),
     (CA, Key::T, Action::InsertReturn, 0),
@@ -80,6 +83,11 @@ pub fn decay(new_peak: f32, shown: f32, k: f32) -> f32 {
     new_peak.max(shown * k)
 }
 
+/// Version label at the right end of the status bar: "v" and Bubbleton's version.
+pub fn version_text() -> String {
+    format!("v{}", crate::model::VERSION)
+}
+
 /// Status bar text: the status message, or in Map Mode the help text in front of it.
 pub fn status_text(map_mode: bool, midi_open: bool, status: &str) -> String {
     if !map_mode {
@@ -92,7 +100,8 @@ pub fn status_text(map_mode: bool, midi_open: bool, status: &str) -> String {
 /// Draws one frame into the root `ui` of the window. Called by the eframe wrapper in `shell`.
 pub fn frame(app: &mut App, ui: &mut egui::Ui) {
     app.map_ctrls.clear();
-    app.tick();
+    app.begin_edits();
+    app.tick_before_ui();
 
     let k = decay_factor(ui.input(|i| i.unstable_dt));
     for ch in &mut app.chans {
@@ -129,38 +138,54 @@ pub fn frame(app: &mut App, ui: &mut egui::Ui) {
     prefs::show(app, ui);
     browser::show(app, ui);
     dialogs::show(app, ui);
+    perfmon::show(app, ui);
     strip::map_overlay(app, ui);
     ops::run(app);
+    super::leveler::windows(app, ui.ctx());
+    super::eq::windows(app, ui.ctx());
+    if let Some(label) = app.core.clipboard.label.take() {
+        ui.ctx().copy_text(label);
+    }
     app.flush_engine();
+    // One gesture is one undo entry: nothing is committed while a button is held, in this
+    // window or in an editor window, nor in the frame of its release.
+    let main = ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
+    let editors = super::device_windows::take_pointer_busy();
+    if super::device_windows::take_wheel_turned() | super::device_windows::wheel_in(ui) {
+        app.core.history.wheel_change = Some(std::time::Instant::now());
+        // Commit the burst once it is over even when nothing else redraws.
+        ui.ctx().request_repaint_after(super::history::WHEEL_QUIET);
+    }
+    app.finish_edits(main || editors);
     super::style::draw_scanlines(ui.ctx());
 }
 
+/// One dropped file (main-window-misc 2.2), by its lower-cased name: a theme (`.json`, `.ask`),
+/// a rack, a WAV (a Bubbleton addition: an IR Loader with that file), or else a plugin, which the
+/// loader recognises as CLAP, VST3 or VST2. Each file sets the status, so after a drop of
+/// several files the last one's text stays.
 pub(super) fn dropped_file(app: &mut App, ctx: &egui::Context, path: &std::path::Path) {
     use crate::model::{self, PluginDesc};
     let p = path.to_string_lossy().to_lowercase();
-    if p.ends_with(".json") {
+    if (p.len() > 4 && p.ends_with(".json")) || p.ends_with(".ask") {
         match crate::persist::import_theme_file(path) {
             Ok((stem, theme)) => {
                 app.status = super::style::apply_theme(ctx, &stem, theme);
                 app.sess.theme = stem;
                 app.dirty = true;
             }
-            Err(_) => app.status = "Not a valid theme file".into(),
+            Err(e) => app.status = e,
         }
     } else if p.ends_with(".bubbletonrack") {
         app.load_rack(app.cur, path);
     } else {
         let desc = if p.ends_with(".wav") {
-            use crate::device::Processor;
             let mut desc = PluginDesc::builtin(model::BUILTIN_IRLOADER, "IR Loader");
-            let mut state = crate::builtin::irloader::IrLoader::new().state();
-            state.extend_from_slice(path.to_string_lossy().as_bytes());
-            desc.state = model::hex_encode(&state);
+            desc.state = model::hex_encode(&crate::builtin::irloader::IrLoader::picked_state(path));
             desc
-        } else if p.ends_with(".vst3") || p.ends_with(".so") || p.ends_with(".vst") {
-            PluginDesc::builtin(&path.to_string_lossy(), "")
         } else {
-            return;
+            // A file that is not a plugin fails to load and reports "Could not load {path}".
+            PluginDesc::builtin(&path.to_string_lossy(), "")
         };
         let target = super::BrowserTarget {
             strip: app.cur,
@@ -186,7 +211,7 @@ fn loading_overlay(ui: &mut egui::Ui) {
     );
 }
 
-/// Tests the shortcut table, only while no widget has keyboard focus. Every match is consumed
+/// Tests the shortcut table, only while no widget has keyboard focus. The first match is consumed
 /// and queued, in table order. While a menu or combo popup is open, Escape is left to egui so it
 /// closes the popup (observed on the original, runtime-ui 2.4) and does not run action 16.
 /// Likewise while a save dialog is open: egui drops the focus of its name field on
@@ -196,11 +221,11 @@ fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     let popup = egui::Popup::is_any_open(ui.ctx()) || app.dialog_ui.save.is_some() || app.dialog_ui.save_rack.is_some();
-    let hits: Vec<(Action, i32)> = ui.input_mut(|i| {
+    let hit = ui.input_mut(|i| {
         SHORTCUTS
             .iter()
             .filter(|(_, key, _, _)| !(popup && *key == Key::Escape))
-            .filter(|(m, key, _, _)| {
+            .find(|(m, key, _, _)| {
                 // Also accept Command on Mac. Leave Cmd+M to the system for Minimize.
                 i.consume_key(*m, *key)
                     || (cfg!(target_os = "macos")
@@ -216,11 +241,23 @@ fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
                         ))
             })
             .map(|&(_, _, a, p)| (a, p))
-            .collect()
     });
-    for (a, p) in hits {
+    if let Some((a, p)) = hit {
         app.queue(Cmd::Action(a, p));
     }
+    // egui turns Ctrl+C/X/V into these events, never into key presses. The pasted text is
+    // not read: the clipboard is internal, the system clipboard only carries its label. A
+    // copied image arrives as `PasteImage` and still means Paste.
+    ui.input(|i| {
+        for event in &i.events {
+            match event {
+                egui::Event::Copy => app.act(Action::Copy),
+                egui::Event::Cut => app.queue(Cmd::Cut),
+                egui::Event::Paste(_) | egui::Event::PasteImage(_) => app.act(Action::Paste),
+                _ => {}
+            }
+        }
+    });
 }
 
 fn status_bar(app: &mut App, ui: &mut egui::Ui) {
@@ -244,12 +281,22 @@ fn status_bar(app: &mut App, ui: &mut egui::Ui) {
         .show_separator_line(true)
         .frame(frame)
         .show(ui, |ui| {
+            // The version sits at the right end, in `dim` even in Map Mode; it is not clickable.
+            let rect = ui.max_rect();
+            let version = ui
+                .painter()
+                .layout_no_wrap(version_text(), egui::FontId::proportional(11.0), col(t.dim));
+            let at = egui::pos2(
+                rect.right() - version.size().x,
+                rect.center().y - version.size().y / 2.0,
+            );
+            let status_w = (rect.width() - version.size().x - 8.0).max(0.0);
+            ui.painter().galley(at, version, col(t.dim));
             // Long texts wrap and the second line is clipped by the bar, as in the original: the
             // text is painted, not allocated, so it cannot make the bar taller.
-            let rect = ui.max_rect();
             let galley = ui
                 .painter()
-                .layout(text, egui::FontId::monospace(11.0), colour, rect.width());
+                .layout(text, egui::FontId::monospace(11.0), colour, status_w);
             ui.painter()
                 .with_clip_rect(rect.expand2(egui::vec2(8.0, 2.0)))
                 .galley(rect.min, galley, colour);
@@ -262,21 +309,24 @@ mod tests {
 
     #[test]
     fn shortcut_table_order() {
-        assert_eq!(SHORTCUTS.len(), 28);
-        assert_eq!(SHORTCUTS[0], (CS, Key::S, Action::SavePresetAs, 0));
-        assert_eq!(SHORTCUTS[1], (C, Key::S, Action::SavePreset, 0));
-        assert_eq!(SHORTCUTS[2], (CA, Key::T, Action::InsertReturn, 0));
-        assert_eq!(SHORTCUTS[6], (C, Key::Comma, Action::Preferences, 0));
-        assert_eq!(SHORTCUTS[11], (C, Key::M, Action::MapMode, 0));
-        assert_eq!(SHORTCUTS[13], (N, Key::Backspace, Action::Delete, 0));
-        assert_eq!(SHORTCUTS[16], (N, Key::Num0, Action::ActiveSelected, 0));
-        assert_eq!(SHORTCUTS[18], (N, Key::ArrowLeft, Action::Move, -1));
-        assert_eq!(SHORTCUTS[19], (N, Key::ArrowRight, Action::Move, 1));
+        assert_eq!(SHORTCUTS.len(), 31);
+        assert_eq!(SHORTCUTS[0], (CS, Key::Z, Action::Redo, 0));
+        assert_eq!(SHORTCUTS[1], (C, Key::Z, Action::Undo, 0));
+        assert_eq!(SHORTCUTS[2], (C, Key::Y, Action::Redo, 0));
+        assert_eq!(SHORTCUTS[3], (CS, Key::S, Action::SavePresetAs, 0));
+        assert_eq!(SHORTCUTS[4], (C, Key::S, Action::SavePreset, 0));
+        assert_eq!(SHORTCUTS[5], (CA, Key::T, Action::InsertReturn, 0));
+        assert_eq!(SHORTCUTS[9], (C, Key::Comma, Action::Preferences, 0));
+        assert_eq!(SHORTCUTS[14], (C, Key::M, Action::MapMode, 0));
+        assert_eq!(SHORTCUTS[16], (N, Key::Backspace, Action::Delete, 0));
+        assert_eq!(SHORTCUTS[19], (N, Key::Num0, Action::ActiveSelected, 0));
+        assert_eq!(SHORTCUTS[21], (N, Key::ArrowLeft, Action::Move, -1));
+        assert_eq!(SHORTCUTS[22], (N, Key::ArrowRight, Action::Move, 1));
         for n in 0..8 {
-            let (m, _, a, p) = SHORTCUTS[20 + n];
+            let (m, _, a, p) = SHORTCUTS[23 + n];
             assert_eq!((m, a, p), (N, Action::ToggleActive, n as i32));
         }
-        assert_eq!(SHORTCUTS[27].1, Key::F8);
+        assert_eq!(SHORTCUTS[30].1, Key::F8);
     }
 
     #[test]
@@ -407,6 +457,47 @@ mod headless {
         texts
     }
 
+    #[test]
+    fn cpu_box_opens_monitor_and_controls_use_the_normal_sync_path() {
+        use crate::model::{BUILTIN_UTILITY, PluginDesc};
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        let mut rack = PluginDesc::rack();
+        rack.chains.as_mut().unwrap()[0]
+            .plugins
+            .push(PluginDesc::builtin(BUILTIN_UTILITY, "Utility"));
+        let ch = &mut app.chans[0];
+        ch.s.plugins.push(rack);
+        ch.live = crate::device::load_chain(&ch.s.plugins, 48000.0, 64, &mut vec![]);
+        run(&mut app, &ctx, vec![], 3, &mut frame);
+        let cpu = egui::pos2(1060.0, 13.0);
+        click(&mut app, &ctx, cpu);
+        assert!(app.top_ui.monitor.open);
+        run(&mut app, &ctx, vec![], 3, &mut frame);
+        let out = ctx.run_ui(input(ctx.input(|i| i.time) + 0.033, vec![]), |ui| frame(&mut app, ui));
+        let center = |label| {
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect().center()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        let on = egui::pos2(center("On").x, center("1 Audio · Audio Effect Rack · Utility").y);
+        click(&mut app, &ctx, center("Park idle plugins"));
+        assert!(app.dirty && !app.sess.park && !app.engine.park.load(std::sync::atomic::Ordering::Relaxed));
+        app.dirty = false;
+        click(&mut app, &ctx, on);
+        assert!(app.dirty && !app.chans[0].s.plugins[0].chains.as_ref().unwrap()[0].plugins[0].enabled);
+        let crate::device::Live::Rack(chains) = &app.chans[0].live[0] else {
+            panic!()
+        };
+        assert!(chains[0][0].is_none());
+        click(&mut app, &ctx, cpu);
+        assert!(!app.top_ui.monitor.open);
+    }
+
     /// Hover texts of the top bar (screens 29c, 29d) appear after resting on the widget.
     #[test]
     fn topbar_tooltips() {
@@ -415,9 +506,9 @@ mod headless {
         run(&mut app, &ctx, vec![], 3, &mut |app, ui| frame(app, ui));
         let texts = texts_after_hover(&mut app, &ctx, egui::pos2(1060.0, 13.0), 40);
         assert!(
-            texts
-                .iter()
-                .any(|t| t == "Audio processing load (time spent / buffer duration)"),
+            texts.iter().any(
+                |t| t == "Audio processing load (time spent / buffer duration). Click for the Performance Monitor."
+            ),
             "{texts:?}"
         );
         // Escape closes an open menu and nothing else; afterwards hover texts appear again.
@@ -435,9 +526,9 @@ mod headless {
         assert!(!app.map_mode, "a second Escape runs action 16");
         let texts = texts_after_hover(&mut app, &ctx, egui::pos2(1060.0, 13.0), 40);
         assert!(
-            texts
-                .iter()
-                .any(|t| t == "Audio processing load (time spent / buffer duration)"),
+            texts.iter().any(
+                |t| t == "Audio processing load (time spent / buffer duration). Click for the Performance Monitor."
+            ),
             "{texts:?}"
         );
     }
@@ -485,9 +576,22 @@ mod headless {
         assert_eq!(theme().scanlines, 7);
         assert_eq!(crate::persist::load_theme(), Some(theme()));
         assert_eq!(
-            std::fs::read(crate::paths::themes_dir().join("Blue.json")).unwrap(),
+            std::fs::read(crate::paths::themes_dir().join("Blue.JSON")).unwrap(),
             bytes
         );
+        // Another theme of the same file name: saved beside it, and selected.
+        let other = dir.join("Downloads").join("Blue.JSON");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, br#"{"panel":[1,2,3]}"#).unwrap();
+        drop(&mut app, other, 0.15);
+        assert_eq!(app.status, "Theme: Blue 2");
+        assert_eq!(app.sess.theme, "Blue 2");
+        assert_eq!(theme().panel, [1, 2, 3]);
+        let themes = crate::paths::themes_dir();
+        assert_eq!(std::fs::read(themes.join("Blue.JSON")).unwrap(), bytes);
+        assert!(themes.join("Blue 2.JSON").is_file());
+        drop(&mut app, theme_path.clone(), 0.17);
+        assert_eq!(app.sess.theme, "Blue");
         std::fs::write(&theme_path, b"{").unwrap();
         drop(&mut app, theme_path, 0.2);
         assert_eq!(app.status, "Not a valid theme file");
@@ -497,6 +601,108 @@ mod headless {
         assert!(app.chans[0].s.plugins.is_empty());
         assert_eq!(app.chans[1].s.plugins.len(), 1);
         assert!(app.chans[1].s.plugins[0].is_rack());
+
+        // Anything else is tried as a plugin; a file that is not one says so.
+        let text = dir.join("notes.txt");
+        std::fs::write(&text, b"hello").unwrap();
+        drop(&mut app, text.clone(), 0.4);
+        // Tried on the loader thread, behind the overlay.
+        assert!(app.loading);
+        for i in 0..400 {
+            let mut out = ctx.run_ui(input(0.41 + i as f64 * 0.001, vec![]), |ui| frame(&mut app, ui));
+            out.textures_delta.clear();
+            if !app.loading {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(app.status, format!("Could not load {}", text.display()));
+        assert_eq!(app.chans[1].s.plugins.len(), 1);
+        // A Live theme that cannot be read.
+        let ask = dir.join("Broken.ask");
+        std::fs::write(&ask, b"<Ableton></Ableton>").unwrap();
+        drop(&mut app, ask, 0.5);
+        assert_eq!(app.status, crate::persist::ASK_INVALID);
+        assert_eq!(app.sess.theme, "Blue");
+        // A WAV makes an IR Loader with that file.
+        let wav = dir.join("Room.wav");
+        crate::dsp::wav::write(&wav, 48000, &[&[0.5]], crate::dsp::wav::Format::Float32).unwrap();
+        drop(&mut app, wav.clone(), 0.6);
+        let ir = &app.chans[1].s.plugins[1];
+        assert_eq!(ir.path, crate::model::BUILTIN_IRLOADER);
+        assert!(crate::model::hex_decode(&ir.state).ends_with(wav.to_string_lossy().as_bytes()));
+        let normalize_off = |state: &str| crate::model::hex_decode(state)[8..12] == 0f32.to_le_bytes();
+        assert!(!normalize_off(&ir.state));
+        // A capture loads with Normalize off, as "Load IR..." does: its level was measured.
+        let capture = dir.join("Captured IR 001.wav");
+        crate::dsp::wav::write_capture(&capture, 48000, &[&[3.0]], crate::dsp::wav::Format::Pcm24, 4.0).unwrap();
+        drop(&mut app, capture, 0.65);
+        assert_eq!(app.chans[1].s.plugins.len(), 3);
+        assert!(normalize_off(&app.chans[1].s.plugins[2].state), "Normalize stays on");
+
+        // Several files in one frame: handled in order, the last status stays.
+        let green = dir.join("Green.json");
+        std::fs::write(&green, br#"{"panel":[1,2,3]}"#).unwrap();
+        let mut raw = input(0.7, vec![]);
+        for p in [green, text.clone()] {
+            raw.dropped_files.push(std::sync::Arc::new(DropPath(p)));
+        }
+        let mut out = ctx.run_ui(raw, |ui| frame(&mut app, ui));
+        out.textures_delta.clear();
+        for i in 0..400 {
+            let mut out = ctx.run_ui(input(0.71 + i as f64 * 0.001, vec![]), |ui| frame(&mut app, ui));
+            out.textures_delta.clear();
+            if !app.loading {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(app.sess.theme, "Green");
+        assert_eq!(app.status, format!("Could not load {}", text.display()));
+        assert!(crate::paths::themes_dir().join("Green.json").is_file());
+    }
+
+    /// "v" and the version, 11 pt, `dim`, at the right end of the status bar, in Map Mode too;
+    /// a long status wraps before it.
+    #[test]
+    fn status_bar_shows_the_version_at_the_right_end() {
+        assert_eq!(version_text(), format!("v{}", env!("CARGO_PKG_VERSION")));
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        app.status = "x".repeat(400);
+        for map_mode in [false, true] {
+            app.map_mode = map_mode;
+            let mut found = None;
+            let mut longest = 0.0f32;
+            for k in 0..2 {
+                let mut out = ctx.run_ui(input(0.1 + 0.05 * k as f64, vec![]), |ui| frame(&mut app, ui));
+                out.textures_delta.clear();
+                for s in out.shapes {
+                    if let egui::epaint::Shape::Text(ts) = s.shape {
+                        if ts.galley.text() == version_text() {
+                            found = Some((
+                                ts.pos,
+                                ts.galley.rect,
+                                ts.fallback_color,
+                                ts.galley.job.sections[0].format.font_id.clone(),
+                            ));
+                        } else if ts.galley.text().contains("xxx") {
+                            longest = ts.galley.rect.width();
+                        }
+                    }
+                }
+            }
+            let (pos, rect, colour, font) = found.expect("version label");
+            assert_eq!(font, egui::FontId::proportional(11.0));
+            assert_eq!(colour, col(theme().dim));
+            // The bar's inner rect ends 8 px before the 1100 px window edge.
+            assert!((pos.x + rect.width() - 1092.0).abs() < 0.5, "{pos:?} {rect:?}");
+            assert!(pos.y > 740.0 - 1.0, "{pos:?}");
+            assert!(
+                longest > 0.0 && longest <= 1084.0 - rect.width() - 8.0 + 0.5,
+                "{longest}"
+            );
+        }
     }
 
     #[test]
@@ -508,6 +714,58 @@ mod headless {
         run(&mut app, &ctx, vec![key(Key::Escape, N)], 1, &mut frame);
         assert!(app.dialog_ui.save_rack.is_none());
         assert!(app.map_mode);
+    }
+
+    /// Copy sends the label to the system clipboard; Cut without a device does nothing; Paste
+    /// ignores the pasted text, and a focused text field keeps its paste.
+    #[test]
+    fn clipboard_events_send_a_label_and_ignore_paste_text() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        let name = app.chans[0].s.name.clone();
+        let mut out = ctx.run_ui(input(0.0, vec![egui::Event::Copy]), |ui| frame(&mut app, ui));
+        out.textures_delta.clear();
+        assert!(
+            out.platform_output
+                .commands
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == &name))
+        );
+        assert_eq!(app.status, format!("Copied {name}"));
+        let n = app.chans.len();
+        run(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Cut, egui::Event::Paste("other".into())],
+            1,
+            &mut frame,
+        );
+        assert_eq!(app.chans.len(), n + 1);
+        assert_eq!(app.chans[1].s.name, name);
+        run(&mut app, &ctx, vec![key(Key::R, C)], 2, &mut frame);
+        run(&mut app, &ctx, vec![egui::Event::Paste("field".into())], 1, &mut frame);
+        assert_eq!(app.chans.len(), n + 1);
+        assert!(app.rename.as_ref().unwrap().1.contains("field"));
+    }
+
+    #[test]
+    fn history_keys_use_the_first_match_and_respect_text_focus() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        let initial = app.chans.len();
+        for (events, added) in [
+            (vec![key(Key::T, C)], 1),
+            (vec![key(Key::Z, C), key(Key::T, C)], 0),
+            (vec![key(Key::Z, CS)], 1),
+            (vec![key(Key::Z, C)], 0),
+            (vec![key(Key::Y, C)], 1),
+            (vec![key(Key::R, C)], 1),
+            (vec![key(Key::Z, C)], 1),
+        ] {
+            run(&mut app, &ctx, events, 2, &mut frame);
+            assert_eq!(app.chans.len(), initial + added);
+        }
+        assert!(app.rename.is_some());
     }
 
     /// Whole frames: idle, a shortcut going through `ops::run`, both windows open, loading.
@@ -545,5 +803,89 @@ mod headless {
         assert!(app.map_mode, "Escape in the dialog did not run action 16");
         // `App::tick` recomputes `loading` from the loader, so the overlay is drawn on its own.
         run(&mut app, &ctx, vec![], 1, &mut |_, ui| loading_overlay(ui));
+    }
+
+    /// Runs one frame of the whole window with `events`, then a settling frame, and returns
+    /// the texts of that last frame with where they were drawn.
+    fn drawn_texts(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
+        run(app, ctx, events, 1, &mut |app, ui| frame(app, ui));
+        let t = ctx.input(|i| i.time) + 0.033;
+        let mut out = ctx.run_ui(input(t, vec![]), |ui| frame(app, ui));
+        out.textures_delta.clear();
+        out.shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::epaint::Shape::Text(t) => {
+                    Some((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2())))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The right edges of the shortcut texts drawn, which must all be one column.
+    fn shortcut_column(texts: &[(String, egui::Rect)], menu: &str) -> f32 {
+        let keys: Vec<f32> = texts
+            .iter()
+            .filter(|(t, _)| t.starts_with("Ctrl+") || t == "Del")
+            .map(|(_, r)| r.right())
+            .collect();
+        assert!(
+            keys.len() >= 5,
+            "{menu}: shortcuts not drawn apart from their names: {texts:?}"
+        );
+        let (lo, hi) = keys
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+        assert!(hi - lo < 0.5, "{menu}: shortcuts end at {keys:?}");
+        hi
+    }
+
+    #[test]
+    fn menu_shortcuts_are_right_aligned_the_same_way_in_every_menu() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        let texts = drawn_texts(&mut app, &ctx, vec![]);
+        let find = |texts: &[(String, egui::Rect)], s: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t == s)
+                .map(|(_, r)| r.center())
+                .unwrap_or_else(|| panic!("{s} not drawn"))
+        };
+        let press = |p, button, pressed| egui::Event::PointerButton {
+            pos: p,
+            button,
+            pressed,
+            modifiers: N,
+        };
+        // The Edit menu.
+        let edit = find(&texts, "Edit");
+        drawn_texts(&mut app, &ctx, vec![egui::Event::PointerMoved(edit)]);
+        drawn_texts(&mut app, &ctx, vec![press(edit, egui::PointerButton::Primary, true)]);
+        let texts = drawn_texts(&mut app, &ctx, vec![press(edit, egui::PointerButton::Primary, false)]);
+        let menu = texts.iter().find(|(t, _)| t == "Undo").expect("Edit menu open").1;
+        let right = shortcut_column(&texts, "Edit");
+        // Right-aligned: no name reaches past the column's left, every key ends on it.
+        assert!(right > menu.right() + 20., "{right} {menu:?}");
+        drawn_texts(&mut app, &ctx, vec![key(Key::Escape, N)]);
+        // A track's right-click menu.
+        let name = app.chans[0].s.name.clone();
+        let texts = drawn_texts(&mut app, &ctx, vec![]);
+        // The strip header's name, not the device panel's title at the bottom.
+        let strip = texts
+            .iter()
+            .find(|(t, r)| *t == name && r.top() < 100.)
+            .map(|(_, r)| r.center())
+            .expect("strip header drawn");
+        drawn_texts(&mut app, &ctx, vec![egui::Event::PointerMoved(strip)]);
+        drawn_texts(&mut app, &ctx, vec![press(strip, egui::PointerButton::Secondary, true)]);
+        let texts = drawn_texts(
+            &mut app,
+            &ctx,
+            vec![press(strip, egui::PointerButton::Secondary, false)],
+        );
+        assert!(texts.iter().any(|(t, _)| t == "Rename"), "strip menu open: {texts:?}");
+        shortcut_column(&texts, "strip");
     }
 }

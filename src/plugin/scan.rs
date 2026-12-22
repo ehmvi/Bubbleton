@@ -1,45 +1,31 @@
-//! Plugin scan and scan cache. Spec: `plugins-vst2-scan` section 2.9 and 3.1.
-//! Linux rules: VST2 candidates are `*.so` files that `vst2::looks_like_vst2` accepts (they are
-//! not loaded); `*.vst3` entries (folders or regular files) are probed unless the cache has
-//! them. On macOS, VST2 and VST3 are both bundles (`.vst` and `.vst3`).
-//!
-//! A probe loads foreign code, which may hang or crash. The original probes on its scan worker,
-//! so a bad plugin stalls only the scan. Here the probe runs in a child process (this program
-//! started again with [`PROBE_ARG`]): a crash, a hang past [`PROBE_DEADLINE`] or bad output
-//! reads as "no plugin in this bundle" and is cached like any empty result, and the plugin
-//! thread of the app is never involved. The in-process probe is the fallback when the program
-//! cannot start itself (no path to its own executable, or the spawn fails, e.g. the file was
-//! replaced or deleted by an upgrade).
+//! Scan VST2 candidates without loading them. VST3 and CLAP modules
+//! share a bounded-lifetime probe child. A crash or timeout loses only
+//! the current module, and the next scan retries all failures.
 use crate::model::Entry;
 use crate::persist::{self, ScanCache};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// Hidden first argument: `bubbleton --probe-vst3 <bundle>` probes one bundle and exits. Handled
 /// at the very top of `main`, before anything of the app starts.
 pub const PROBE_ARG: &str = "--probe-vst3";
 
-/// Time a probe child gets for one bundle. Choice: loading a module and reading its factory
-/// takes well under a second for the fixture plugins (JUCE and DPF), and a few seconds for a
-/// large plugin read from a cold disk; 10 s leaves a wide margin for a loaded machine while a
-/// hung bundle costs at most 10 s of one of the parallel slots (a result that timed out is
-/// cached as empty until the module file changes, so a too-short deadline would hide a plugin).
-pub const PROBE_DEADLINE: Duration = Duration::from_secs(10);
-
-/// Probe children running at once.
-const MAX_CHILDREN: usize = 4;
+/// Multi-module probe protocol, one request and one reply per line.
+pub const SCAN_ARG: &str = "--scan-modules";
+/// Per-module deadline, independent of previous modules in this child.
+pub const PROBE_DEADLINE: Duration = Duration::from_secs(60);
+const MODULES_PER_CHILD: usize = 40;
 
 /// Largest answer read from a probe child; more is bad output.
 const MAX_ANSWER: usize = 1 << 20;
 
-/// How the scan starts a probe child: `program args... <bundle>`.
+/// Probe executable and arguments. Only --scan-modules uses the streaming protocol.
 #[derive(Clone, Debug)]
 pub struct ProbeCommand {
     pub program: PathBuf,
@@ -48,132 +34,163 @@ pub struct ProbeCommand {
 }
 
 impl ProbeCommand {
-    /// This program with [`PROBE_ARG`]: `current_exe()`, else `argv[0]`. `None` when neither is
-    /// known; the scan then probes in-process.
+    /// Re-enter this program in multi-module child mode.
     pub fn this_program() -> Option<ProbeCommand> {
         let program = std::env::current_exe()
             .ok()
             .or_else(|| std::env::args_os().next().filter(|a| !a.is_empty()).map(PathBuf::from))?;
         Some(ProbeCommand {
             program,
-            args: vec![PROBE_ARG.into()],
+            args: vec![SCAN_ARG.into()],
             deadline: PROBE_DEADLINE,
         })
     }
 }
 
-/// Blocking; called on a worker thread. Walks `dirs` in order, recursively, builds the
-/// catalogue sorted by lower-cased name (stable), and rewrites the scan cache with the
-/// bundles seen in this scan.
-pub fn scan(dirs: &[String]) -> Vec<Entry> {
-    scan_using(
+/// Catalogue and failed module paths in scan order.
+#[derive(Debug, Default, PartialEq)]
+pub struct Report {
+    pub entries: Vec<Entry>,
+    pub failed: Vec<String>,
+}
+
+impl Report {
+    /// Status bar text after replacing the catalogue.
+    pub fn status(&self) -> String {
+        let mut status = format!("Found {} plugins", self.entries.len());
+        if !self.failed.is_empty() {
+            status.push_str(". Could not open: ");
+            status.push_str(&self.failed.join(", "));
+        }
+        status
+    }
+}
+
+/// Blocking scan for the worker. Never load a third-party module in the
+/// application, even when the probe executable cannot be started.
+pub fn scan(dirs: &[String]) -> Report {
+    scan_report(
         dirs,
         ProbeCommand::this_program().as_ref(),
         &crate::paths::scan_cache_file(),
     )
 }
 
-/// [`scan`] with the probe command and the cache file given; `probe = None` probes in-process.
-/// The cache is rewritten even when the scan found nothing; a write error is ignored (the
-/// cache can be rebuilt).
+/// Scan with an explicit command and cache. No command means that uncached
+/// modules fail closed.
+pub fn scan_report(dirs: &[String], cmd: Option<&ProbeCommand>, cache_file: &Path) -> Report {
+    let mut child = None;
+    let mut probe = |path: &str| {
+        let Some(cmd) = cmd else { return vec![] };
+        if !module_path(Path::new(path)).is_file() {
+            return vec![];
+        }
+        if cmd.args.last().is_some_and(|arg| arg == SCAN_ARG) {
+            probe_next(&mut child, cmd, path)
+        } else {
+            probe_in_child(cmd, path).unwrap_or_default()
+        }
+    };
+    scan_to(
+        dirs,
+        &mut Probes {
+            is_vst2: &super::vst2::looks_like_vst2,
+            probe: &mut probe,
+            module: &module_path,
+        },
+        cache_file,
+    )
+}
+
+/// Catalogue-only helper. An explicit None selects in-process enumeration
+/// for comparison tests with trusted fixtures.
 pub fn scan_using(dirs: &[String], probe: Option<&ProbeCommand>, cache_file: &Path) -> Vec<Entry> {
-    let in_child = |path: &str| match probe {
-        Some(cmd) => probe_in_child(cmd, path).unwrap_or_else(|_| super::vst3::probe(path)),
-        None => super::vst3::probe(path),
-    };
-    let probes = Probes {
-        is_vst2: &super::vst2::looks_like_vst2,
-        probe_vst3: &in_child,
-        module: &super::vst3::module_path,
-    };
-    scan_to(dirs, &probes, cache_file)
+    if probe.is_some() {
+        return scan_report(dirs, probe, cache_file).entries;
+    }
+    scan_to(
+        dirs,
+        &mut Probes {
+            is_vst2: &super::vst2::looks_like_vst2,
+            probe: &mut enumerate,
+            module: &module_path,
+        },
+        cache_file,
+    )
+    .entries
 }
 
-fn scan_to(dirs: &[String], probes: &Probes, cache_file: &Path) -> Vec<Entry> {
+fn module_path(path: &Path) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    if crate::device::is_clap_path(&path.to_string_lossy()) {
+        return path.to_owned();
+    }
+    super::vst3::module_path(path)
+}
+
+fn enumerate(path: &str) -> Vec<Entry> {
+    if crate::device::is_clap_path(path) {
+        super::clap::probe(path)
+    } else {
+        super::vst3::probe(path)
+    }
+}
+
+fn scan_to(dirs: &[String], probes: &mut Probes, cache_file: &Path) -> Report {
     let mut cache = persist::load_scan_cache_from(cache_file);
-    let list = scan_with(dirs, probes, &mut cache);
+    let report = scan_with(dirs, probes, &mut cache);
     let _ = persist::save_scan_cache_to(cache_file, &cache);
-    list
+    report
 }
 
-/// The plugin-specific checks, passed in so the walk and the cache logic can be tested with
-/// fakes.
 struct Probes<'a> {
-    /// `vst2::looks_like_vst2`.
     is_vst2: &'a dyn Fn(&Path) -> bool,
-    /// One bundle's classes; called from up to [`MAX_CHILDREN`] threads at once.
-    probe_vst3: &'a (dyn Fn(&str) -> Vec<Entry> + Sync),
-    /// `vst3::module_path`: the file whose mtime and size key the cache.
+    probe: &'a mut dyn FnMut(&str) -> Vec<Entry>,
     module: &'a dyn Fn(&Path) -> PathBuf,
 }
 
-/// The scan itself. `cache` holds the previous cache on entry and the new one (only the
-/// bundles seen now) on return.
-fn scan_with(dirs: &[String], probes: &Probes, cache: &mut ScanCache) -> Vec<Entry> {
+fn scan_with(dirs: &[String], probes: &mut Probes, cache: &mut ScanCache) -> Report {
     let mut walk = Walk {
         vst2: Vec::new(),
-        vst3: Vec::new(),
+        modules: Vec::new(),
         visited: HashSet::new(),
     };
     for d in dirs {
         walk.dir(Path::new(d), probes);
     }
-
-    let old = std::mem::take(cache);
-    let bundles: Vec<(String, (u64, u64))> = walk
-        .vst3
-        .iter()
-        .map(|p| (p.to_string_lossy().into_owned(), stamp(&(probes.module)(p))))
-        .collect();
-    let hit = |key: &str, st: (u64, u64)| match old.get(key) {
-        Some((m, s, e)) if st != (0, 0) && (*m, *s) == st => Some(e),
-        _ => None,
+    let mut old = std::mem::take(cache);
+    let mut report = Report {
+        entries: walk.vst2,
+        failed: vec![],
     };
-    // A key seen twice in one scan (only possible through two distinct paths, see
-    // `Walk::visited`) is probed once.
-    let mut seen = HashSet::new();
-    let todo: Vec<&str> = bundles
-        .iter()
-        .filter(|(k, st)| hit(k, *st).is_none() && seen.insert(k.as_str()))
-        .map(|(k, _)| k.as_str())
-        .collect();
-    let probed: HashMap<&str, Vec<Entry>> = todo.iter().copied().zip(probe_all(&todo, probes.probe_vst3)).collect();
-
-    let mut list = walk.vst2;
-    for (key, st) in &bundles {
-        let entries = hit(key, *st)
-            .or_else(|| probed.get(key.as_str()))
-            .cloned()
-            .unwrap_or_default();
-        list.extend(entries.iter().cloned());
-        cache.insert(key.clone(), (st.0, st.1, entries));
-    }
-    // `sort_by_cached_key` is stable, as the original's `sort_by` is.
-    list.sort_by_cached_key(|e| e.name.to_lowercase());
-    list
-}
-
-/// `probe` on every key, [`MAX_CHILDREN`] at a time; results in the order of `keys`.
-fn probe_all(keys: &[&str], probe: &(dyn Fn(&str) -> Vec<Entry> + Sync)) -> Vec<Vec<Entry>> {
-    let next = AtomicUsize::new(0);
-    let results: Vec<parking_lot::Mutex<Vec<Entry>>> = keys.iter().map(|_| Default::default()).collect();
-    std::thread::scope(|s| {
-        for _ in 0..MAX_CHILDREN.min(keys.len()) {
-            s.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(key) = keys.get(i) else { break };
-                    *results[i].lock() = probe(key);
-                }
-            });
+    for path in walk.modules {
+        // Plugin paths are text in the session and in the probe protocol. A
+        // name that is not UTF-8 cannot be opened under its lossy spelling.
+        let Some(key) = path.to_str().map(str::to_owned) else {
+            report
+                .failed
+                .push(format!("{} (the name is not valid UTF-8)", path.display()));
+            continue;
+        };
+        let stamp = stamp(&(probes.module)(&path));
+        let entries = match old.remove(&key) {
+            Some((m, s, entries)) if stamp != (0, 0) && (m, s) == stamp && !entries.is_empty() => entries,
+            _ => (probes.probe)(&key),
+        };
+        if entries.is_empty() {
+            report.failed.push(key);
+        } else {
+            report.entries.extend(entries.iter().cloned());
+            cache.insert(key, (stamp.0, stamp.1, entries));
         }
-    });
-    results.into_iter().map(|m| m.into_inner()).collect()
+    }
+    report.entries.sort_by_cached_key(|e| e.name.to_lowercase());
+    report
 }
 
 struct Walk {
     vst2: Vec<Entry>,
-    vst3: Vec<PathBuf>,
+    modules: Vec<PathBuf>,
     /// Canonical paths of the folders already walked in this scan. Guards against symlink
     /// loops. Choice: it also means a folder reached twice (listed twice, nested in another
     /// listed folder, or through a symlink) is walked once, where the original would list its
@@ -202,8 +219,15 @@ impl Walk {
             let vst2 = ext.as_deref() == Some("vst") && meta.is_dir();
             match ext.as_deref() {
                 // Folders and regular files only: opening a FIFO or a device would block.
-                Some("vst3") if meta.is_dir() || (cfg!(target_os = "linux") && meta.is_file()) => self.vst3.push(path),
-                Some("vst3") => {}
+                Some("vst3") if meta.is_dir() || (cfg!(target_os = "linux") && meta.is_file()) => {
+                    self.modules.push(path)
+                }
+                Some("clap")
+                    if cfg!(target_os = "macos") && meta.is_dir() || cfg!(target_os = "linux") && meta.is_file() =>
+                {
+                    self.modules.push(path)
+                }
+                Some("vst3" | "clap") => {}
                 _ if vst2 && (probes.is_vst2)(&path) => self.vst2.push(Entry {
                     name: path
                         .file_stem()
@@ -268,16 +292,14 @@ const KEPT_ENV: &[&str] = &[
     "XDG_DATA_DIRS",
 ];
 
-/// Probes `bundle` in a child process. `Err` only when the child could not be started; every
-/// failure after that (crash, timeout, exit code other than 0, bad output) gives `Ok(empty)`.
-fn probe_in_child(cmd: &ProbeCommand, bundle: &str) -> std::io::Result<Vec<Entry>> {
-    // No module file, or one that is not a regular file (opening a FIFO blocks): nothing to
-    // start a child for.
-    if !super::vst3::module_path(Path::new(bundle)).is_file() {
-        return Ok(Vec::new());
-    }
+fn spawn(cmd: &ProbeCommand, bundle: Option<&str>) -> std::io::Result<Child> {
     let mut c = Command::new(&cmd.program);
-    c.args(&cmd.args).arg(bundle);
+    c.args(&cmd.args);
+    if let Some(path) = bundle {
+        c.arg(path).stdin(Stdio::null());
+    } else {
+        c.stdin(Stdio::piped());
+    }
     c.env_clear();
     for (k, v) in std::env::vars_os() {
         let k_str = k.to_string_lossy();
@@ -285,7 +307,7 @@ fn probe_in_child(cmd: &ProbeCommand, bundle: &str) -> std::io::Result<Vec<Entry
             c.env(&k, &v);
         }
     }
-    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    c.stdout(Stdio::piped()).stderr(Stdio::null());
     // Its own process group, so a timeout also kills whatever the plugin forked.
     c.process_group(0);
     #[cfg(target_os = "linux")]
@@ -307,10 +329,67 @@ fn probe_in_child(cmd: &ProbeCommand, bundle: &str) -> std::io::Result<Vec<Entry
             Ok(())
         });
     }
-    let mut child = c.spawn()?;
+    c.spawn()
+}
+
+struct ProbeChild {
+    child: Child,
+    remaining: usize,
+}
+
+impl Drop for ProbeChild {
+    fn drop(&mut self) {
+        // Kill descendants too, before wait can release the process group id.
+        unsafe { libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL) };
+        let _ = self.child.wait();
+    }
+}
+
+impl ProbeChild {
+    fn request(&mut self, path: &str, deadline: Duration) -> Option<Vec<Entry>> {
+        self.remaining -= 1;
+        let end = Instant::now() + deadline;
+        writeln!(self.child.stdin.as_mut()?, "{path}").ok()?;
+        let answer = read_until(self.child.stdout.as_mut()?, end, true)?;
+        let entries = serde_json::from_slice::<Option<Vec<Entry>>>(&answer)
+            .ok()?
+            .unwrap_or_default();
+        let clap = crate::device::is_clap_path(path);
+        if entries
+            .iter()
+            .any(|e| e.path != path || e.vst3 == clap || (!clap && !good_cid(&e.cid)))
+        {
+            return None;
+        }
+        Some(entries)
+    }
+}
+
+fn probe_next(slot: &mut Option<ProbeChild>, cmd: &ProbeCommand, path: &str) -> Vec<Entry> {
+    if path.contains(['\n', '\r']) {
+        return vec![];
+    }
+    if slot.is_none() {
+        let Ok(child) = spawn(cmd, None) else { return vec![] };
+        *slot = Some(ProbeChild {
+            child,
+            remaining: MODULES_PER_CHILD,
+        });
+    }
+    let Some(child) = slot else { return vec![] };
+    let answer = child.request(path, cmd.deadline);
+    if answer.is_none() || child.remaining == 0 {
+        *slot = None;
+    }
+    answer.unwrap_or_default()
+}
+
+/// Compatibility with one-shot probe commands.
+fn probe_in_child(cmd: &ProbeCommand, bundle: &str) -> std::io::Result<Vec<Entry>> {
+    let mut child = spawn(cmd, Some(bundle))?;
     let end = Instant::now() + cmd.deadline;
     let pid = child.id() as libc::pid_t;
-    let answer = child.stdout.take().and_then(|out| read_until(out, end));
+    let answer = child.stdout.as_mut().and_then(|out| read_until(out, end, false));
     let exited = answer.is_some() && exited_by(pid, end);
     // SAFETY: plain syscall; the child is not reaped yet, so its pid (= the group id) is not
     // reused.
@@ -322,8 +401,8 @@ fn probe_in_child(cmd: &ProbeCommand, bundle: &str) -> std::io::Result<Vec<Entry
     Ok(parse_answer(&answer.unwrap_or_default(), bundle).unwrap_or_default())
 }
 
-/// Reads `out` to its end; `None` past `end` or beyond [`MAX_ANSWER`] bytes.
-fn read_until(mut out: std::process::ChildStdout, end: Instant) -> Option<Vec<u8>> {
+/// Poll to a fixed deadline without a reader thread left behind after a crash.
+fn read_until(out: &mut std::process::ChildStdout, end: Instant, one_line: bool) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -343,8 +422,13 @@ fn read_until(mut out: std::process::ChildStdout, end: Instant) -> Option<Vec<u8
             continue;
         }
         match out.read(&mut chunk) {
-            Ok(0) => return Some(buf),
-            Ok(n) if buf.len() + n <= MAX_ANSWER => buf.extend_from_slice(&chunk[..n]),
+            Ok(0) => return (!one_line).then_some(buf),
+            Ok(n) if buf.len() + n <= MAX_ANSWER => {
+                buf.extend_from_slice(&chunk[..n]);
+                if one_line && chunk[..n].contains(&b'\n') {
+                    return buf.ends_with(b"\n").then_some(buf);
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             _ => return None,
         }
@@ -375,6 +459,10 @@ fn exited_by(pid: libc::pid_t, end: Instant) -> bool {
     }
 }
 
+fn good_cid(c: &str) -> bool {
+    c.len() == 32 && c.bytes().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+}
+
 /// The child's stdout as catalogue entries of `bundle`; `None` unless it is exactly one JSON
 /// line of classes with 32-digit upper-case hex class ids.
 fn parse_answer(bytes: &[u8], bundle: &str) -> Option<Vec<Entry>> {
@@ -384,8 +472,8 @@ fn parse_answer(bytes: &[u8], bundle: &str) -> Option<Vec<Entry>> {
         return None;
     }
     let classes: Vec<Class> = serde_json::from_str(line).ok()?;
-    let good_cid = |c: &str| c.len() == 32 && c.bytes().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b));
-    if !classes.iter().all(|c| good_cid(&c.cid)) {
+    let vst3 = !crate::device::is_clap_path(bundle);
+    if vst3 && !classes.iter().all(|c| good_cid(&c.cid)) {
         return None;
     }
     Some(
@@ -395,7 +483,7 @@ fn parse_answer(bytes: &[u8], bundle: &str) -> Option<Vec<Entry>> {
                 name: c.name,
                 path: bundle.to_string(),
                 cid: c.cid,
-                vst3: true,
+                vst3,
             })
             .collect(),
     )
@@ -409,6 +497,23 @@ pub fn probe_child_main(bundle: Option<OsString>) -> ! {
     let Some(bundle) = bundle else {
         unsafe { libc::_exit(2) }
     };
+    let mut out = answer_pipe();
+    let classes: Vec<Class> = enumerate(&bundle.to_string_lossy())
+        .into_iter()
+        .map(|e| Class {
+            name: e.name,
+            cid: e.cid,
+        })
+        .collect();
+    let mut line = serde_json::to_string(&classes).unwrap_or_else(|_| "[]".into());
+    line.push('\n');
+    let code = if out.write_all(line.as_bytes()).is_ok() { 0 } else { 1 };
+    // SAFETY: ends the process at once, on purpose (see above).
+    unsafe { libc::_exit(code) }
+}
+
+// Keep protocol replies separate from anything plugins write to stdout.
+fn answer_pipe() -> std::fs::File {
     // SAFETY: plain descriptor juggling on fds this process owns.
     let answer_fd = unsafe {
         let fd = libc::fcntl(1, libc::F_DUPFD_CLOEXEC, 3);
@@ -419,20 +524,21 @@ pub fn probe_child_main(bundle: Option<OsString>) -> ! {
         libc::close(null);
         fd
     };
-    let classes: Vec<Class> = super::vst3::probe(&bundle.to_string_lossy())
-        .into_iter()
-        .map(|e| Class {
-            name: e.name,
-            cid: e.cid,
-        })
-        .collect();
-    let mut line = serde_json::to_string(&classes).unwrap_or_else(|_| "[]".into());
-    line.push('\n');
-    // SAFETY: `answer_fd` is ours and used only here.
-    let mut out = unsafe { std::fs::File::from_raw_fd(answer_fd) };
-    let code = if out.write_all(line.as_bytes()).is_ok() { 0 } else { 1 };
-    // SAFETY: ends the process at once, on purpose (see above).
-    unsafe { libc::_exit(code) }
+    // SAFETY: answer_fd is ours and used only here.
+    unsafe { std::fs::File::from_raw_fd(answer_fd) }
+}
+
+/// Multi-module child. Exit without running arbitrary plugin destructors.
+pub fn scan_child_main() -> ! {
+    let mut out = answer_pipe();
+    for path in std::io::stdin().lock().lines().map_while(Result::ok) {
+        let entries = enumerate(&path);
+        let reply = (!entries.is_empty()).then_some(entries);
+        if serde_json::to_writer(&mut out, &reply).is_err() || out.write_all(b"\n").is_err() || out.flush().is_err() {
+            break;
+        }
+    }
+    unsafe { libc::_exit(0) }
 }
 
 #[cfg(test)]
@@ -519,14 +625,14 @@ mod tests {
                 .collect()
         }
         fn run(&self, dirs: &[&Path], cache: &mut ScanCache) -> Vec<Entry> {
-            let probe = |p: &str| self.probe(p);
-            let probes = Probes {
+            let mut probe = |p: &str| self.probe(p);
+            let mut probes = Probes {
                 is_vst2: &fake_vst2,
-                probe_vst3: &probe,
+                probe: &mut probe,
                 module: &fake_module,
             };
             let dirs: Vec<String> = dirs.iter().map(|d| d.to_string_lossy().into_owned()).collect();
-            scan_with(&dirs, &probes, cache)
+            scan_with(&dirs, &mut probes, cache).entries
         }
         fn count(&self) -> usize {
             self.calls.lock().len()
@@ -578,11 +684,9 @@ mod tests {
         assert_eq!(l[2].path, bb.to_string_lossy());
         assert_eq!(l[2].cid, "CID-beta");
         assert_eq!(f.count(), 2);
-        // The plain file gave nothing and is cached with an empty list; VST2 is never cached.
-        assert_eq!(cache.len(), 2);
-        let plain = cache.get(&*a.join("Plain.VST3").to_string_lossy()).unwrap();
-        assert!(plain.2.is_empty());
-        assert_eq!(plain.1, 1);
+        // Neither the failed plain module nor VST2 entries are cached.
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key(&*bb.to_string_lossy()));
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -630,6 +734,36 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn non_utf8_paths_are_reported_not_probed() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = tmp_dir("utf8");
+        let bad = d.join(std::ffi::OsStr::from_bytes(b"Bad\xff"));
+        fs::create_dir_all(&bad).unwrap();
+        let one = bundle(&bad, "One", b"1234");
+        fs::write(one.join("classes.txt"), "One").unwrap();
+        let f = Fake::new();
+        let mut probe = |p: &str| f.probe(p);
+        let mut probes = Probes {
+            is_vst2: &fake_vst2,
+            probe: &mut probe,
+            module: &fake_module,
+        };
+        let mut cache = ScanCache::new();
+        let report = scan_with(&[d.to_string_lossy().into_owned()], &mut probes, &mut cache);
+        assert_eq!(f.count(), 0);
+        assert!(cache.is_empty());
+        assert_eq!(
+            report.status(),
+            format!(
+                "Found 0 plugins. Could not open: {} (the name is not valid UTF-8)",
+                one.display()
+            )
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn cache_hits_misses_and_stale_keys() {
         let d = tmp_dir("cache");
         let b1 = bundle(&d, "One", b"1234");
@@ -646,15 +780,17 @@ mod tests {
         assert_eq!(f.count(), 3);
         assert_eq!(names(&first), vec![("One", true), ("Two", true)]);
         assert!(!cache.contains_key("/gone/Old.vst3"));
-        assert_eq!(cache.len(), 3);
-        assert_eq!(cache[&key(&empty)].2, vec![]);
+        assert_eq!(cache.len(), 2);
+        assert!(!cache.contains_key(&key(&empty)));
         assert_eq!(cache[&key(&b1)].1, 4);
         assert!(cache[&key(&b1)].0 > 0);
 
-        // Nothing changed: no probe at all, same result.
+        // Even a matching legacy stamp cannot make an empty result a hit.
+        let (m, size) = stamp(&fake_module(&empty));
+        cache.insert(key(&empty), (m, size, vec![]));
         let f = Fake::new();
         assert_eq!(f.run(&[&d], &mut cache), first);
-        assert_eq!(f.count(), 0);
+        assert_eq!(*f.calls.lock(), vec![key(&empty)]);
 
         // Size change on One; mtime change on Two (same size); Empty untouched.
         fs::write(fake_module(&b1), b"12345").unwrap();
@@ -670,15 +806,14 @@ mod tests {
         f.run(&[&d], &mut cache);
         let mut calls = f.calls.lock().clone();
         calls.sort();
-        assert_eq!(calls, vec![key(&b1), key(&b2)]);
+        assert_eq!(calls, vec![key(&empty), key(&b1), key(&b2)]);
         assert_eq!(cache[&key(&b1)].1, 5);
 
         // A cached (0, 0) stamp never hits: a bundle whose module is missing is probed each time.
         fs::remove_file(fake_module(&empty)).unwrap();
         let f = Fake::new();
         f.run(&[&d], &mut cache);
-        assert_eq!(cache[&key(&empty)].0, 0);
-        assert_eq!(cache[&key(&empty)].1, 0);
+        assert!(!cache.contains_key(&key(&empty)));
         let f = Fake::new();
         f.run(&[&d], &mut cache);
         assert_eq!(*f.calls.lock(), vec![key(&empty)]);
@@ -722,16 +857,20 @@ mod tests {
         ];
 
         let calls = Mutex::new(Vec::<String>::new());
-        let probe = |p: &str| {
+        let mut probe = |p: &str| {
             calls.lock().push(p.to_string());
-            super::super::vst3::probe(p)
+            if crate::device::is_clap_path(p) {
+                super::super::clap::probe(p)
+            } else {
+                super::super::vst3::probe(p)
+            }
         };
-        let probes = Probes {
+        let mut probes = Probes {
             is_vst2: &super::super::vst2::looks_like_vst2,
-            probe_vst3: &probe,
+            probe: &mut probe,
             module: &super::super::vst3::module_path,
         };
-        let l = scan_to(&dirs, &probes, &cache_file);
+        let l = scan_to(&dirs, &mut probes, &cache_file).entries;
 
         let files = |dir: &Path, ext: &str| -> Vec<PathBuf> {
             let mut v: Vec<PathBuf> = fs::read_dir(dir)
@@ -751,9 +890,12 @@ mod tests {
         ]
         .concat();
         assert_eq!(bundles.len(), 24);
+        let clap_files = files(&zam.join("clap"), "clap");
+        assert_eq!(clap_files.len(), 19);
 
         // Every VST2 file once, named by its stem, never loaded.
-        let v2: Vec<&Entry> = l.iter().filter(|e| !e.vst3).collect();
+        let is_clap = |e: &Entry| crate::device::is_clap_path(&e.path);
+        let v2: Vec<&Entry> = l.iter().filter(|e| !e.vst3 && !is_clap(e)).collect();
         assert_eq!(v2.len(), vst2_files.len(), "{v2:#?}");
         for f in &vst2_files {
             let e = v2.iter().find(|e| e.path == s(f)).unwrap();
@@ -763,7 +905,12 @@ mod tests {
         // Every bundle probed once and listed with its classes; the broken one gives nothing.
         let mut probed = calls.lock().clone();
         probed.sort();
-        let mut expect: Vec<String> = bundles.iter().map(|b| s(b)).chain([s(&broken)]).collect();
+        let mut expect: Vec<String> = bundles
+            .iter()
+            .chain(&clap_files)
+            .map(|b| s(b))
+            .chain([s(&broken)])
+            .collect();
         expect.sort();
         assert_eq!(probed, expect);
         for b in &bundles {
@@ -774,6 +921,12 @@ mod tests {
                 assert_eq!(e.cid.len(), 32);
                 assert!(e.cid.chars().all(|c| c.is_ascii_digit() || ('A'..='F').contains(&c)));
             }
+        }
+        // Every CLAP file probed once and listed with a named plugin and its descriptor id.
+        for f in &clap_files {
+            let es: Vec<&Entry> = l.iter().filter(|e| e.path == s(f)).collect();
+            assert!(!es.is_empty(), "no plugin in {f:?}");
+            assert!(es.iter().all(|e| !e.vst3 && !e.name.is_empty() && !e.cid.is_empty()));
         }
         assert!(l.iter().all(|e| e.path != s(&broken)));
         assert!(l.iter().all(|e| !e.path.contains("/Contents/")));
@@ -793,27 +946,28 @@ mod tests {
         let keys: Vec<String> = l.iter().map(|e| e.name.to_lowercase()).collect();
         assert!(keys.windows(2).all(|w| w[0] <= w[1]));
 
-        // The cache holds every bundle, the broken one with no entry.
+        // The cache holds only successful probes.
         let cache = persist::load_scan_cache_from(&cache_file);
-        assert_eq!(cache.len(), bundles.len() + 1);
-        assert_eq!(cache[&s(&broken)].2, vec![]);
+        assert_eq!(cache.len(), bundles.len() + clap_files.len());
+        assert!(!cache.contains_key(&s(&broken)));
         assert!(cache.values().all(|(m, z, _)| *m > 0 && *z > 0));
 
-        // Second scan: nothing is loaded, same catalogue.
+        // Second scan retries just the failed module.
         calls.lock().clear();
-        assert_eq!(scan_to(&dirs, &probes, &cache_file), l);
-        assert!(calls.lock().is_empty(), "{:?}", calls.lock());
+        assert_eq!(scan_to(&dirs, &mut probes, &cache_file).entries, l);
+        assert_eq!(*calls.lock(), vec![s(&broken)]);
+        calls.lock().clear();
 
         // A changed key is probed again, alone.
         fs::write(fake_module(&broken), b"still not an ELF file").unwrap();
-        assert_eq!(scan_to(&dirs, &probes, &cache_file), l);
+        assert_eq!(scan_to(&dirs, &mut probes, &cache_file).entries, l);
         assert_eq!(*calls.lock(), vec![s(&broken)]);
 
         // Deleted plugins leave the catalogue and the cache.
         fs::remove_dir_all(&broken).unwrap();
         let only_dragonfly = vec![s(&fx.join("dragonfly-reverb/lib/vst3")), s(&junk)];
         calls.lock().clear();
-        let l2 = scan_to(&only_dragonfly, &probes, &cache_file);
+        let l2 = scan_to(&only_dragonfly, &mut probes, &cache_file).entries;
         assert!(calls.lock().is_empty());
         assert!(l2.iter().all(|e| e.vst3 && e.path.contains("Dragonfly")));
         let cache = persist::load_scan_cache_from(&cache_file);
@@ -901,10 +1055,10 @@ mod tests {
         assert_eq!(l[0].path, ok.to_string_lossy());
         // One child only, for the good bundle.
         assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
-        // The FIFO bundle is in the cache as a failed (empty) bundle; the FIFO file is not.
+        // Neither FIFO is cached.
         let cache = persist::load_scan_cache_from(&d.join("cache.json"));
-        assert_eq!(cache.len(), 2);
-        assert!(cache[&*d.join("plugins/Pipe.vst3").to_string_lossy()].2.is_empty());
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key(&*ok.to_string_lossy()));
         // In-process: the module check refuses the FIFO instead of blocking in dlopen.
         fs::remove_file(d.join("cache.json")).unwrap();
         let l = scan_using(&dirs, None, &d.join("cache.json"));
@@ -929,8 +1083,8 @@ mod tests {
         false
     }
 
-    /// Children that hang, crash, print rubbish or fail: each bundle reads as empty and is cached
-    /// as failed, a hung child and what it forked are killed at the deadline, and the scan
+    /// Children that hang, crash, print rubbish or fail: each failed bundle is retried,
+    /// a hung child and what it forked are killed at the deadline, and the scan
     /// still returns the good bundles, in the usual order.
     #[test]
     #[cfg(target_os = "linux")]
@@ -979,23 +1133,62 @@ esac"#,
             assert!(gone(&text), "{pid} {text} still running");
         }
         let cache = persist::load_scan_cache_from(&cache_file);
-        assert_eq!(cache.len(), 7);
+        assert_eq!(cache.len(), 3);
         for stem in ["Hang", "Crash", "Rubbish", "Fail"] {
             assert!(
-                cache[&*p.join(format!("{stem}.vst3")).to_string_lossy()].2.is_empty(),
+                !cache.contains_key(&*p.join(format!("{stem}.vst3")).to_string_lossy()),
                 "{stem}"
             );
         }
-        // Failed bundles are not probed again at the next start.
+        // Only the four failures are retried.
         fs::remove_file(&log).unwrap();
         assert_eq!(scan_using(&dirs, Some(&cmd), &cache_file), l);
-        assert!(!log.exists());
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 4);
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// A command that cannot be started falls back to the in-process probe.
     #[test]
-    fn unstartable_command_probes_in_process() {
+    fn child_recycled_after_forty_requests_and_after_timeout() {
+        assert_eq!(PROBE_DEADLINE, Duration::from_secs(60));
+        let dir = tmp_dir("recycle");
+        let log = dir.join("children");
+        let mut cmd = sh(
+            &format!(
+                r#"
+            echo started >> '{}'
+            while IFS= read -r path; do
+                case "$path" in
+                    hang) exec sleep 60 ;;
+                    *) echo ' null' ;;
+                esac
+            done"#,
+                log.display()
+            ),
+            Duration::from_secs(2),
+        );
+        cmd.args.push(SCAN_ARG.into());
+        let mut slot = None;
+        for _ in 0..40 {
+            assert!(probe_next(&mut slot, &cmd, "empty").is_empty());
+        }
+        assert!(slot.is_none());
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+        cmd.deadline = Duration::from_millis(300);
+        let start = Instant::now();
+        assert!(probe_next(&mut slot, &cmd, "hang").is_empty());
+        assert!(start.elapsed() >= Duration::from_millis(285));
+        assert!(slot.is_none());
+        cmd.deadline = Duration::from_secs(2);
+        probe_next(&mut slot, &cmd, "next");
+        assert!(slot.is_some());
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 3);
+        drop(slot);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A command that cannot be started reports failure without loading code.
+    #[test]
+    fn unstartable_command_reports_failure() {
         let d = tmp_dir("nostart");
         let b = bundle(&d, "Broken", b"not an ELF file");
         let cmd = ProbeCommand {
@@ -1004,7 +1197,11 @@ esac"#,
             deadline: PROBE_DEADLINE,
         };
         assert!(probe_in_child(&cmd, &b.to_string_lossy()).is_err());
-        assert!(scan_using(&[d.to_string_lossy().into_owned()], Some(&cmd), &d.join("c.json")).is_empty());
+        let report = scan_report(&[d.to_string_lossy().into_owned()], Some(&cmd), &d.join("c.json"));
+        assert_eq!(
+            report.status(),
+            format!("Found 0 plugins. Could not open: {}", b.display())
+        );
         let _ = fs::remove_dir_all(&d);
     }
 }

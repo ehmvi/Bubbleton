@@ -32,7 +32,7 @@ pub const CHANGELOG: &[(&str, &str, &str)] = &[
     (
         "0.1.0",
         "Welcome to Bubbleton",
-        "Bubbleton is a live mixer and plugin host for macOS and Linux. Create audio, MIDI, group and return tracks, route your mix, and host VST3 and VST2 plugins.",
+        "Bubbleton is a live mixer and plugin host for macOS and Linux. Create audio, MIDI, group and return tracks, route your mix, and host CLAP, VST3 and VST2 plugins.",
     ),
     (
         "0.1.0",
@@ -186,7 +186,8 @@ fn save_rack(app: &mut App, strip: usize, dev: usize, clean: String) {
     rack.name.clone_from(&clean);
     app.dirty = true;
     app.status = match crate::persist::save_rack(&clean, rack) {
-        Ok(_) => {
+        Ok(path) => {
+            super::browser::rack_saved(&mut app.sess, &path);
             let _ = open::that_detached(crate::paths::racks_dir());
             format!("Saved rack '{clean}' in Documents/Bubbleton/Racks. Send that file; others drop it on Bubbleton.")
         }

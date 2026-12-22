@@ -1,8 +1,9 @@
-//! A hosted device: a built-in effect, a VST2 plugin or a VST3 plugin. One `Arc<Device>` is
+//! A hosted device: a built-in effect, VST2, VST3 or CLAP plugin. One `Arc<Device>` is
 //! shared by the UI (panel, editor, state) and the engine (audio thread).
 //!
 //! Threading contract, the same for every implementation of [`Processor`]:
-//! - `process`, `process_with_sidechain` and `midi` are called on the audio thread only.
+//! - `process`, `process_with_sidechain`, `is_busy` and `midi` are called on the audio thread only.
+//! - `params` and `editor_open` are also read there and must be lock-free.
 //! - Everything else is called from non-realtime threads (UI thread, loader thread).
 //! - `prepare` is only called while the device is not being processed: before it is handed to
 //!   the engine, or while the caller holds the engine lock.
@@ -16,17 +17,18 @@ use crate::model::{ChainDesc, PluginDesc};
 use crate::util::AtomicF32;
 use std::any::Any;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// One parameter of a built-in device, in its own unit (dB, ms, %, -1..1, 0/1).
 pub struct Param {
     pub name: &'static str,
-    /// "dB", "ms", "%", "s", "bal", "on", "fmt" or "rate". Decides the control and the text.
+    /// "dB", "ms", "%", "s", "Hz", "bal", "on", "fmt" or "rate". Decides the control and the text.
     pub unit: &'static str,
     pub min: f32,
     pub max: f32,
     pub default: f32,
     pub value: AtomicF32,
+    pub(crate) edited: AtomicBool,
 }
 
 impl Param {
@@ -38,6 +40,7 @@ impl Param {
             max,
             default,
             value: AtomicF32::new(default),
+            edited: AtomicBool::new(false),
         }
     }
     pub fn get(&self) -> f32 {
@@ -47,20 +50,28 @@ impl Param {
     /// stores the default instead: NaN would pass through `clamp` and silence the whole mix.
     pub fn set(&self, v: f32) {
         let v = if v.is_finite() { v } else { self.default };
-        self.value.set(v.clamp(self.min, self.max))
+        let v = v.clamp(self.min, self.max);
+        if self.get() != v {
+            self.value.set(v);
+            self.edited.store(true, Ordering::Release);
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DevKind {
+    Eq,
+    Leveler,
     Limiter,
     Utility,
     Gate,
+    Voice,
     Tuner,
     IrLoader,
     IrCapture,
     Vst2,
     Vst3,
+    Clap,
 }
 
 pub trait Processor: Send + Sync {
@@ -72,6 +83,10 @@ pub trait Processor: Send + Sync {
     /// Audio thread. A resolved key has the same frame count as the main input.
     fn process_with_sidechain(&self, l: &mut [f32], r: &mut [f32], _sc: Option<(&[f32], &[f32])>) {
         self.process(l, r);
+    }
+    /// Audio thread. Learning and capture need process calls even on a silent strip.
+    fn is_busy(&self) -> bool {
+        false
     }
     /// Whether this device accepts an external detector input.
     fn has_sidechain(&self) -> bool {
@@ -124,6 +139,8 @@ pub struct Device {
     /// "Device on". When false the engine skips `midi` and `process` and passes audio through.
     /// The UI keeps it equal to `PluginDesc::enabled`; the MIDI thread may toggle it directly.
     pub enabled: AtomicBool,
+    /// Cumulative time in audio processing, sampled by the Performance Monitor.
+    pub busy_ns: AtomicU64,
     pub imp: Box<dyn Processor>,
 }
 
@@ -156,20 +173,24 @@ pub struct Loaded {
     /// Display name reported by the plugin (VST2 effect name, VST3 class name). May be empty;
     /// the caller then keeps the name it has.
     pub name: String,
-    /// VST3 class id (32 upper-case hex digits, as reported by the native plugin), else "".
+    /// VST3 class id or CLAP descriptor id, otherwise empty.
     pub cid: String,
     pub imp: Box<dyn Processor>,
 }
 
-/// Creates the device a description names, restores its state and prepares it.
-///
-/// - `builtin:*` -> `builtin::create`.
-/// - a path ending in `.vst3` (ASCII case-insensitive) -> `plugin::vst3::load(path, cid)`.
-/// - anything else -> `plugin::vst2::load(path)`.
-///
-/// Order: load, `set_on(desc.enabled)`, `set_state(hex_decode(desc.state))` if the state is
-/// not empty, then `prepare(sr, max_block)`. The device name is `desc.name` unless that is
-/// empty, in which case it is the name the plugin reports. Must not be called for a rack.
+/// True for a device Bubbleton makes itself. Anything else is a plugin file, whose load may
+/// take as long as the plugin likes, so it never runs on the UI thread.
+pub fn is_builtin(path: &str) -> bool {
+    path.starts_with("builtin:")
+}
+
+/// A CLAP module or bundle, matched without slicing inside a UTF-8 character.
+pub fn is_clap_path(path: &str) -> bool {
+    path.as_bytes()
+        .last_chunk::<5>()
+        .is_some_and(|s| s.eq_ignore_ascii_case(b".clap"))
+}
+
 /// True when `path` ends in ".vst3" in any letter case. Compared as bytes: slicing the string
 /// five bytes from its end would panic inside a multi-byte character ("Größe.so").
 pub fn is_vst3_path(path: &str) -> bool {
@@ -177,11 +198,19 @@ pub fn is_vst3_path(path: &str) -> bool {
     b.len() >= 5 && b[b.len() - 5..].eq_ignore_ascii_case(b".vst3")
 }
 
-/// The error text is the one the specs list ("Could not load ...", "Not a VST3 plugin", ...).
+/// Creates a built-in or hosted plugin, preserving the saved name when present.
+/// VST and built-ins restore state before prepare. CLAP restores it after
+/// activation. Rack descriptions must be handled by the chain loader.
 pub fn load(desc: &PluginDesc, sr: f64, max_block: usize) -> Result<DeviceRef, String> {
     use crate::model::hex_decode;
     let path = desc.path.as_str();
-    let (kind, loaded) = if path.starts_with("builtin:") {
+    #[cfg(test)]
+    let slow_test = path.strip_prefix(slow::PREFIX).map(slow::load);
+    #[cfg(not(test))]
+    let slow_test: Option<Result<(DevKind, Loaded), String>> = None;
+    let (kind, loaded) = if let Some(test) = slow_test {
+        test?
+    } else if is_builtin(path) {
         let (kind, imp) = crate::builtin::create(path).ok_or_else(|| format!("Could not load {path}"))?;
         (
             kind,
@@ -191,6 +220,8 @@ pub fn load(desc: &PluginDesc, sr: f64, max_block: usize) -> Result<DeviceRef, S
                 imp,
             },
         )
+    } else if is_clap_path(path) {
+        (DevKind::Clap, crate::plugin::clap::load(path, &desc.cid)?)
     } else if is_vst3_path(path) {
         (DevKind::Vst3, crate::plugin::vst3::load(path, &desc.cid)?)
     } else {
@@ -210,12 +241,19 @@ pub fn load(desc: &PluginDesc, sr: f64, max_block: usize) -> Result<DeviceRef, S
         },
         kind,
         enabled: AtomicBool::new(desc.enabled),
+        busy_ns: AtomicU64::new(0),
         imp: loaded.imp,
     };
+    // CLAP restores the saved stream after activation at the actual engine rate.
+    if kind == DevKind::Clap {
+        dev.imp.prepare(sr, max_block);
+    }
     if !desc.state.is_empty() {
         dev.imp.set_state(&hex_decode(&desc.state));
     }
-    dev.imp.prepare(sr, max_block);
+    if kind != DevKind::Clap {
+        dev.imp.prepare(sr, max_block);
+    }
     Ok(Arc::new(dev))
 }
 
@@ -245,6 +283,37 @@ pub fn load_chain_active(
 /// Load a strip with its activation state.
 pub use load_chain_active as load_chain_for_strip;
 
+/// [`load_chain_active`] for the built-in devices only: plugin slots stay empty
+/// (`Live::Unloaded`, or `None` in a rack) for the loader thread to fill.
+pub fn load_builtins_active(
+    descs: &[PluginDesc],
+    strip_active: bool,
+    sr: f64,
+    max_block: usize,
+    errors: &mut Vec<String>,
+) -> Vec<Live> {
+    load_slots_where(
+        descs,
+        Some(strip_active),
+        &|d| is_builtin(&d.path),
+        sr,
+        max_block,
+        errors,
+    )
+}
+
+/// True when a chain holds a plugin (not a built-in) that should be running, racks included.
+pub fn wants_plugin(descs: &[PluginDesc], strip_active: bool) -> bool {
+    descs.iter().any(|d| match &d.chains {
+        Some(chains) => chains.iter().any(|c| {
+            c.plugins.iter().any(|p| {
+                !p.is_rack() && !is_builtin(&p.path) && should_load(strip_active, p.enabled, d.enabled, c.active)
+            })
+        }),
+        None => !is_builtin(&d.path) && should_load(strip_active, d.enabled, true, true),
+    })
+}
+
 fn load_slots(
     descs: &[PluginDesc],
     strip_active: Option<bool>,
@@ -252,8 +321,20 @@ fn load_slots(
     max_block: usize,
     errors: &mut Vec<String>,
 ) -> Vec<Live> {
-    let wanted =
-        |d: &PluginDesc, rack, chain| strip_active.is_none_or(|active| should_load(active, d.enabled, rack, chain));
+    load_slots_where(descs, strip_active, &|_| true, sr, max_block, errors)
+}
+
+fn load_slots_where(
+    descs: &[PluginDesc],
+    strip_active: Option<bool>,
+    now: &dyn Fn(&PluginDesc) -> bool,
+    sr: f64,
+    max_block: usize,
+    errors: &mut Vec<String>,
+) -> Vec<Live> {
+    let wanted = |d: &PluginDesc, rack, chain| {
+        now(d) && strip_active.is_none_or(|active| should_load(active, d.enabled, rack, chain))
+    };
     let one = |d: &PluginDesc, errors: &mut Vec<String>| match load(d, sr, max_block) {
         Ok(dev) => Ok(dev),
         Err(e) => {
@@ -300,7 +381,7 @@ pub fn sync_states(descs: &mut [PluginDesc], live: &[Live]) {
 
 /// Every live device of a chain with the description it belongs to, devices inside racks
 /// included, in the order [`sync_states`] visits them.
-fn pairs<'a>(descs: &'a mut [PluginDesc], live: &'a [Live]) -> Vec<(&'a mut PluginDesc, &'a DeviceRef)> {
+pub(crate) fn pairs<'a>(descs: &'a mut [PluginDesc], live: &'a [Live]) -> Vec<(&'a mut PluginDesc, &'a DeviceRef)> {
     let mut v = Vec::new();
     for (d, l) in descs.iter_mut().zip(live) {
         match l {
@@ -368,6 +449,78 @@ pub fn for_each(live: &[Live], f: &mut dyn FnMut(&DeviceRef)) {
 /// Closes every open editor of a chain.
 pub fn close_editors(live: &[Live]) {
     for_each(live, &mut |d| d.imp.close_editor());
+}
+
+/// A test plugin whose load waits while a test holds it, so a test can show that a load
+/// does not run on the thread that asked for it. Its path is [`slow::path`].
+#[cfg(test)]
+pub(crate) mod slow {
+    use super::{DevKind, Loaded};
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    pub(crate) const PREFIX: &str = "test:slow:";
+    /// Long enough to show a load that waited, short enough that a failing test ends.
+    pub(crate) const LIMIT: Duration = Duration::from_secs(3);
+    static HELD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static RELEASED: Condvar = Condvar::new();
+    static STARTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// Loads of `path(key)` wait while this lives (at most [`LIMIT`]).
+    pub(crate) struct Hold(String);
+
+    /// Holds the loads of `key`. Each test uses its own key: tests run in parallel.
+    pub(crate) fn hold(key: &str) -> Hold {
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).push(key.to_string());
+        Hold(key.to_string())
+    }
+
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = held.iter().position(|k| *k == self.0) {
+                held.remove(i);
+            }
+            RELEASED.notify_all();
+        }
+    }
+
+    /// The path of the slow plugin `key`. A key ending in "-fail" fails after its wait.
+    pub(crate) fn path(key: &str) -> String {
+        format!("{PREFIX}{key}")
+    }
+
+    /// Whether a load of `key` has begun, on any thread.
+    pub(crate) fn started(key: &str) -> bool {
+        STARTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|k| k == key)
+    }
+
+    pub(super) fn load(key: &str) -> Result<(DevKind, Loaded), String> {
+        STARTED.lock().unwrap_or_else(|e| e.into_inner()).push(key.to_string());
+        let end = Instant::now() + LIMIT;
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        while held.iter().any(|k| k == key) && Instant::now() < end {
+            held = RELEASED
+                .wait_timeout(held, Duration::from_millis(20))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        drop(held);
+        if key.ends_with("-fail") {
+            return Err("Not a plugin".into());
+        }
+        let (_, imp) = crate::builtin::create(crate::model::BUILTIN_UTILITY).ok_or("no utility")?;
+        let loaded = Loaded {
+            name: "Slow".into(),
+            cid: String::new(),
+            imp,
+        };
+        Ok((DevKind::Clap, loaded))
+    }
 }
 
 #[cfg(test)]

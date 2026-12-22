@@ -1,14 +1,18 @@
 //! Built-in devices. The DSP itself lives in `crate::dsp`.
 use crate::device::{DevKind, Processor};
 use crate::model::{
-    BUILTIN_GATE, BUILTIN_IRCAPTURE, BUILTIN_IRLOADER, BUILTIN_LIMITER, BUILTIN_TUNER, BUILTIN_UTILITY,
+    BUILTIN_2A, BUILTIN_EQ, BUILTIN_GATE, BUILTIN_IRCAPTURE, BUILTIN_IRLOADER, BUILTIN_LIMITER, BUILTIN_TUNER,
+    BUILTIN_UTILITY, BUILTIN_VOICE,
 };
 
+pub mod eq;
 pub mod gate;
 pub mod ircapture;
 pub mod irloader;
+pub mod leveler;
 pub mod simple;
 pub mod tuner;
+pub mod voice;
 
 /// `(path, display name)` of the built-in devices, in browser order.
 pub use crate::model::BUILTINS as LIST;
@@ -16,9 +20,12 @@ pub use crate::model::BUILTINS as LIST;
 /// Creates a built-in device with default parameters, or `None` for an unknown path.
 pub fn create(path: &str) -> Option<(DevKind, Box<dyn Processor>)> {
     Some(match path {
+        BUILTIN_EQ => (DevKind::Eq, Box::new(eq::Eq::new())),
+        BUILTIN_2A => (DevKind::Leveler, Box::new(leveler::Leveler::default())),
         BUILTIN_LIMITER => (DevKind::Limiter, Box::new(simple::Limiter::new())),
         BUILTIN_UTILITY => (DevKind::Utility, Box::new(simple::Utility::new())),
         BUILTIN_GATE => (DevKind::Gate, Box::new(gate::AdaptiveGate::new())),
+        BUILTIN_VOICE => (DevKind::Voice, Box::new(voice::VoiceCleaner::new())),
         BUILTIN_TUNER => (DevKind::Tuner, Box::new(tuner::StrobeTuner::new())),
         BUILTIN_IRLOADER => (DevKind::IrLoader, Box::new(irloader::IrLoader::new())),
         BUILTIN_IRCAPTURE => (DevKind::IrCapture, Box::new(ircapture::IrCapture::new())),
@@ -27,13 +34,15 @@ pub fn create(path: &str) -> Option<(DevKind, Box<dyn Processor>)> {
 }
 
 /// Value text of a built-in parameter: "{:.1} dB", "{:.0} ms", "{:.0} %", "{:.1} s",
-/// "50L".."C".."50R", "On"/"Off", "24-bit"/"32-bit float", "Project".."192 kHz".
+/// "{} Hz" (shortest text of the f32), "50L".."C".."50R", "On"/"Off", "24-bit"/"32-bit float",
+/// "Project".."192 kHz".
 pub fn value_text(unit: &str, v: f32) -> String {
     match unit {
         "%" => format!("{v:.0} %"),
         "s" => format!("{v:.1} s"),
         "dB" => format!("{v:.1} dB"),
         "ms" => format!("{v:.0} ms"),
+        "Hz" => format!("{v} Hz"),
         "bal" => {
             let n = (v * 50.0).round() as i32;
             match n {
@@ -53,9 +62,13 @@ pub fn params_state(params: &[crate::device::Param]) -> Vec<u8> {
     params.iter().flat_map(|p| p.get().to_le_bytes()).collect()
 }
 
-/// Restores parameters from [`params_state`] bytes. Missing values keep their current value.
+/// Restores parameters from [`params_state`] bytes. Fewer than four bytes per parameter restore
+/// nothing, so a state saved before a control existed keeps every current value.
 /// Returns the bytes after the parameters (the IR Loader keeps its path there).
 pub fn set_params_state<'a>(params: &[crate::device::Param], bytes: &'a [u8]) -> &'a [u8] {
+    if bytes.len() / 4 < params.len() {
+        return &[];
+    }
     let mut rest = bytes;
     for p in params {
         let Some((head, tail)) = rest.split_first_chunk::<4>() else {
@@ -71,6 +84,30 @@ pub fn set_params_state<'a>(params: &[crate::device::Param], bytes: &'a [u8]) ->
 mod tests {
     use super::*;
     use crate::device::Param;
+
+    #[test]
+    fn short_states_leave_all_controls_and_tails_alone() {
+        for &(path, _) in LIST {
+            let (_, dev) = create(path).unwrap();
+            let ps = dev.params();
+            for p in ps {
+                p.set(p.max);
+            }
+            let before = dev.state();
+            for len in 0..4 * ps.len() {
+                // Voice Cleaner also accepts older, shorter layouts.
+                if path == BUILTIN_VOICE && matches!(len, 8 | 16 | 24) {
+                    continue;
+                }
+                dev.set_state(&vec![0; len]);
+                assert_eq!(dev.state(), before, "{path}, {len} bytes");
+            }
+        }
+        let ps = [Param::new("Mix", "%", 0.0, 100.0, 100.0)];
+        let bytes = [0, 0, 0, 0, 42, 43, 44];
+        assert_eq!(set_params_state(&ps, &bytes), &[42, 43, 44]);
+        assert_eq!(ps[0].get(), 0.0);
+    }
 
     /// A stored NaN or infinity restores the parameter's default.
     #[test]

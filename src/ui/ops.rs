@@ -9,6 +9,11 @@ use super::{Action, App, BrowserTarget, Channel, Cmd, DevLoc, dialogs};
 use crate::device::{self, DevKind, DeviceRef, Live};
 use crate::model::{self, ChainDesc, Kind, PluginDesc, Strip, Target};
 
+mod clipboard;
+pub(super) use clipboard::Clipboard;
+mod selection;
+pub(super) use selection::{Block, Selection};
+
 /// Width of one strip slot in the mixer, used by drag-and-drop (strip-ops 2.12).
 pub const STRIP_PITCH: f32 = 75.0;
 
@@ -26,6 +31,7 @@ pub fn run(app: &mut App) {
 /// `Cmd::DragDrop(i, x)` takes `x` as the target strip index `t` of strip-ops 2.12 (rounded
 /// down), already computed from the pointer by [`mixer_slot`].
 pub fn exec(app: &mut App, cmd: Cmd) {
+    app.begin_edits();
     let ids_before = strip_ids(app);
     match cmd {
         Cmd::Action(a, p) => action(app, a, p),
@@ -48,9 +54,20 @@ pub fn exec(app: &mut App, cmd: Cmd) {
         // `as` saturates: a negative or NaN x becomes 0.
         Cmd::DragDrop(i, x) => drag_drop(app, i, x.floor() as usize),
         Cmd::OpenBrowser(t) => app.browser = Some(t),
-        Cmd::SelectDev(loc) => {
+        Cmd::SelectDev(loc) => app.select_device(loc, false, false),
+        Cmd::ExtendDev(loc) => app.select_device(loc, true, false),
+        Cmd::ToggleSelection(loc) => app.select_device(loc, false, true),
+        Cmd::Cut => clipboard::copy(app, true),
+        Cmd::CopyDev(loc) | Cmd::PasteDev(loc) => {
             if dev_exists(app, loc) {
-                app.devsel = Some(loc);
+                if !app.selection().is_some_and(|b| b.contains(loc)) {
+                    app.select_device(loc, false, false);
+                }
+                if matches!(cmd, Cmd::CopyDev(_)) {
+                    clipboard::copy(app, false);
+                } else {
+                    clipboard::paste(app);
+                }
             }
         }
         Cmd::ToggleDev(loc) => toggle_dev(app, loc),
@@ -74,20 +91,32 @@ pub fn exec(app: &mut App, cmd: Cmd) {
             }
         }
         Cmd::LoadRack(strip, path) => app.load_rack(strip, &path),
-        Cmd::MoveDevTo { from, to } => move_dev_to(app, from, to),
+        Cmd::MoveDevTo { from, to } => move_block_to(app, from, to),
         Cmd::DeleteDev(loc) => delete_dev(app, loc),
-        Cmd::MoveDev(loc, d) => move_dev(app, loc, d),
-        Cmd::DuplicateDev(loc) => duplicate_dev(app, loc),
-        Cmd::GroupIntoRack(loc) => group_into_rack(app, loc),
+        Cmd::DeleteBlock(loc) => match app.selection() {
+            Some(b) if b.contains(loc) => delete_block(app, b, false),
+            _ => delete_dev(app, loc),
+        },
+        Cmd::MoveDev(loc, d) => move_block(app, loc, d),
+        Cmd::DuplicateDev(loc) => duplicate_block(app, loc),
+        Cmd::GroupIntoRack(loc) => group_block(app, loc),
         Cmd::AddChain(s, r) => add_chain(app, s, r),
         Cmd::DeleteChain(s, r, c) => delete_chain(app, s, r, c),
-        Cmd::InsertDev(t, desc) => insert_dev(app, t, desc),
+        Cmd::InsertDev(t, desc) => insert_devices(app, t, None, [desc]),
+        Cmd::DropPlugins(to, plugins) => {
+            let (chain, at) = split(to);
+            insert_devices(app, BrowserTarget { strip: to.strip, chain }, Some(at), plugins);
+        }
         Cmd::LoadPreset(name) => app.load_preset(&name),
     }
+    repair_strip_refs(app, ids_before);
+}
+
+fn repair_strip_refs(app: &mut App, ids_before: Vec<u32>) {
     // The browser names its strip by index: any change of the strip list may make that index
     // name another strip (a Return, the Master), so the browser closes (not in the original).
     if app.browser.is_some() && strip_ids(app) != ids_before {
-        app.browser = None;
+        super::browser::close(app);
     }
     // The inline rename names its strip by index too: when that index now names another strip
     // (after an insert, duplicate, group, ungroup, delete or move), the rename ends, so its
@@ -137,7 +166,7 @@ fn close_browser_after_dev_edit(
         _ => false,
     };
     if hit {
-        app.browser = None;
+        super::browser::close(app);
     }
 }
 
@@ -157,6 +186,8 @@ fn shift_rack_devsel(app: &mut App, strip: usize, f: impl Fn(usize) -> Option<us
 fn action(app: &mut App, a: Action, p: i32) {
     app.cur = app.cur.min(app.chans.len().saturating_sub(1));
     match a {
+        Action::Undo => app.undo_redo(false),
+        Action::Redo => app.undo_redo(true),
         Action::InsertAudio => insert_strip(app, Kind::Track, false),
         Action::InsertMidi => insert_strip(app, Kind::Track, true),
         Action::InsertReturn => insert_strip(app, Kind::Return, false),
@@ -172,19 +203,21 @@ fn action(app: &mut App, a: Action, p: i32) {
                 // strip-ops 2.11: Del in Map Mode removes the armed control's mappings only.
                 app.sess.maps.retain(|m| m.target != t);
                 app.dirty = true;
-            } else if let Some(loc) = app.devsel {
-                delete_dev(app, loc);
-            } else {
+            } else if let Some(b) = app.selection() {
+                delete_block(app, b, true);
+            } else if app.devsel.is_none() {
                 delete_selected(app);
             }
         }
+        Action::Copy => clipboard::copy(app, false),
+        Action::Paste => clipboard::paste(app),
         Action::Duplicate => match app.devsel {
-            Some(loc) => duplicate_dev(app, loc),
-            None => duplicate_selected(app),
+            Some(loc) => duplicate_block(app, loc),
+            None => clipboard::duplicate_selected(app),
         },
         Action::Group => match app.devsel {
-            Some(loc) if loc.chain.is_none() => group_into_rack(app, loc),
-            _ => group_selected(app),
+            Some(loc) => group_block(app, loc),
+            None => group_selected(app),
         },
         Action::Ungroup => ungroup(app, app.cur),
         Action::SelectAll => app.sel = (0..app.n_tracks()).collect(),
@@ -220,7 +253,7 @@ fn action(app: &mut App, a: Action, p: i32) {
             // browser; selection, current strip and device selection are kept.
             set_map_mode(app, false);
             app.show_prefs = false;
-            app.browser = None;
+            super::browser::close(app);
         }
         Action::ToggleActive => {
             if p >= 0 && (p as usize) < app.n_tracks() {
@@ -230,7 +263,7 @@ fn action(app: &mut App, a: Action, p: i32) {
             }
         }
         Action::Move => match app.devsel {
-            Some(loc) => move_dev(app, loc, p),
+            Some(loc) => move_block(app, loc, p),
             None => move_strip(app, p),
         },
     }
@@ -390,6 +423,7 @@ pub fn select(app: &mut App, i: usize, shift: bool, ctrl: bool) {
         app.cur = i;
     }
     app.devsel = None;
+    app.dev_ui.selection = Selection::default();
 }
 
 fn commit_rename(app: &mut App, i: usize) {
@@ -444,11 +478,25 @@ fn insert_strip(app: &mut App, kind: Kind, midi: bool) {
         }
     }
     s.id = id;
+    app.new_strip_device(&mut s);
     app.chans.insert(pos, Channel::new(s));
     app.sel = vec![pos];
     app.cur = pos;
     app.devsel = None;
     app.touch_structure();
+}
+
+/// Insert the microphone before the existing strips, preserving index-based dialogs.
+pub(super) fn insert_mic(app: &mut App, mut mic: Strip) {
+    let Some(&id) = fresh_ids(app, 1).first() else { return };
+    let before = strip_ids(app);
+    mic.id = id;
+    app.chans.insert(0, Channel::new(mic));
+    app.sel = vec![0];
+    app.cur = 0;
+    app.devsel = None;
+    app.touch_structure();
+    repair_strip_refs(app, before);
 }
 
 /// Gives every track and group exactly one send level per Return, before an edit of the
@@ -539,61 +587,6 @@ fn forget_strips(app: &mut App, gone: &[u32]) {
     }
     app.map_ctrls.retain(|(_, t)| !gone.contains(&t.strip()));
     app.core.retired.extend_from_slice(gone);
-}
-
-// ---- duplicate (strip-ops 2.3) ---------------------------------------------------------------
-
-fn sync_states(app: &mut App) {
-    for ch in &mut app.chans {
-        if live_aligned(ch) {
-            device::sync_states(&mut ch.s.plugins, &ch.live);
-        }
-    }
-}
-
-fn duplicate_selected(app: &mut App) {
-    sync_states(app);
-    let (sr, block) = rate(app);
-    let roots = selected_roots(app);
-    if roots.is_empty() {
-        return;
-    }
-    let mut failed = Vec::new();
-    let mut first = None;
-    for &r in roots.iter().rev() {
-        let e = block_end(&app.chans, r);
-        let ids = fresh_ids(app, e - r);
-        if ids.len() < e - r {
-            continue;
-        }
-        let old: Vec<u32> = app.chans[r..e].iter().map(|c| c.s.id).collect();
-        let copies: Vec<Channel> = app.chans[r..e]
-            .iter()
-            .zip(&ids)
-            .map(|(c, &id)| {
-                let mut s = c.s.clone();
-                s.id = id;
-                if let Some(&p) = old.iter().position(|&o| o == s.parent).and_then(|m| ids.get(m)) {
-                    s.parent = p;
-                }
-                let mut errs = Vec::new();
-                let live = device::load_chain_active(&s.plugins, s.active, sr, block, &mut errs);
-                super::app::record_failures(&s.plugins, &live, s.active, &mut app.missing_plugins, &mut failed);
-                let mut ch = Channel::new(s);
-                ch.live = live;
-                ch
-            })
-            .collect();
-        app.chans.splice(e..e, copies);
-        first = Some(e);
-    }
-    let Some(first) = first else { return };
-    app.sel = vec![first];
-    app.cur = first;
-    if !failed.is_empty() {
-        app.status = format!("Could not load: {}", failed.join(", "));
-    }
-    app.touch_structure();
 }
 
 // ---- move (strip-ops 2.4, 2.12) --------------------------------------------------------------
@@ -911,6 +904,23 @@ fn toggle_dev(app: &mut App, loc: DevLoc) {
     app.touch();
 }
 
+/// Deletes block `b` and, for Delete from the keyboard or the Edit menu (`include_extras`),
+/// the Ctrl-toggled devices of its list, from the highest index down so that the indices
+/// still to delete stay valid. The device selection ends (select-edits 2.2).
+fn delete_block(app: &mut App, b: Block, include_extras: bool) {
+    let mut indices: Vec<_> = (b.first.index()..b.end()).collect();
+    if include_extras {
+        indices.extend(app.extra_indices());
+        indices.sort_unstable();
+        indices.dedup();
+    }
+    app.devsel = None;
+    app.dev_ui.selection = Selection::default();
+    for i in indices.into_iter().rev() {
+        delete_dev(app, b.first.at(i));
+    }
+}
+
 fn delete_dev(app: &mut App, loc: DevLoc) {
     let (chain, i) = split(loc);
     let Some((descs, mut live)) = list_mut(app, loc.strip, chain) else {
@@ -969,37 +979,123 @@ fn move_dev(app: &mut App, loc: DevLoc, delta: i32) {
     app.touch_structure();
 }
 
-/// Drop positions are gaps in the original lists, before the source has been removed.
-fn move_dev_to(app: &mut App, from: DevLoc, mut to: DevLoc) {
-    let strip = from.strip;
-    let Some(desc) = desc_at(app, from) else { return };
-    if strip != to.strip || (desc.is_rack() && to.chain.is_some()) {
+/// Move Left / Right of the block at `loc` (select-edits 2.2): the neighbour on that side
+/// jumps over the block; at either end of the list nothing happens. A moved range stays
+/// selected (a choice: the spec infers it); the Ctrl set is cleared, as the original does.
+fn move_block(app: &mut App, loc: DevLoc, delta: i32) {
+    let Some(b) = app.block_at(loc) else { return };
+    let Some(n) = b.first.list(app).map(<[PluginDesc]>::len) else {
         return;
+    };
+    let (s, e) = (b.first.index(), b.end());
+    let (neighbour, first) = match delta.signum() {
+        -1 if s > 0 => (s - 1, s - 1),
+        1 if e < n => (e, s + 1),
+        _ => return,
+    };
+    let range = app.selection() == Some(b);
+    app.dev_ui.selection.extras.clear();
+    let jump = if neighbour < s {
+        b.count as i32
+    } else {
+        -(b.count as i32)
+    };
+    move_dev(app, b.first.at(neighbour), jump);
+    if range {
+        app.select_block(Block {
+            first: b.first.at(first),
+            count: b.count,
+        });
+    }
+}
+
+/// Where the device with runtime id `uid` sits in strip `strip`.
+fn find_uid(app: &App, strip: usize, uid: u64) -> Option<DevLoc> {
+    let top = &app.chans.get(strip)?.s.plugins;
+    top.iter().enumerate().find_map(|(dev, d)| {
+        if d.uid == uid {
+            return Some(DevLoc {
+                strip,
+                dev,
+                chain: None,
+            });
+        }
+        d.chains.iter().flatten().enumerate().find_map(|(c, chain)| {
+            let j = chain.plugins.iter().position(|p| p.uid == uid)?;
+            Some(DevLoc {
+                strip,
+                dev,
+                chain: Some((c, j)),
+            })
+        })
+    })
+}
+
+/// Drop of a dragged device at gap `to` (select-edits 2.2): the block of `from` moves in list
+/// order, device by device through the single move. Each move shifts indices, so the next
+/// device is found by its uid, and goes right after the one moved before it. The moved block
+/// ends up selected.
+fn move_block_to(app: &mut App, from: DevLoc, to: DevLoc) {
+    let Some(b) = app.block_at(from) else { return };
+    let (target, at) = split(to);
+    if from.strip != to.strip
+        || (b.has_rack(app) && target.is_some())
+        || (b.first.same_list(to) && (b.first.index()..=b.end()).contains(&at))
+    {
+        return;
+    }
+    app.identify_devices();
+    let Some(uids) = b.devices(app).map(|d| d.iter().map(|p| p.uid).collect::<Vec<_>>()) else {
+        return;
+    };
+    let mut gap = to;
+    let mut last = None;
+    let mut moved = 0;
+    for uid in uids {
+        let Some(loc) = find_uid(app, from.strip, uid) else {
+            break;
+        };
+        let Some(end) = move_dev_to(app, loc, gap) else { break };
+        gap = end.at(end.index() + 1);
+        last = Some(end);
+        moved += 1;
+    }
+    if let Some(last) = last {
+        app.select_block(Block {
+            first: last.at(last.index() + 1 - moved),
+            count: moved,
+        });
+    }
+}
+
+/// Drop positions are gaps in the original lists, before the source has been removed.
+/// Returns where the device landed.
+fn move_dev_to(app: &mut App, from: DevLoc, mut to: DevLoc) -> Option<DevLoc> {
+    let strip = from.strip;
+    let desc = desc_at(app, from)?;
+    if strip != to.strip || (desc.is_rack() && to.chain.is_some()) {
+        return None;
     }
     let missing = app.missing_plugins.contains(&desc.path);
     let (source, old) = split(from);
     let (target, mut new) = split(to);
-    let Some((dest, dest_live)) = list_mut(app, strip, target) else {
-        return;
-    };
+    let (dest, dest_live) = list_mut(app, strip, target)?;
     if target.is_none() && source.is_some() {
         new = new.min(dest.len());
         to.dev = new;
     } else if new > dest.len() {
-        return;
+        return None;
     }
     let dest_unloaded = matches!(dest_live, LiveList::None);
-    let Some((descs, mut live)) = list_mut(app, strip, source) else {
-        return;
-    };
+    let (descs, mut live) = list_mut(app, strip, source)?;
     // Never discard an instance if only one of the lists has a valid live mirror.
     if dest_unloaded != matches!(live, LiveList::None) {
-        return;
+        return None;
     }
     if source == target {
         new -= usize::from(old < new);
         if new == old {
-            return;
+            return None;
         }
         move_item(descs, old, new);
         live.move_item(old, new);
@@ -1029,9 +1125,7 @@ fn move_dev_to(app: &mut App, from: DevLoc, mut to: DevLoc) {
         } else if target.is_none() {
             top_devs_moved(app, strip, |j| Some(j + usize::from(j >= new)));
         }
-        let Some((dest, mut dest_live)) = list_mut(app, strip, split(to).0) else {
-            return;
-        };
+        let (dest, mut dest_live) = list_mut(app, strip, split(to).0)?;
         dest.insert(new, desc);
         dest_live.insert(new, instance);
     }
@@ -1058,6 +1152,7 @@ fn move_dev_to(app: &mut App, from: DevLoc, mut to: DevLoc) {
     }
     app.devsel = Some(to);
     app.touch_structure();
+    Some(to)
 }
 
 fn list_active(ch: &Channel, chain: Option<(usize, usize)>) -> bool {
@@ -1074,79 +1169,68 @@ fn list_active(ch: &Channel, chain: Option<(usize, usize)>) -> bool {
             .is_some_and(|c| c.active)
 }
 
-fn duplicate_dev(app: &mut App, loc: DevLoc) {
-    let (sr, block) = rate(app);
+/// Duplicate of the block at `loc` (select-edits 2.2): current plugin states are read, the
+/// copies go right after the block in the same list and become the selection. A copy that
+/// cannot be instantiated is kept (as a missing device) and named in the status bar, as
+/// Duplicate does for strips.
+fn duplicate_block(app: &mut App, loc: DevLoc) {
+    let Some(b) = app.block_at(loc) else { return };
     if let Some(ch) = app.chans.get_mut(loc.strip)
         && live_aligned(ch)
     {
         device::sync_states(&mut ch.s.plugins, &ch.live);
     }
-    let Some(desc) = desc_at(app, loc).cloned() else { return };
-    let mut errs = Vec::new();
-    let (chain, i) = split(loc);
-    let active = list_active(&app.chans[loc.strip], chain);
-    let plugins = std::slice::from_ref(&desc);
-    let live = device::load_chain_active(plugins, active, sr, block, &mut errs);
-    let mut failed = Vec::new();
-    super::app::record_failures(plugins, &live, active, &mut app.missing_plugins, &mut failed);
-    let Some((descs, mut ll)) = list_mut(app, loc.strip, chain) else {
+    let Some(copies) = b.devices(app).map(<[PluginDesc]>::to_vec) else {
         return;
     };
-    if chain.is_some() && desc.is_rack() {
-        return;
-    }
-    descs.insert(i + 1, desc);
-    if let Some(l) = live.into_iter().next() {
-        ll.insert(i + 1, l);
-    }
-    if chain.is_none() {
-        top_devs_moved(app, loc.strip, |j| Some(if j > i { j + 1 } else { j }));
-        shift_rack_devsel(app, loc.strip, |j| Some(if j > i { j + 1 } else { j }));
-    }
-    close_browser_after_dev_edit(app, loc.strip, chain, None);
-    if let Some(j) = devsel_in(app, loc.strip, chain)
-        && j > i
-    {
-        set_devsel_index(app, j + 1);
-    }
-    // A choice: a copy that cannot be instantiated is kept (as a missing device) and named
-    // in the status bar, as Duplicate does for strips.
-    if !failed.is_empty() {
-        app.status = format!("Could not load: {}", failed.join(", "));
-    }
-    app.touch_structure();
+    clipboard::paste_devices(app, b.first.at(b.end()), copies);
 }
 
-fn group_into_rack(app: &mut App, loc: DevLoc) {
+pub(super) const ALREADY_IN_RACK: &str = "Already in a rack";
+pub(super) const NO_NESTED_RACK: &str = "A rack can't go inside another rack. Select only plugins to group them.";
+
+/// Group into Rack (Ctrl+G) of the block at `loc` (select-edits 2.2): a new "Audio Effect
+/// Rack" with one "Chain 1" takes the block's place, the running instances move into it
+/// without a reload, and the rack becomes the selection.
+fn group_block(app: &mut App, loc: DevLoc) {
     if loc.chain.is_some() {
+        if dev_exists(app, loc) {
+            app.status = ALREADY_IN_RACK.into();
+        }
         return;
     }
+    let Some(b) = app.block_at(loc) else { return };
+    if b.has_rack(app) {
+        app.status = NO_NESTED_RACK.into();
+        return;
+    }
+    let (s, e) = (b.first.index(), b.end());
     let Some(ch) = app.chans.get_mut(loc.strip) else { return };
     let aligned = live_aligned(ch);
-    let Some(d) = ch.s.plugins.get_mut(loc.dev) else { return };
-    if d.is_rack() {
-        return;
-    }
     let mut rack = PluginDesc::rack();
-    let dev = std::mem::replace(d, PluginDesc::builtin("", ""));
     if let Some(cs) = rack.chains.as_mut() {
-        cs[0].plugins.push(dev);
+        cs[0].plugins = ch.s.plugins.drain(s..e).collect();
     }
-    *d = rack;
+    ch.s.plugins.insert(s, rack);
     if aligned {
-        let old = std::mem::replace(&mut ch.live[loc.dev], Live::Missing(String::new()));
-        let inner = if let Live::Dev(dv) = old { Some(dv) } else { None };
-        ch.live[loc.dev] = Live::Rack(vec![vec![inner]]);
+        let inner = ch
+            .live
+            .drain(s..e)
+            .map(|l| if let Live::Dev(d) = l { Some(d) } else { None })
+            .collect();
+        ch.live.insert(s, Live::Rack(vec![inner]));
     }
-    // The device is now inside the rack, where it cannot be a `DevOn` target.
-    top_devs_moved(app, loc.strip, |j| (j != loc.dev).then_some(j));
-    // The selected device keeps its selection inside the new rack (a choice).
-    if app.devsel == Some(loc) {
-        app.devsel = Some(DevLoc {
-            chain: Some((0, 0)),
-            ..loc
-        });
-    }
+    // The grouped devices are inside the rack now, where they cannot be `DevOn` targets.
+    top_devs_moved(app, loc.strip, |j| match j {
+        j if j < s => Some(j),
+        j if j < e => None,
+        j => Some(j + 1 - (e - s)),
+    });
+    close_browser_after_dev_edit(app, loc.strip, None, None);
+    app.select_block(Block {
+        first: loc.at(s),
+        count: 1,
+    });
     app.touch_structure();
 }
 
@@ -1206,75 +1290,238 @@ fn delete_chain(app: &mut App, strip: usize, rack: usize, c: usize) {
     app.touch_structure();
 }
 
-fn insert_dev(app: &mut App, t: BrowserTarget, mut desc: PluginDesc) {
-    app.browser = None;
+/// Devices from the browser or a drop that wait for the loader thread: inserted, as one
+/// edit, once loaded.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct PendingInsert {
+    /// Id of the strip `target` names: the result is installed on the strip with this id.
+    pub(super) strip_id: u32,
+    pub(super) target: BrowserTarget,
+    pub(super) gap: Option<usize>,
+    /// Whether the list inserted into runs, so the devices should run too.
+    pub(super) active: bool,
+    pub(super) devices: Vec<PluginDesc>,
+}
+
+/// One inserted description after its load, made on any thread: the slot, or the error that
+/// keeps it out, and the plugins to mark as missing or found.
+pub(super) struct Inserted {
+    live: Result<Live, String>,
+    failed: Vec<String>,
+    missing: std::collections::HashSet<String>,
+    found: bool,
+}
+
+impl Inserted {
+    pub(super) fn failed(e: &str) -> Inserted {
+        Inserted {
+            live: Err(e.into()),
+            failed: Vec::new(),
+            missing: Default::default(),
+            found: false,
+        }
+    }
+
+    /// Prepares the loaded devices again for a rate or block size that changed meanwhile.
+    pub(super) fn prepare(&mut self, (sr, block): (f64, usize)) {
+        if let Ok(live) = &self.live {
+            device::for_each(std::slice::from_ref(live), &mut |d| d.imp.prepare(sr, block));
+        }
+    }
+}
+
+/// Inserts devices (from the browser or a drop) into the list `t` names, at `gap` or at the
+/// end. When a plugin among them should run, the insertion waits for the loader thread
+/// ("LOADING PLUGINS..."): a plugin's load can take seconds, and the window must not freeze.
+/// Built-ins alone are inserted at once.
+fn insert_devices(app: &mut App, t: BrowserTarget, gap: Option<usize>, devices: impl IntoIterator<Item = PluginDesc>) {
+    super::browser::close(app);
     let Some(ch) = app.chans.get(t.strip) else { return };
-    if desc.path == model::BUILTIN_GATE && desc.sidechain.is_none() && ch.s.kind == Kind::Track && !ch.s.is_midi() {
-        desc.sidechain = Some(0);
-    }
-    let chain = t.chain;
-    let active = list_active(ch, chain);
-    if list_mut(app, t.strip, chain).is_none() {
+    let audio_track = ch.s.kind == Kind::Track && !ch.s.is_midi();
+    let strip_id = ch.s.id;
+    let active = list_active(ch, t.chain);
+    let devices: Vec<PluginDesc> = devices
+        .into_iter()
+        .filter(|desc| !(desc.is_rack() && (t.chain.is_some() || gap.is_some())))
+        .map(|mut desc| {
+            if desc.path == model::BUILTIN_GATE && desc.sidechain.is_none() && audio_track {
+                desc.sidechain = Some(0);
+            }
+            desc
+        })
+        .collect();
+    let Some((list, _)) = list_mut(app, t.strip, t.chain) else {
+        return;
+    };
+    if gap.is_some_and(|g| g > list.len()) {
         return;
     }
-    if desc.is_rack() {
-        // Racks do not nest.
-        if chain.is_some() {
-            return;
-        }
-        let (sr, block) = rate(app);
-        let mut errs = Vec::new();
-        let plugins = std::slice::from_ref(&desc);
-        let live = device::load_chain_active(plugins, active, sr, block, &mut errs);
-        super::app::record_failures(plugins, &live, active, &mut app.missing_plugins, &mut Vec::new());
-        let Some((descs, mut ll)) = list_mut(app, t.strip, None) else {
-            return;
-        };
-        let at = descs.len();
-        descs.push(desc);
-        if let Some(l) = live.into_iter().next() {
-            ll.insert(at, l);
-        }
-        app.devsel = Some(DevLoc {
-            strip: t.strip,
-            dev: at,
-            chain: None,
+    if device::wants_plugin(&devices, active) {
+        app.load_insert(PendingInsert {
+            strip_id,
+            target: t,
+            gap,
+            active,
+            devices,
         });
-        app.touch_structure();
         return;
     }
-    if !active || !desc.enabled {
-        if let Some((descs, mut ll)) = list_mut(app, t.strip, chain) {
-            ll.insert(descs.len(), Live::Unloaded);
-            descs.push(desc);
-            app.touch_structure();
-        }
-        return;
-    }
-    let dev = match app.load_device(&desc) {
-        Ok(d) => d,
-        Err(e) => {
-            app.status = e;
-            return;
-        }
-    };
-    app.missing_plugins.remove(&desc.path);
-    if desc.name.is_empty() {
-        desc.name = dev.name.clone();
-    }
-    if desc.cid.is_empty() {
-        desc.cid = dev.cid.clone();
-    }
-    let Some((descs, mut ll)) = list_mut(app, t.strip, chain) else {
+    let rate = rate(app);
+    let loaded = devices
+        .into_iter()
+        .map(|mut desc| {
+            let l = load_inserted(&mut desc, active, rate);
+            (desc, l)
+        })
+        .collect();
+    insert_loaded(app, t, gap, loaded);
+}
+
+/// Puts devices loaded for an insertion in place. A plugin that did not load is left out and
+/// leaves no gap.
+pub(super) fn insert_loaded(app: &mut App, t: BrowserTarget, gap: Option<usize>, devices: Vec<(PluginDesc, Inserted)>) {
+    let chain = t.chain;
+    let Some((list, _)) = list_mut(app, t.strip, chain) else {
         return;
     };
-    let at = descs.len();
-    descs.push(desc);
-    ll.insert(at, Live::Dev(dev.clone()));
-    if matches!(dev.kind, DevKind::Vst2 | DevKind::Vst3) {
-        dev.imp.open_editor();
+    let len = list.len();
+    let start = gap.unwrap_or(len);
+    if start > len {
+        return;
+    }
+    let mut at = start;
+    // Names of the plugins that did not load, and the message of a top-level failure.
+    let (mut failed, mut error) = (Vec::new(), None);
+    for (mut desc, loaded) in devices {
+        let live = match apply_inserted(app, &mut desc, loaded, &mut failed) {
+            Ok(live) => live,
+            Err(e) => {
+                failed.push(display_name(&desc));
+                error = Some(e);
+                continue;
+            }
+        };
+        if desc.is_rack() {
+            // The new rack is the whole selection, as after every other insertion.
+            app.devsel = Some(DevLoc {
+                strip: t.strip,
+                dev: at,
+                chain: None,
+            });
+            app.dev_ui.selection = Default::default();
+        }
+        let Some((descs, mut ll)) = list_mut(app, t.strip, chain) else {
+            break;
+        };
+        descs.insert(at, desc);
+        ll.insert(at, live);
+        at += 1;
+    }
+    report_failures(app, &failed, error);
+    if at == start {
+        return;
+    }
+    // Failed loads leave no gap. Shift existing references by the successful count only.
+    if start < len {
+        let shift = |i| if i >= start { i + (at - start) } else { i };
+        if chain.is_none() {
+            top_devs_moved(app, t.strip, |i| Some(shift(i)));
+            shift_rack_devsel(app, t.strip, |i| Some(shift(i)));
+        }
+        if let Some(i) = devsel_in(app, t.strip, chain) {
+            set_devsel_index(app, shift(i));
+        }
     }
     app.touch_structure();
+}
+
+/// Loads one inserted description at `rate`; needs no `App`, so it runs on the loader thread.
+pub(super) fn load_inserted(desc: &mut PluginDesc, active: bool, (sr, block): (f64, usize)) -> Inserted {
+    let mut out = Inserted::failed("");
+    if desc.is_rack() {
+        let mut errs = Vec::new();
+        let plugins = std::slice::from_ref(desc);
+        let live = device::load_chain_active(plugins, active, sr, block, &mut errs);
+        super::app::record_failures(plugins, &live, active, &mut out.missing, &mut out.failed);
+        out.live = live
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("Could not load {}", desc.name));
+        return out;
+    }
+    if !active || !desc.enabled {
+        out.live = Ok(Live::Unloaded);
+        return out;
+    }
+    match device::load(desc, sr, block) {
+        Ok(dev) => {
+            out.found = true;
+            if desc.name.is_empty() {
+                desc.name = dev.name.clone();
+            }
+            if desc.cid.is_empty() {
+                desc.cid = dev.cid.clone();
+            }
+            out.live = Ok(Live::Dev(dev));
+        }
+        Err(e) => out.live = Err(e),
+    }
+    out
+}
+
+/// The UI side of an inserted description's load: records what is missing or found again,
+/// and opens a new plugin's editor.
+fn apply_inserted(
+    app: &mut App,
+    desc: &mut PluginDesc,
+    loaded: Inserted,
+    failed: &mut Vec<String>,
+) -> Result<Live, String> {
+    if desc.is_rack() {
+        // A rack's own description cannot fail; its missing devices stay as empty slots.
+        app.missing_plugins.extend(loaded.missing);
+        failed.extend(loaded.failed);
+    } else if loaded.found {
+        app.missing_plugins.remove(&desc.path);
+    }
+    let live = loaded.live?;
+    if let Live::Dev(dev) = &live
+        && matches!(dev.kind, DevKind::Vst2 | DevKind::Vst3 | DevKind::Clap)
+    {
+        dev.imp.open_editor();
+    }
+    Ok(live)
+}
+
+/// A plugin's name for a message: its own, else its file name.
+fn display_name(desc: &PluginDesc) -> String {
+    if !desc.name.is_empty() {
+        return desc.name.clone();
+    }
+    let file = desc.path.rsplit(['/', '\\']).next().unwrap_or(&desc.path);
+    file.split('.').next().unwrap_or(file).to_string()
+}
+
+/// The status after an insertion in which some plugins did not load. One failure keeps
+/// its own message; several give their number and the first names, as the status line
+/// has room for only a few.
+fn report_failures(app: &mut App, failed: &[String], error: Option<String>) {
+    const NAMED: usize = 3;
+    app.status = match (failed, error) {
+        ([], _) => return,
+        ([_], Some(e)) => e,
+        ([name], None) => format!("Could not load: {name}"),
+        (names, _) => {
+            let first = names[..names.len().min(NAMED)].join(", ");
+            let more = names.len().saturating_sub(NAMED);
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            format!("Could not load {} plugins: {first}{more}", names.len())
+        }
+    };
 }
 
 // ---- MIDI maps that carry an index (not copied from the original, ARCHITECTURE.md 2.15) -------
@@ -1367,11 +1614,14 @@ fn removed_index(j: usize, i: usize) -> Option<usize> {
 
 /// Drops a device selection that no longer names a device, and closes a Save Rack dialog
 /// that no longer names a rack.
-fn fix_refs(app: &mut App) {
+pub(super) fn fix_refs(app: &mut App) {
     if let Some(d) = app.devsel
         && !dev_exists(app, d)
     {
         app.devsel = None;
+    }
+    if app.devsel.is_none() {
+        app.dev_ui.selection = Selection::default();
     }
     if let Some(d) = &app.dialog_ui.save_rack
         && !app

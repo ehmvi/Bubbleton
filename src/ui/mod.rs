@@ -5,7 +5,7 @@
 //! Frame order (`frame::frame`, spec `ui-main` section 2.1):
 //! `App::tick` -> loading overlay -> shortcuts -> dropped files -> `topbar::show` ->
 //! status bar -> `devices::show` -> `mixer::show` -> `ops::run` (queued commands) ->
-//! `prefs::show`, `browser::show`, `dialogs::show` -> `strip::map_overlay` ->
+//! `prefs::show`, `browser::show`, `dialogs::show`, `perfmon::show` -> `strip::map_overlay` ->
 //! `ops::run` again (commands queued by the windows) -> `App::flush_engine`.
 use crate::audio::Backend;
 use crate::device::Live;
@@ -19,12 +19,17 @@ use std::time::Instant;
 
 pub mod app;
 pub mod browser;
+mod device_windows;
 pub mod devices;
 pub mod dialogs;
+mod eq;
 pub mod frame;
+mod history;
+mod leveler;
 pub mod mixer;
 pub mod ops;
 pub mod panels;
+mod perfmon;
 pub mod prefs;
 pub mod strip;
 pub mod style;
@@ -75,32 +80,34 @@ pub struct BrowserTarget {
     pub chain: Option<(usize, usize)>,
 }
 
-/// The 19 application actions (menus, shortcuts, context menus). Spec `ui-main`
-/// section 2.3; routing in `strip-ops` section 2.1. The numbers are the
-/// original's action ids, kept for cross-reference with the specs.
+/// Application actions shared by menus and global shortcuts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    InsertAudio = 0,
-    InsertMidi = 1,
-    InsertReturn = 2,
-    Rename = 3,
-    Delete = 4,
-    Duplicate = 5,
-    Group = 6,
-    Ungroup = 7,
-    SelectAll = 8,
-    MapMode = 9,
-    SavePreset = 10,
-    SavePresetAs = 11,
-    Preferences = 12,
-    Fold = 13,
-    SoloSelected = 14,
-    ActiveSelected = 15,
-    Escape = 16,
+    Undo,
+    Redo,
+    InsertAudio,
+    InsertMidi,
+    InsertReturn,
+    Rename,
+    Delete,
+    Duplicate,
+    Copy,
+    Paste,
+    Group,
+    Ungroup,
+    SelectAll,
+    MapMode,
+    SavePreset,
+    SavePresetAs,
+    Preferences,
+    Fold,
+    SoloSelected,
+    ActiveSelected,
+    Escape,
     /// F1..F8: payload 0..=7.
-    ToggleActive = 17,
+    ToggleActive,
     /// Left / Right: payload -1 / +1.
-    Move = 18,
+    Move,
 }
 
 /// Commands queued during drawing and run by `ops::run` after the mixer is drawn, in order.
@@ -120,8 +127,17 @@ pub enum Cmd {
     // Device commands (spec `ui-devices` section 2.10).
     OpenBrowser(BrowserTarget),
     SelectDev(DevLoc),
+    ExtendDev(DevLoc),
+    ToggleSelection(DevLoc),
     ToggleDev(DevLoc),
+    CopyDev(DevLoc),
+    PasteDev(DevLoc),
+    Cut,
+    /// The tile's "x": this device alone.
     DeleteDev(DevLoc),
+    /// The context menu's Delete: the selected range when the device lies in it.
+    DeleteBlock(DevLoc),
+    /// Move, Duplicate and Group act on the selected range when the device lies in it.
     MoveDev(DevLoc, i32),
     DuplicateDev(DevLoc),
     GroupIntoRack(DevLoc),
@@ -131,6 +147,8 @@ pub enum Cmd {
     DeleteChain(usize, usize, usize),
     /// Insert a new device at the end of the target's list: a plugin, a built-in or a rack.
     InsertDev(BrowserTarget, PluginDesc),
+    /// Insert the browser selection at a gap in a strip or rack chain.
+    DropPlugins(DevLoc, Vec<PluginDesc>),
     /// Load the named preset from the presets folder.
     LoadPreset(String),
     /// Toggle a device or rack's folded (collapsed) visual state.

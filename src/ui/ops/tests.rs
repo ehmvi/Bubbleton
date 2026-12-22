@@ -942,7 +942,8 @@ fn device_duplicate_inserts_after() {
     // The copy got the synced state.
     assert_eq!(dev_of(&app, 1).imp.params()[0].get(), -6.0);
     assert_eq!(app.chans[0].s.plugins[0].state, app.chans[0].s.plugins[1].state);
-    assert_eq!(app.devsel, Some(top(0, 0)));
+    // The copy becomes the selection (select-edits 2.2).
+    assert_eq!(app.devsel, Some(top(0, 1)));
     assert_eq!(app.chans.len(), 6);
 }
 
@@ -963,29 +964,25 @@ fn group_into_rack_in_place() {
         Live::Rack(lc) => assert!(Arc::ptr_eq(lc[0][0].as_ref().unwrap(), &lim)),
         _ => panic!("not a rack"),
     }
-    assert_eq!(
-        app.devsel,
-        Some(DevLoc {
-            strip: 0,
-            dev: 1,
-            chain: Some((0, 0))
-        })
-    );
-    // A rack, or a device inside a chain, is not grouped again; Ctrl+G with a chain device
-    // selected groups strips.
+    // The new rack becomes the selection (select-edits 2.2).
+    assert_eq!(app.devsel, Some(top(0, 1)));
+    // A rack, or a device inside a chain, is not grouped again, each with its message; Ctrl+G
+    // with a chain device selected does not group strips.
     exec(&mut app, Cmd::GroupIntoRack(top(0, 1)));
-    exec(
-        &mut app,
-        Cmd::GroupIntoRack(DevLoc {
-            strip: 0,
-            dev: 1,
-            chain: Some((0, 0)),
-        }),
-    );
+    assert_eq!(app.status, NO_NESTED_RACK);
+    app.status.clear();
+    exec(&mut app, Cmd::GroupIntoRack(inside(1, 0, 0)));
+    assert_eq!(app.status, ALREADY_IN_RACK);
     assert_eq!(
         app.chans[0].s.plugins[1].chains.as_ref().unwrap()[0].plugins[0].name,
         "Limiter"
     );
+    app.status.clear();
+    app.devsel = Some(inside(1, 0, 0));
+    act(&mut app, Action::Group);
+    assert_eq!(app.status, ALREADY_IN_RACK);
+    assert_eq!(app.chans[0].s.kind, Kind::Track);
+    app.devsel = None;
     act(&mut app, Action::Group);
     assert_eq!(app.chans[0].s.kind, Kind::Group);
 }
@@ -1408,34 +1405,14 @@ fn selection_inside_a_rack_follows_top_level_edits() {
     );
     assert_eq!(app.devsel, Some(sel(0)));
     assert_eq!(name(&app), "in2");
-    exec(
-        &mut app,
-        Cmd::DuplicateDev(DevLoc {
-            strip: 0,
-            dev: 1,
-            chain: None,
-        }),
+    // A copy of a rack goes after it and becomes the selection (select-edits 2.2).
+    exec(&mut app, Cmd::DuplicateDev(top(0, 0)));
+    assert_eq!(app.devsel, Some(top(0, 1)));
+    assert_eq!(
+        app.chans[0].s.plugins[1].chains.as_ref().unwrap()[0].plugins[0].name,
+        "in2"
     );
-    assert_eq!(name(&app), "in2");
-    // A copy of the rack goes after it; the selection stays on the original.
-    exec(
-        &mut app,
-        Cmd::DuplicateDev(DevLoc {
-            strip: 0,
-            dev: 0,
-            chain: None,
-        }),
-    );
-    assert_eq!(app.devsel, Some(sel(0)));
-    exec(
-        &mut app,
-        Cmd::DuplicateDev(DevLoc {
-            strip: 0,
-            dev: 2,
-            chain: None,
-        }),
-    );
-    assert_eq!(app.devsel, Some(sel(0)));
+    app.devsel = Some(sel(0));
     // Deleting the rack itself drops the selection.
     exec(
         &mut app,
@@ -1824,4 +1801,1341 @@ fn racks_keep_their_shown_chain_when_devices_move() {
     assert_eq!(app.dev_ui.chain_sel.get(&(id, 2)), Some(&1));
     exec(&mut app, Cmd::DeleteDev(top(0, 2)));
     assert!(app.dev_ui.chain_sel.is_empty());
+}
+
+#[test]
+fn undo_keeps_the_chain_each_rack_shows() {
+    let mut a = racks();
+    let id = a.chans[0].s.id;
+    exec(&mut a, Cmd::AddChain(0, 1));
+    exec(&mut a, Cmd::AddChain(0, 3));
+    a.checkpoint();
+    // Rack 1 (index 1) shows chain 2, rack 3 (index 3) shows chain 2 too.
+    a.dev_ui.chain_sel.insert((id, 1), 1);
+    a.dev_ui.chain_sel.insert((id, 3), 1);
+    // An unrelated fader move, undone and redone.
+    a.chans[2].s.vol = -3.0;
+    a.touch();
+    a.checkpoint();
+    act(&mut a, Action::Undo);
+    assert_eq!(a.dev_ui.chain_sel.get(&(id, 1)), Some(&1));
+    assert_eq!(a.dev_ui.chain_sel.get(&(id, 3)), Some(&1));
+    act(&mut a, Action::Redo);
+    assert_eq!(a.dev_ui.chain_sel.get(&(id, 1)), Some(&1));
+    // Undoing a delete in front of the racks moves them: they keep their chain.
+    exec(&mut a, Cmd::DeleteDev(top(0, 0)));
+    a.checkpoint();
+    assert_eq!(a.dev_ui.chain_sel.get(&(id, 0)), Some(&1));
+    act(&mut a, Action::Undo);
+    assert_eq!(a.dev_ui.chain_sel.get(&(id, 1)), Some(&1));
+    assert_eq!(a.dev_ui.chain_sel.get(&(id, 3)), Some(&1));
+    assert_eq!(a.dev_ui.chain_sel.get(&(id, 0)), None);
+    act(&mut a, Action::Redo);
+    assert_eq!(a.dev_ui.chain_sel.get(&(id, 0)), Some(&1));
+}
+
+#[test]
+fn undo_shows_the_chain_of_the_selected_device() {
+    let mut a = racks();
+    exec(&mut a, Cmd::AddChain(0, 1));
+    exec(
+        &mut a,
+        Cmd::InsertDev(
+            BrowserTarget {
+                strip: 0,
+                chain: Some((1, 1)),
+            },
+            util("deep"),
+        ),
+    );
+    a.checkpoint();
+    let id = a.chans[0].s.id;
+    a.dev_ui.chain_sel.insert((id, 1), 1);
+    exec(&mut a, Cmd::SelectDev(inside(1, 1, 0)));
+    a.checkpoint();
+    // The user goes back to chain 1, then undoes a fader move.
+    a.dev_ui.chain_sel.insert((id, 1), 0);
+    a.chans[2].s.vol = -3.0;
+    a.touch();
+    a.checkpoint();
+    act(&mut a, Action::Undo);
+    assert_eq!(a.devsel, Some(inside(1, 1, 0)));
+    assert_eq!(
+        a.dev_ui.chain_sel.get(&(id, 1)),
+        Some(&1),
+        "the selected device is in sight"
+    );
+}
+
+#[test]
+fn a_rack_from_the_browser_is_the_whole_selection() {
+    let mut a = plugins(&["A", "B", "C"]);
+    exec(&mut a, Cmd::SelectDev(top(0, 0)));
+    exec(&mut a, Cmd::ToggleSelection(top(0, 2)));
+    exec(
+        &mut a,
+        Cmd::InsertDev(BrowserTarget { strip: 0, chain: None }, PluginDesc::rack()),
+    );
+    assert_eq!(a.devsel, Some(top(0, 3)));
+    assert!(!a.selected(top(0, 2)), "C is no longer selected");
+    act(&mut a, Action::Delete);
+    assert_eq!(dev_names(&a), ["A", "B", "C"]);
+}
+
+fn session_json(app: &mut App) -> serde_json::Value {
+    app.flush_engine();
+    app.checkpoint();
+    let mut session = app.sess.clone();
+    session.strips = app.chans.iter().map(|ch| ch.s.clone()).collect();
+    serde_json::to_value(session).unwrap()
+}
+
+fn round_trip(app: &mut App, edit: impl FnOnce(&mut App)) {
+    let before = session_json(app);
+    edit(app);
+    let after = session_json(app);
+    assert_ne!(before, after);
+    act(app, Action::Undo);
+    assert_eq!(app.status, "Undone (Ctrl+Y to redo)");
+    assert_eq!(session_json(app), before);
+    act(app, Action::Redo);
+    assert_eq!(app.status, "Redone");
+    assert_eq!(session_json(app), after);
+}
+
+#[test]
+fn history_round_trips_strip_and_routing_edits() {
+    for action in [
+        Action::InsertAudio,
+        Action::InsertMidi,
+        Action::InsertReturn,
+        Action::Duplicate,
+        Action::Group,
+        Action::SoloSelected,
+        Action::ActiveSelected,
+        Action::Delete,
+    ] {
+        round_trip(&mut abc(), |app| act(app, action));
+    }
+    round_trip(&mut nested(), |app| act(app, Action::Ungroup));
+    for cmd in [
+        Cmd::SetColour(0, 7),
+        Cmd::DragDrop(0, 2.),
+        Cmd::Action(Action::Move, 1),
+        Cmd::Action(Action::ToggleActive, 1),
+        Cmd::DeleteStrip(0),
+        Cmd::DeleteStrip(3),
+    ] {
+        let mut app = abc();
+        app.sess.maps = vec![map_to(Target::Send(1, 0), 1), map_to(Target::Send(2, 1), 2)];
+        app.chans[0].s.sends = vec![-9., -21.];
+        round_trip(&mut app, |app| exec(app, cmd));
+    }
+    round_trip(&mut abc(), |app| {
+        app.rename = Some((0, "Renamed".into()));
+        exec(app, Cmd::CommitRename(0));
+    });
+    round_trip(&mut abc(), |app| {
+        app.chans[0].s.input = Input::Mono(1);
+        app.chans[0].s.vol = -11.;
+        app.sess.maps.push(map_to(Target::Vol(1), 5));
+        app.touch();
+    });
+}
+
+#[test]
+fn history_round_trips_devices_racks_and_live_parameters() {
+    let mut app = with_devices();
+    let utility = dev_of(&app, 0);
+    let meter = app.chans[0].meter.clone();
+    round_trip(&mut app, |_| utility.imp.params()[0].set(-7.));
+    assert_eq!(utility.imp.params()[0].get(), -7.);
+    round_trip(&mut app, |a| exec(a, Cmd::GroupIntoRack(top(0, 0))));
+    round_trip(&mut app, |a| exec(a, Cmd::AddChain(0, 0)));
+    round_trip(&mut app, |a| {
+        exec(
+            a,
+            Cmd::MoveDevTo {
+                from: inside(0, 0, 0),
+                to: inside(0, 1, 0),
+            },
+        )
+    });
+    assert!(Arc::ptr_eq(&utility, &live_dev(&app, inside(0, 1, 0)).unwrap()));
+    assert!(Arc::ptr_eq(&meter, &app.chans[0].meter));
+    round_trip(&mut app, |a| exec(a, Cmd::DeleteChain(0, 0, 1)));
+    for cmd in [
+        Cmd::ToggleDev(top(0, 0)),
+        Cmd::DuplicateDev(top(0, 0)),
+        Cmd::MoveDev(top(0, 0), 1),
+        Cmd::SetSidechain(top(0, 0), Some(2)),
+        Cmd::DeleteDev(top(0, 0)),
+        Cmd::InsertDev(
+            BrowserTarget { strip: 0, chain: None },
+            PluginDesc::builtin(BUILTIN_UTILITY, "New"),
+        ),
+    ] {
+        let mut a = with_devices();
+        dev_of(&a, 0).imp.params()[0].set(-12.);
+        round_trip(&mut a, |a| exec(a, cmd));
+    }
+}
+
+#[test]
+fn undo_flushes_pending_edits_and_clears_stale_targets() {
+    let mut app = abc();
+    act(&mut app, Action::Undo);
+    assert_eq!(app.status, "Nothing to undo");
+    exec(
+        &mut app,
+        Cmd::InsertDev(BrowserTarget { strip: 0, chain: None }, PluginDesc::rack()),
+    );
+    exec(&mut app, Cmd::OpenSaveRack(0, 0));
+    app.browser = Some(BrowserTarget {
+        strip: 0,
+        chain: Some((0, 0)),
+    });
+    app.rename = Some((0, "old".into()));
+    app.armed = Some(Target::DevOn(1, 0));
+    app.dev_ui.chain_sel.insert((1, 0), 0);
+    app.sel = vec![usize::MAX];
+    act(&mut app, Action::Undo);
+    assert!(app.browser.is_none() && app.dialog_ui.save_rack.is_none() && app.rename.is_none());
+    assert!(app.devsel.is_none() && app.armed.is_none() && app.dev_ui.chain_sel.is_empty());
+    assert_eq!(app.sel, [0]);
+    act(&mut app, Action::InsertAudio);
+    act(&mut app, Action::Redo);
+    assert_eq!(app.status, "Nothing to redo");
+}
+
+/// Ticks until a plugin load has finished, as the window would, for at most about 2 s.
+fn wait_for_load(app: &mut App) {
+    for _ in 0..400 {
+        app.tick();
+        if !app.loading {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the load did not finish");
+}
+
+#[test]
+fn external_plugin_settings_follow_the_live_instance_until_removal() {
+    use std::sync::atomic::{AtomicBool, AtomicU8};
+    struct External(AtomicU8, AtomicBool);
+    impl device::Processor for External {
+        fn prepare(&self, _: f64, _: usize) {}
+        fn process(&self, _: &mut [f32], _: &mut [f32]) {}
+        fn state(&self) -> Vec<u8> {
+            vec![self.0.load(Ordering::Relaxed)]
+        }
+        fn set_state(&self, _: &[u8]) {
+            panic!("reset a live plugin")
+        }
+        fn close_editor(&self) {
+            self.1.store(false, Ordering::Relaxed);
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+    let mut app = abc();
+    app.begin_edits();
+    let dev = Arc::new(device::Device {
+        path: "/missing.so".into(),
+        cid: String::new(),
+        name: "Test".into(),
+        enabled: AtomicBool::new(true),
+        kind: DevKind::Vst2,
+        busy_ns: Default::default(),
+        imp: Box::new(External(AtomicU8::new(1), AtomicBool::new(true))),
+    });
+    let plugin = dev.imp.as_any().downcast_ref::<External>().unwrap();
+    app.chans[0].s.plugins.push(PluginDesc::builtin(&dev.path, "Test"));
+    app.chans[0].live.push(Live::Dev(dev.clone()));
+    app.touch_structure();
+    app.checkpoint();
+    app.chans[0].s.pan = 0.25;
+    app.checkpoint();
+    plugin.0.store(42, Ordering::Relaxed);
+    act(&mut app, Action::Undo);
+    assert!(Arc::ptr_eq(&dev, &dev_of(&app, 0)));
+    assert!(plugin.1.load(Ordering::Relaxed));
+    act(&mut app, Action::Undo);
+    assert!(!plugin.1.load(Ordering::Relaxed));
+    act(&mut app, Action::Redo);
+    assert_eq!(app.chans[0].s.plugins[0].state, "2a");
+    // The plugin was not live: Redo loads it on the loader thread.
+    assert!(app.loading);
+    wait_for_load(&mut app);
+
+    app.chans[0].live[0] = Live::Dev(dev.clone());
+    app.checkpoint();
+    exec(&mut app, Cmd::DeleteDev(top(0, 0)));
+    plugin.0.store(99, Ordering::Relaxed);
+    act(&mut app, Action::Undo);
+    assert_eq!(app.chans[0].s.plugins[0].state, "63");
+}
+
+#[test]
+fn shift_keeps_anchor_and_command_toggles_only_in_one_list() {
+    let mut a = racks();
+    let t = |i| top(0, i);
+    exec(&mut a, Cmd::SelectDev(t(1)));
+    exec(&mut a, Cmd::ExtendDev(t(3)));
+    assert_eq!(a.selection(), Some(Block { first: t(1), count: 3 }));
+    exec(&mut a, Cmd::ExtendDev(t(0)));
+    assert_eq!(a.selection(), Some(Block { first: t(0), count: 2 }));
+    exec(&mut a, Cmd::ToggleSelection(t(3)));
+    assert!(a.selected(t(3)) && !a.selected(t(2)));
+    assert_eq!(a.devsel, Some(t(0)));
+    assert_eq!(a.block_at(t(3)).unwrap().count, 1);
+    assert_eq!(a.block_at(t(1)).unwrap().devices(&a).unwrap().len(), 2);
+    act(&mut a, Action::Escape);
+    assert!(a.selected(t(3)));
+    exec(&mut a, Cmd::ToggleSelection(t(3)));
+    assert!(!a.selected(t(3)));
+    exec(&mut a, Cmd::ToggleSelection(t(0)));
+    assert_eq!(a.selection().unwrap().count, 1);
+    exec(&mut a, Cmd::ExtendDev(inside(2, 0, 0)));
+    assert_eq!(a.devsel, Some(inside(2, 0, 0)));
+    assert!(!a.selected(t(2)));
+    exec(&mut a, Cmd::ToggleSelection(inside(1, 0, 0)));
+    assert_eq!(a.devsel, Some(inside(1, 0, 0)));
+    exec(&mut a, Cmd::Select(2));
+    assert!(a.selection().is_none());
+}
+
+fn plugins(names: &[&str]) -> App {
+    let mut a = abc();
+    let ch = &mut a.chans[0];
+    ch.s.plugins = names
+        .iter()
+        .map(|name| PluginDesc::builtin(BUILTIN_UTILITY, name))
+        .collect();
+    ch.live = device::load_chain(&ch.s.plugins, 48000., 128, &mut Vec::new());
+    a
+}
+
+fn range(app: &mut App, from: DevLoc, to: DevLoc) {
+    exec(app, Cmd::SelectDev(from));
+    exec(app, Cmd::ExtendDev(to));
+}
+
+#[test]
+fn copy_cut_and_paste_device_blocks() {
+    let mut a = plugins(&["A", "B", "C", "D"]);
+    dev_of(&a, 1).imp.params()[0].set(-3.);
+    range(&mut a, top(0, 2), top(0, 1));
+    exec(&mut a, Cmd::ToggleSelection(top(0, 0)));
+    exec(&mut a, Cmd::CopyDev(top(0, 2)));
+    assert_eq!(a.status, "Copied 2 devices");
+    dev_of(&a, 1).imp.params()[0].set(-8.);
+    round_trip(&mut a, |a| {
+        act(a, Action::Paste);
+        assert_eq!(
+            a.selection(),
+            Some(Block {
+                first: top(0, 3),
+                count: 2
+            })
+        );
+        assert_eq!(a.devsel, Some(top(0, 4)));
+        assert_eq!(dev_of(a, 3).imp.params()[0].get(), -3.);
+        assert_ne!(a.chans[0].s.plugins[1].uid, a.chans[0].s.plugins[3].uid);
+        assert!(!Arc::ptr_eq(&dev_of(a, 1), &dev_of(a, 3)));
+    });
+    assert_eq!(dev_names(&a), ["A", "B", "C", "B", "C", "D"]);
+    range(&mut a, top(0, 3), top(0, 4));
+    exec(&mut a, Cmd::ToggleSelection(top(0, 0)));
+    round_trip(&mut a, |a| exec(a, Cmd::Cut));
+    assert_eq!(dev_names(&a), ["A", "B", "C", "D"]);
+    exec(&mut a, Cmd::Select(1));
+    exec(&mut a, Cmd::Cut);
+    act(&mut a, Action::Paste);
+    assert_eq!(a.chans[1].s.plugins.len(), 2);
+    exec(&mut a, Cmd::CopyDev(top(0, 3)));
+    assert_eq!(a.status, "Copied D");
+    exec(&mut a, Cmd::PasteDev(top(0, 0)));
+    assert_eq!(dev_names(&a), ["A", "D", "B", "C", "D"]);
+}
+
+#[test]
+fn rack_clipboard_never_nests_racks() {
+    let mut a = with_devices();
+    exec(&mut a, Cmd::GroupIntoRack(top(0, 0)));
+    exec(&mut a, Cmd::CopyDev(top(0, 0)));
+    let child = inside(0, 0, 0);
+    exec(&mut a, Cmd::PasteDev(child));
+    assert_eq!(a.devsel, Some(top(0, 1)));
+    assert_ne!(
+        desc_at(&a, child).unwrap().uid,
+        desc_at(&a, inside(1, 0, 0)).unwrap().uid
+    );
+    exec(&mut a, Cmd::CopyDev(child));
+    exec(&mut a, Cmd::PasteDev(inside(1, 0, 0)));
+    assert_eq!(a.devsel, Some(inside(1, 0, 1)));
+    assert_eq!(desc_at(&a, inside(1, 0, 1)).unwrap().name, "Utility");
+}
+
+#[test]
+fn paste_group_remaps_parents_pads_sends_and_leaves_maps_alone() {
+    let mut a = nested();
+    a.sess.maps.push(map_to(Target::Vol(3), 1));
+    a.sel = vec![0, 1, 2];
+    act(&mut a, Action::Copy);
+    assert_eq!(a.status, "Copied 4 tracks");
+    act(&mut a, Action::InsertReturn);
+    round_trip(&mut a, |a| act(a, Action::Paste));
+    assert_eq!(&names(&a)[5..9], ["G", "N", "x", "y"]);
+    assert_eq!(&ids(&a)[5..9], [9, 10, 11, 12]);
+    assert_eq!(&parents(&a)[5..9], [0, 9, 10, 9]);
+    assert_eq!(a.chans[7].s.sends, [DB_OFF, DB_OFF]);
+    assert_eq!(a.sess.maps.len(), 1);
+    assert_eq!(a.sel, [5]);
+    exec(&mut a, Cmd::Select(4));
+    act(&mut a, Action::Copy);
+    assert_eq!(a.status, "Copied T");
+    exec(&mut a, Cmd::Select(11));
+    act(&mut a, Action::Copy);
+    assert_eq!(a.status, "Return tracks and Main can't be copied");
+    exec(&mut a, Cmd::Select(2));
+    act(&mut a, Action::Paste);
+    assert_eq!((a.cur, a.chans[3].s.parent, a.chans[3].s.name.as_str()), (3, 2, "T"));
+}
+
+#[test]
+fn clipboard_never_retargets_a_recycled_sidechain_id() {
+    let mut a = with_devices();
+    a.chans[0].s.plugins[0].sidechain = Some(2);
+    a.chans[0].s.plugins[1].sidechain = Some(0);
+    act(&mut a, Action::Copy);
+    act(&mut a, Action::Paste);
+    assert_eq!(a.chans[1].s.plugins[0].sidechain, Some(2));
+    let mut replacement = a.chans[2].s.clone();
+    replacement.name = "Unrelated".into();
+    a.chans[2] = Channel::new(replacement);
+    act(&mut a, Action::Paste);
+    assert_eq!(a.chans[2].s.plugins[0].sidechain, None);
+    assert_eq!(a.chans[2].s.plugins[1].sidechain, Some(0));
+}
+
+#[test]
+fn delete_combines_range_and_toggles_once_in_descending_order() {
+    let mut a = plugins(&["A", "B", "C", "D", "E", "F"]);
+    range(&mut a, top(0, 1), top(0, 3));
+    for i in [2, 0, 5] {
+        exec(&mut a, Cmd::ToggleSelection(top(0, i)));
+    }
+    round_trip(&mut a, |a| act(a, Action::Delete));
+    assert_eq!(dev_names(&a), ["E"]);
+    assert_eq!(a.devsel, None);
+}
+
+#[test]
+fn repeated_strip_paste_gets_fresh_ids_devices_and_group_membership() {
+    let mut a = with_devices();
+    // An empty clipboard and stale locations do nothing.
+    act(&mut a, Action::Paste);
+    exec(&mut a, Cmd::CopyDev(top(0, 9)));
+    exec(&mut a, Cmd::PasteDev(top(7, 0)));
+    a.devsel = Some(top(0, 9));
+    act(&mut a, Action::Copy);
+    assert_eq!(a.chans.len(), 6);
+    a.devsel = None;
+    a.chans[0].s.win = 77;
+    act(&mut a, Action::Copy);
+    assert_eq!(a.status, "Copied A");
+    act(&mut a, Action::Paste);
+    act(&mut a, Action::Paste);
+    assert_eq!(names(&a)[..5], ["A", "A", "A", "B", "C"]);
+    assert_eq!(ids(&a)[..3], [1, 7, 8]);
+    assert_eq!(a.chans[..3].iter().map(|ch| ch.s.win).collect::<Vec<_>>(), [77, 0, 0]);
+    let uids: std::collections::HashSet<u64> = a.chans[..3]
+        .iter()
+        .flat_map(|ch| ch.s.plugins.iter().map(|p| p.uid))
+        .collect();
+    assert_eq!(uids.len(), 6);
+    let first = match &a.chans[1].live[0] {
+        Live::Dev(d) => d.clone(),
+        _ => panic!("pasted device not loaded"),
+    };
+    assert!(!Arc::ptr_eq(&first, &dev_of(&a, 0)));
+
+    // A group pasted after a member of another group lands inside that group, its own
+    // member follows the new group id.
+    let mut n = nested();
+    n.sel = vec![1];
+    n.cur = 1;
+    act(&mut n, Action::Copy);
+    assert_eq!(n.status, "Copied 2 tracks");
+    exec(&mut n, Cmd::Select(3));
+    round_trip(&mut n, |n| act(n, Action::Paste));
+    assert_eq!(names(&n)[..6], ["G", "N", "x", "y", "N", "x"]);
+    assert_eq!(parents(&n)[4..6], [1, 8]);
+    assert_eq!((n.cur, n.sel.as_slice()), (4, &[4][..]));
+}
+
+fn util(name: &str) -> PluginDesc {
+    PluginDesc::builtin(BUILTIN_UTILITY, name)
+}
+
+fn selected_names(app: &App) -> Vec<&str> {
+    let list = &app.chans[0].s.plugins;
+    (0..list.len())
+        .filter(|&i| app.selected(top(0, i)))
+        .map(|i| list[i].name.as_str())
+        .collect()
+}
+
+#[test]
+fn a_range_names_the_same_devices_after_an_edit_beside_it() {
+    // Focus at the lower end: the "x" on a device inside the range.
+    let mut a = plugins(&["A", "B", "C", "D", "E"]);
+    range(&mut a, top(0, 2), top(0, 0));
+    exec(&mut a, Cmd::DeleteDev(top(0, 1)));
+    assert_eq!(selected_names(&a), ["A", "C"]);
+    act(&mut a, Action::Delete);
+    assert_eq!(dev_names(&a), ["D", "E"]);
+    // Focus at the upper end: the edit moves the focus, and the range follows it.
+    let mut a = plugins(&["A", "B", "C", "D", "E"]);
+    range(&mut a, top(0, 0), top(0, 2));
+    exec(&mut a, Cmd::DeleteDev(top(0, 1)));
+    assert_eq!(selected_names(&a), ["A", "C"]);
+    // A browser drop at a gap inside the range is not selected, and the range keeps its end.
+    let mut a = plugins(&["A", "B", "C", "D"]);
+    range(&mut a, top(0, 2), top(0, 0));
+    exec(&mut a, Cmd::DropPlugins(top(0, 1), vec![util("New")]));
+    assert_eq!(dev_names(&a), ["A", "New", "B", "C", "D"]);
+    assert!(a.selected(top(0, 3)), "C is still selected");
+    assert!(!a.selected(top(0, 4)), "D was never selected");
+    // A deleted far end leaves the focus alone.
+    let mut a = plugins(&["A", "B", "C"]);
+    range(&mut a, top(0, 0), top(0, 2));
+    exec(&mut a, Cmd::DeleteDev(top(0, 0)));
+    assert_eq!(selected_names(&a), ["C"]);
+}
+
+#[test]
+fn range_moves_one_place_and_stays_selected() {
+    let mut a = plugins(&["A", "B", "C", "D", "E"]);
+    let b = dev_of(&a, 1);
+    range(&mut a, top(0, 1), top(0, 2));
+    exec(&mut a, Cmd::ToggleSelection(top(0, 4)));
+    round_trip(&mut a, |a| {
+        act_p(a, Action::Move, 1);
+        assert_eq!(
+            a.selection(),
+            Some(Block {
+                first: top(0, 2),
+                count: 2
+            })
+        );
+        assert!(!a.selected(top(0, 4)), "Move clears the Ctrl set");
+    });
+    assert_eq!(dev_names(&a), ["A", "D", "B", "C", "E"]);
+    range(&mut a, top(0, 2), top(0, 3));
+    assert!(Arc::ptr_eq(&b, &dev_of(&a, 2)));
+    exec(&mut a, Cmd::MoveDev(top(0, 3), -1));
+    exec(&mut a, Cmd::MoveDev(top(0, 2), -1));
+    assert_eq!(dev_names(&a), ["B", "C", "A", "D", "E"]);
+    assert_eq!(
+        a.selection(),
+        Some(Block {
+            first: top(0, 0),
+            count: 2
+        })
+    );
+    // At an end nothing happens; a device outside the range moves alone.
+    act_p(&mut a, Action::Move, -1);
+    assert_eq!(dev_names(&a), ["B", "C", "A", "D", "E"]);
+    exec(&mut a, Cmd::MoveDev(top(0, 4), -1));
+    assert_eq!(dev_names(&a), ["B", "C", "A", "E", "D"]);
+    assert_eq!(
+        a.selection(),
+        Some(Block {
+            first: top(0, 0),
+            count: 2
+        })
+    );
+}
+
+fn act_p(app: &mut App, a: Action, p: i32) {
+    exec(app, Cmd::Action(a, p));
+}
+
+#[test]
+fn range_duplicate_selects_the_copies() {
+    let mut a = plugins(&["A", "B", "C", "D"]);
+    dev_of(&a, 2).imp.params()[0].set(-5.);
+    range(&mut a, top(0, 1), top(0, 2));
+    round_trip(&mut a, |a| {
+        act(a, Action::Duplicate);
+        assert_eq!(a.devsel, Some(top(0, 4)));
+        assert_eq!(
+            a.selection(),
+            Some(Block {
+                first: top(0, 3),
+                count: 2
+            })
+        );
+    });
+    assert_eq!(dev_names(&a), ["A", "B", "C", "B", "C", "D"]);
+    assert_eq!(dev_of(&a, 4).imp.params()[0].get(), -5.);
+    assert!(!Arc::ptr_eq(&dev_of(&a, 2), &dev_of(&a, 4)));
+    let uids: std::collections::HashSet<_> = a.chans[0].s.plugins.iter().map(|p| p.uid).collect();
+    assert_eq!(uids.len(), 6);
+}
+
+#[test]
+fn range_groups_into_one_rack_and_refuses_racks() {
+    let mut a = plugins(&["A", "B", "C", "D"]);
+    let c = dev_of(&a, 2);
+    a.sess.maps = vec![map_to(Target::DevOn(1, 1), 1), map_to(Target::DevOn(1, 3), 2)];
+    range(&mut a, top(0, 1), top(0, 2));
+    round_trip(&mut a, |a| {
+        act(a, Action::Group);
+        assert_eq!(
+            a.selection(),
+            Some(Block {
+                first: top(0, 1),
+                count: 1
+            })
+        );
+    });
+    assert_eq!(dev_names(&a), ["A", "Audio Effect Rack", "D"]);
+    let chain = &a.chans[0].s.plugins[1].chains.as_ref().unwrap()[0];
+    assert_eq!((chain.name.as_str(), chain.vol, chain.active), ("Chain 1", 0.0, true));
+    assert_eq!(
+        chain.plugins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        ["B", "C"]
+    );
+    match &a.chans[0].live[1] {
+        Live::Rack(lc) => assert!(Arc::ptr_eq(lc[0][1].as_ref().unwrap(), &c)),
+        _ => panic!("not a rack"),
+    }
+    assert_eq!(
+        a.selection(),
+        Some(Block {
+            first: top(0, 1),
+            count: 1
+        })
+    );
+    // The map of a grouped device goes, the one of D follows it.
+    assert_eq!(a.sess.maps.len(), 1);
+    assert_eq!(a.sess.maps[0].target, Target::DevOn(1, 2));
+    // A range that holds a rack is refused, from the keyboard and from the context menu.
+    range(&mut a, top(0, 0), top(0, 1));
+    let before = dev_names(&a).join(",");
+    act(&mut a, Action::Group);
+    assert_eq!(a.status, NO_NESTED_RACK);
+    exec(&mut a, Cmd::GroupIntoRack(top(0, 0)));
+    assert_eq!(dev_names(&a).join(","), before);
+    // The context menu on a device outside the range groups that device alone.
+    exec(&mut a, Cmd::GroupIntoRack(top(0, 2)));
+    assert_eq!(dev_names(&a), ["A", "Audio Effect Rack", "Audio Effect Rack"]);
+}
+
+#[test]
+fn context_delete_takes_the_range_and_x_one_device() {
+    let mut a = plugins(&["A", "B", "C", "D", "E"]);
+    range(&mut a, top(0, 1), top(0, 2));
+    exec(&mut a, Cmd::ToggleSelection(top(0, 4)));
+    round_trip(&mut a, |a| exec(a, Cmd::DeleteBlock(top(0, 2))));
+    assert_eq!(dev_names(&a), ["A", "D", "E"], "the Ctrl set is only for Del");
+    assert_eq!(a.devsel, None);
+    range(&mut a, top(0, 1), top(0, 2));
+    exec(&mut a, Cmd::DeleteBlock(top(0, 0)));
+    assert_eq!(dev_names(&a), ["D", "E"]);
+    exec(&mut a, Cmd::DeleteDev(top(0, 1)));
+    assert_eq!(dev_names(&a), ["D"]);
+}
+
+#[test]
+fn ctrl_set_follows_its_devices_through_index_shifts() {
+    let mut a = plugins(&["A", "B", "C"]);
+    exec(&mut a, Cmd::SelectDev(top(0, 0)));
+    exec(&mut a, Cmd::ToggleSelection(top(0, 2)));
+    exec(
+        &mut a,
+        Cmd::InsertDev(
+            BrowserTarget { strip: 0, chain: None },
+            PluginDesc::builtin(BUILTIN_UTILITY, "New"),
+        ),
+    );
+    exec(&mut a, Cmd::DeleteDev(top(0, 1)));
+    assert_eq!(dev_names(&a), ["A", "C", "New"]);
+    assert!(a.selected(top(0, 1)) && !a.selected(top(0, 2)));
+    act(&mut a, Action::Delete);
+    assert_eq!(dev_names(&a), ["New"]);
+}
+
+#[test]
+fn dragging_a_range_moves_it_in_order_into_and_out_of_racks() {
+    let mut a = plugins(&["A", "B", "C", "D", "E"]);
+    range(&mut a, top(0, 1), top(0, 2));
+    // Gaps inside the range or at its ends change nothing.
+    for gap in 1..=3 {
+        exec(
+            &mut a,
+            Cmd::MoveDevTo {
+                from: top(0, 1),
+                to: top(0, gap),
+            },
+        );
+    }
+    assert_eq!(dev_names(&a), ["A", "B", "C", "D", "E"]);
+    round_trip(&mut a, |a| {
+        exec(
+            a,
+            Cmd::MoveDevTo {
+                from: top(0, 2),
+                to: top(0, 5),
+            },
+        );
+        assert_eq!(
+            a.selection(),
+            Some(Block {
+                first: top(0, 3),
+                count: 2
+            })
+        );
+    });
+    assert_eq!(dev_names(&a), ["A", "D", "E", "B", "C"]);
+    range(&mut a, top(0, 3), top(0, 4));
+    exec(
+        &mut a,
+        Cmd::MoveDevTo {
+            from: top(0, 3),
+            to: top(0, 0),
+        },
+    );
+    assert_eq!(dev_names(&a), ["B", "C", "A", "D", "E"]);
+    assert_eq!(
+        a.selection(),
+        Some(Block {
+            first: top(0, 0),
+            count: 2
+        })
+    );
+
+    // Into the chain of a rack, after its device.
+    exec(&mut a, Cmd::GroupIntoRack(top(0, 4)));
+    range(&mut a, top(0, 0), top(0, 1));
+    let b = dev_of(&a, 0);
+    round_trip(&mut a, |a| {
+        exec(
+            a,
+            Cmd::MoveDevTo {
+                from: top(0, 0),
+                to: inside(4, 0, 1),
+            },
+        );
+        assert_eq!(
+            a.selection(),
+            Some(Block {
+                first: inside(2, 0, 1),
+                count: 2
+            })
+        );
+    });
+    assert_eq!(dev_names(&a), ["A", "D", "Audio Effect Rack"]);
+    let chain = |a: &App| -> Vec<String> {
+        a.chans[0].s.plugins[2].chains.as_ref().unwrap()[0]
+            .plugins
+            .iter()
+            .map(|p| p.name.clone())
+            .collect()
+    };
+    assert_eq!(chain(&a), ["E", "B", "C"]);
+    assert!(Arc::ptr_eq(&b, &live_dev(&a, inside(2, 0, 1)).unwrap()));
+    range(&mut a, inside(2, 0, 1), inside(2, 0, 2));
+
+    // Out to the top level again; when the last device leaves, the rack goes.
+    exec(
+        &mut a,
+        Cmd::MoveDevTo {
+            from: inside(2, 0, 2),
+            to: top(0, 0),
+        },
+    );
+    assert_eq!(dev_names(&a), ["B", "C", "A", "D", "Audio Effect Rack"]);
+    assert_eq!(chain_at(&a, 4), ["E"]);
+    range(&mut a, top(0, 0), top(0, 1));
+    exec(&mut a, Cmd::ToggleSelection(top(0, 3)));
+    exec(&mut a, Cmd::SelectDev(inside(4, 0, 0)));
+    exec(
+        &mut a,
+        Cmd::MoveDevTo {
+            from: inside(4, 0, 0),
+            to: top(0, 0),
+        },
+    );
+    assert_eq!(dev_names(&a), ["E", "B", "C", "A", "D"]);
+    assert_eq!(
+        a.selection(),
+        Some(Block {
+            first: top(0, 0),
+            count: 1
+        })
+    );
+
+    // A range with a rack never enters a chain; nothing moves.
+    exec(&mut a, Cmd::GroupIntoRack(top(0, 4)));
+    range(&mut a, top(0, 3), top(0, 4));
+    exec(
+        &mut a,
+        Cmd::MoveDevTo {
+            from: top(0, 3),
+            to: inside(4, 0, 0),
+        },
+    );
+    assert_eq!(dev_names(&a), ["E", "B", "C", "A", "Audio Effect Rack"]);
+}
+
+fn chain_at(a: &App, rack: usize) -> Vec<String> {
+    a.chans[0].s.plugins[rack].chains.as_ref().unwrap()[0]
+        .plugins
+        .iter()
+        .map(|p| p.name.clone())
+        .collect()
+}
+
+#[test]
+fn range_edits_with_stale_or_empty_locations_do_nothing() {
+    let mut a = abc();
+    let far = DevLoc {
+        strip: 99,
+        dev: 3,
+        chain: Some((2, 7)),
+    };
+    for cmd in [
+        Cmd::DeleteBlock(top(0, 0)),
+        Cmd::MoveDev(top(0, 0), 1),
+        Cmd::DuplicateDev(top(0, 0)),
+        Cmd::GroupIntoRack(top(0, 0)),
+        Cmd::MoveDevTo {
+            from: top(0, 0),
+            to: top(0, 1),
+        },
+        Cmd::DeleteBlock(far),
+        Cmd::MoveDev(far, -1),
+        Cmd::DuplicateDev(far),
+        Cmd::GroupIntoRack(far),
+        Cmd::MoveDevTo { from: far, to: far },
+        Cmd::ExtendDev(far),
+        Cmd::ToggleSelection(far),
+        Cmd::CopyDev(far),
+        Cmd::PasteDev(far),
+        Cmd::Cut,
+    ] {
+        exec(&mut a, cmd);
+    }
+    // A focus left on a device that no longer exists resolves to no range.
+    for action in [
+        Action::Move,
+        Action::Duplicate,
+        Action::Group,
+        Action::Delete,
+        Action::Copy,
+    ] {
+        a.devsel = Some(top(0, 4));
+        act(&mut a, action);
+    }
+    assert_eq!(a.chans.len(), 6);
+    assert!(a.chans.iter().all(|ch| ch.s.plugins.is_empty()));
+    assert!(a.status.is_empty());
+}
+
+/// A hosted plugin stand-in whose whole state is one byte.
+struct OneByte(std::sync::atomic::AtomicU8);
+
+impl device::Processor for OneByte {
+    fn prepare(&self, _: f64, _: usize) {}
+    fn process(&self, _: &mut [f32], _: &mut [f32]) {}
+    fn state(&self) -> Vec<u8> {
+        vec![self.0.load(Ordering::Relaxed)]
+    }
+    fn set_state(&self, _: &[u8]) {}
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// A stand-in for a plugin at `path` that is live now but cannot be loaded again.
+fn fake_plugin(path: &str, byte: u8) -> DeviceRef {
+    Arc::new(device::Device {
+        path: path.into(),
+        cid: String::new(),
+        name: path.into(),
+        enabled: std::sync::atomic::AtomicBool::new(true),
+        kind: DevKind::Clap,
+        busy_ns: Default::default(),
+        imp: Box::new(OneByte(std::sync::atomic::AtomicU8::new(byte))),
+    })
+}
+
+// Looks for a real plugin file, which goes through the plugin thread: on macOS that is the
+// main thread, which a test never runs.
+#[cfg(target_os = "linux")]
+#[test]
+fn undo_loads_plugins_on_the_loader_thread() {
+    let mut a = abc();
+    let mut rack = PluginDesc::rack();
+    rack.chains.as_mut().unwrap()[0]
+        .plugins
+        .push(PluginDesc::builtin("/missing/b.clap", "b"));
+    a.chans[0].s.plugins = vec![PluginDesc::builtin("/missing/a.clap", "a"), rack, util("U")];
+    let utility = device::load(&util("U"), 48000., 128).unwrap();
+    a.chans[0].live = vec![
+        Live::Dev(fake_plugin("/missing/a.clap", 1)),
+        Live::Rack(vec![vec![Some(fake_plugin("/missing/b.clap", 2))]]),
+        Live::Dev(utility),
+    ];
+    a.touch_structure();
+    a.checkpoint();
+    exec(&mut a, Cmd::DeleteStrip(0));
+    a.flush_engine();
+    a.checkpoint();
+    act(&mut a, Action::Undo);
+    // Nothing was loaded inside the Undo call: the loader thread does it behind the overlay.
+    assert!(a.loading);
+    assert_eq!(dev_names(&a), ["a", "Audio Effect Rack", "U"]);
+    assert!(matches!(&a.chans[0].live[..], [Live::Unloaded, Live::Rack(r), Live::Unloaded] if r[0][0].is_none()));
+    wait_for_load(&mut a);
+    assert!(matches!(&a.chans[0].live[..], [Live::Missing(_), Live::Rack(r), Live::Dev(_)] if r[0][0].is_none()));
+    assert_eq!(a.status, "Undone, could not load: a, b");
+    assert!(a.missing_plugins.contains("/missing/b.clap"));
+    // The load's own checkpoint records nothing: Redo is still there.
+    act(&mut a, Action::Redo);
+    assert_eq!(a.chans[0].s.name, "B");
+}
+
+#[test]
+fn undo_of_built_ins_alone_loads_at_once() {
+    let mut a = plugins(&["A", "B", "C", "D"]);
+    a.checkpoint();
+    exec(&mut a, Cmd::DeleteStrip(0));
+    a.flush_engine();
+    a.checkpoint();
+    act(&mut a, Action::Undo);
+    assert!(!a.loading);
+    assert!(a.chans[0].live.iter().all(|l| matches!(l, Live::Dev(_))));
+}
+
+/// A plugin whose state call waits until `open` is set.
+#[cfg(target_os = "linux")]
+struct Gated {
+    byte: u8,
+    open: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(target_os = "linux")]
+impl device::Processor for Gated {
+    fn prepare(&self, _: f64, _: usize) {}
+    fn process(&self, _: &mut [f32], _: &mut [f32]) {}
+    fn state(&self) -> Vec<u8> {
+        while !self.open.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        vec![self.byte]
+    }
+    fn set_state(&self, _: &[u8]) {}
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// Deleting a plugin reads its state for Undo, and a plugin that never answers must not hold
+/// the window: neither the checkpoint after the delete nor the Undo waits for it for long.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_removed_plugin_state_is_read_off_the_ui_thread() {
+    use std::time::{Duration, Instant};
+    let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gated = |byte| {
+        Arc::new(device::Device {
+            path: "/missing/fx.clap".into(),
+            cid: String::new(),
+            name: "Fx".into(),
+            enabled: std::sync::atomic::AtomicBool::new(true),
+            kind: DevKind::Clap,
+            busy_ns: Default::default(),
+            imp: Box::new(Gated {
+                byte,
+                open: open.clone(),
+            }),
+        })
+    };
+    for answers in [true, false] {
+        let mut a = abc();
+        let mut desc = PluginDesc::builtin("/missing/fx.clap", "Fx");
+        desc.state = "01".into();
+        a.chans[0].s.plugins = vec![desc];
+        a.chans[0].live = vec![Live::Dev(gated(9))];
+        a.touch_structure();
+        a.checkpoint();
+        exec(&mut a, Cmd::DeleteDev(top(0, 0)));
+        let t = Instant::now();
+        a.checkpoint();
+        assert!(
+            t.elapsed() < Duration::from_millis(200),
+            "the checkpoint waited for the plugin"
+        );
+        if answers {
+            // A slow plugin: it answers after the checkpoint, before the Undo needs it.
+            open.store(true, Ordering::Relaxed);
+        }
+        let t = Instant::now();
+        act(&mut a, Action::Undo);
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        let expected = if answers { "09" } else { "01" };
+        assert_eq!(a.chans[0].s.plugins[0].state, expected, "answers: {answers}");
+        open.store(false, Ordering::Relaxed);
+        wait_for_load(&mut a);
+    }
+    open.store(true, Ordering::Relaxed);
+}
+
+// Looks for a real plugin file, which goes through the plugin thread: on macOS that is the
+// main thread, which a test never runs.
+#[cfg(target_os = "linux")]
+#[test]
+fn clipboard_and_undo_carry_vst2_vst3_and_clap_state_alike() {
+    for (kind, path) in [
+        (DevKind::Vst2, "/missing/fx.so"),
+        (DevKind::Vst3, "/missing/fx.vst3"),
+        (DevKind::Clap, "/missing/fx.clap"),
+    ] {
+        let mut app = abc();
+        app.begin_edits();
+        let dev = Arc::new(device::Device {
+            path: path.into(),
+            cid: String::new(),
+            name: "Fx".into(),
+            enabled: std::sync::atomic::AtomicBool::new(true),
+            kind,
+            busy_ns: Default::default(),
+            imp: Box::new(OneByte(std::sync::atomic::AtomicU8::new(7))),
+        });
+        let byte = |d: &DeviceRef, v: u8| {
+            d.imp
+                .as_any()
+                .downcast_ref::<OneByte>()
+                .unwrap()
+                .0
+                .store(v, Ordering::Relaxed)
+        };
+        app.chans[0].s.plugins.push(PluginDesc::builtin(path, "Fx"));
+        app.chans[0].live.push(Live::Dev(dev.clone()));
+        app.touch_structure();
+        app.checkpoint();
+        exec(&mut app, Cmd::CopyDev(top(0, 0)));
+        assert_eq!(app.status, "Copied Fx");
+        byte(&dev, 8);
+        exec(&mut app, Cmd::Select(1));
+        act(&mut app, Action::Paste);
+        assert_eq!(app.chans[1].s.plugins[0].state, "07", "{kind:?}: the state at Copy");
+        // The pasted plugin is looked for on the loader thread (and is not found).
+        assert!(app.loading);
+        wait_for_load(&mut app);
+        byte(&dev, 9);
+        app.checkpoint();
+        exec(&mut app, Cmd::DeleteDev(top(0, 0)));
+        app.checkpoint();
+        act(&mut app, Action::Undo);
+        assert_eq!(app.chans[0].s.plugins[0].state, "09", "{kind:?}: the state at Delete");
+    }
+}
+
+#[test]
+fn undo_leaves_a_missing_plugin_missing() {
+    let mut a = abc();
+    a.chans[0].s.plugins = vec![PluginDesc::builtin("/missing/a.clap", "a")];
+    a.chans[0].live = vec![Live::Missing("not found".into())];
+    a.missing_plugins.insert("/missing/a.clap".into());
+    a.touch_structure();
+    a.checkpoint();
+    let vol = a.chans[0].s.vol;
+    a.chans[0].s.vol = vol - 3.;
+    a.touch();
+    a.checkpoint();
+    act(&mut a, Action::Undo);
+    assert_eq!(a.chans[0].s.vol, vol);
+    // Undoing a fader move must not look for the plugin again, behind the overlay.
+    assert!(!a.loading);
+    assert!(a.missing_plugins.contains("/missing/a.clap"));
+    assert_eq!(a.status, "Undone (Ctrl+Y to redo)");
+}
+
+#[test]
+fn a_drop_with_several_failures_counts_them_and_names_the_first() {
+    let bad = |name: &str| PluginDesc::builtin(&format!("builtin:{name}"), name);
+    let mut a = plugins(&["A"]);
+    let drop = vec![bad("w"), util("New"), bad("x"), bad("y"), bad("z")];
+    exec(&mut a, Cmd::DropPlugins(top(0, 1), drop));
+    assert_eq!(dev_names(&a), ["A", "New"]);
+    assert_eq!(a.status, "Could not load 4 plugins: w, x, y and 1 more");
+    let mut a = plugins(&["A"]);
+    exec(&mut a, Cmd::DropPlugins(top(0, 1), vec![bad("w"), bad("x")]));
+    assert_eq!(a.status, "Could not load 2 plugins: w, x");
+    // One failure keeps the loader's own message.
+    let mut a = plugins(&["A"]);
+    exec(&mut a, Cmd::DropPlugins(top(0, 1), vec![bad("w"), util("New")]));
+    let one = a.status.clone();
+    assert!(!one.is_empty() && !one.contains("plugins"), "{one}");
+}
+
+// ---- no plugin load on the UI thread ----------------------------------------------------------
+
+mod background_loads {
+    use super::*;
+    use crate::device::slow;
+    use std::time::{Duration, Instant};
+
+    /// Well under `slow::LIMIT`: a load on the calling thread would wait the whole limit.
+    const AT_ONCE: Duration = Duration::from_millis(1000);
+
+    /// Runs `f` and checks it came back at once, with the loader overlay up.
+    pub(super) fn at_once(app: &mut App, f: impl FnOnce(&mut App)) {
+        let t = Instant::now();
+        f(app);
+        app.flush_engine();
+        assert!(
+            t.elapsed() < AT_ONCE,
+            "the call waited {:?} for the plugin",
+            t.elapsed()
+        );
+        assert!(app.loading, "no overlay");
+    }
+
+    /// Ticks until the loader thread has begun the load of `key` (it waits for the hold).
+    pub(super) fn started(app: &mut App, key: &str) {
+        for _ in 0..200 {
+            app.tick();
+            if slow::started(key) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the load of {key} did not start");
+    }
+
+    pub(super) fn slow_desc(key: &str) -> PluginDesc {
+        PluginDesc::builtin(&slow::path(key), key)
+    }
+
+    /// A plugin switched on (device, rack chain, strip) is loaded on the loader thread.
+    #[test]
+    fn switching_a_plugin_on_loads_it_off_the_ui_thread() {
+        let key = "switch-on";
+        let hold = slow::hold(key);
+        let mut a = abc();
+        let mut desc = slow_desc(key);
+        desc.enabled = false;
+        a.chans[0].s.plugins = vec![desc];
+        a.chans[0].live = vec![Live::Unloaded];
+        at_once(&mut a, |a| exec(a, Cmd::ToggleDev(top(0, 0))));
+        assert!(matches!(a.chans[0].live[0], Live::Unloaded));
+        started(&mut a, key);
+        assert!(a.loading);
+        drop(hold);
+        wait_for_load(&mut a);
+        assert!(matches!(&a.chans[0].live[0], Live::Dev(d) if d.name == key));
+
+        // A strip switched on, with the plugin inside a rack chain.
+        let key = "strip-on";
+        let hold = slow::hold(key);
+        let mut a = abc();
+        let mut rack = PluginDesc::rack();
+        rack.chains.as_mut().unwrap()[0].plugins.push(slow_desc(key));
+        a.chans[1].s.plugins = vec![rack];
+        a.chans[1].s.active = false;
+        a.chans[1].live = vec![Live::Rack(vec![vec![None]])];
+        at_once(&mut a, |a| {
+            a.chans[1].s.active = true;
+            a.touch_structure();
+        });
+        started(&mut a, key);
+        drop(hold);
+        wait_for_load(&mut a);
+        assert!(matches!(&a.chans[1].live[0], Live::Rack(r) if r[0][0].is_some()));
+    }
+
+    /// Undo of the deletion of a plugin that had failed to load: it comes back missing at
+    /// once, and is not looked for again (on any thread).
+    #[test]
+    fn undo_of_a_plugin_that_failed_before_does_not_load_it_again() {
+        let key = "failed-before";
+        let _hold = slow::hold(key);
+        let mut a = abc();
+        a.chans[0].s.plugins = vec![slow_desc(key), util("U")];
+        a.chans[0].live = vec![
+            Live::Missing("Not a plugin".into()),
+            Live::Dev(device::load(&util("U"), 48000., 128).unwrap()),
+        ];
+        a.missing_plugins.insert(slow::path(key));
+        a.touch_structure();
+        a.checkpoint();
+        exec(&mut a, Cmd::DeleteDev(top(0, 0)));
+        a.flush_engine();
+        a.checkpoint();
+        let t = Instant::now();
+        act(&mut a, Action::Undo);
+        a.tick();
+        assert!(
+            t.elapsed() < AT_ONCE,
+            "the Undo waited {:?} for the plugin",
+            t.elapsed()
+        );
+        assert_eq!(dev_names(&a), [key, "U"]);
+        assert!(matches!(a.chans[0].live[0], Live::Missing(_)));
+        assert!(!a.loading);
+        assert!(!slow::started(key));
+        assert_eq!(a.status, "Undone (Ctrl+Y to redo)");
+    }
+
+    /// Undo of the deletion of a slow plugin that loads: the Undo returns at once, the overlay
+    /// stays up while the loader thread loads it.
+    #[test]
+    fn undo_of_a_slow_plugin_loads_it_behind_the_overlay() {
+        let key = "undo-slow";
+        let hold = slow::hold(key);
+        let mut a = abc();
+        a.chans[0].s.plugins = vec![slow_desc(key)];
+        a.chans[0].live = vec![Live::Dev(fake_plugin(&slow::path(key), 3))];
+        a.touch_structure();
+        a.checkpoint();
+        exec(&mut a, Cmd::DeleteDev(top(0, 0)));
+        a.flush_engine();
+        a.checkpoint();
+        at_once(&mut a, |a| act(a, Action::Undo));
+        started(&mut a, key);
+        assert!(matches!(a.chans[0].live[0], Live::Unloaded));
+        drop(hold);
+        wait_for_load(&mut a);
+        assert!(matches!(&a.chans[0].live[0], Live::Dev(d) if d.name == key));
+        assert_eq!(a.status, "Undone (Ctrl+Y to redo)");
+    }
+
+    /// A plugin chosen in the browser (or dropped) is inserted once the loader thread has
+    /// loaded it; one that fails is left out with its message.
+    #[test]
+    fn inserting_a_plugin_loads_it_off_the_ui_thread() {
+        let key = "insert";
+        let hold = slow::hold(key);
+        let mut a = plugins(&["A"]);
+        let target = BrowserTarget { strip: 0, chain: None };
+        at_once(&mut a, |a| exec(a, Cmd::InsertDev(target, slow_desc(key))));
+        started(&mut a, key);
+        assert_eq!(dev_names(&a), ["A"], "inserted before it was loaded");
+        drop(hold);
+        wait_for_load(&mut a);
+        assert_eq!(dev_names(&a), ["A", key]);
+        assert!(matches!(&a.chans[0].live[1], Live::Dev(d) if d.name == key));
+        // The insertion is one undo step.
+        act(&mut a, Action::Undo);
+        assert_eq!(dev_names(&a), ["A"]);
+
+        let key = "insert-fail";
+        let hold = slow::hold(key);
+        let mut a = plugins(&["A"]);
+        let drop_at = Cmd::DropPlugins(top(0, 0), vec![util("New"), slow_desc(key)]);
+        at_once(&mut a, |a| exec(a, drop_at));
+        started(&mut a, key);
+        drop(hold);
+        wait_for_load(&mut a);
+        assert_eq!(dev_names(&a), ["New", "A"]);
+        assert_eq!(a.status, "Not a plugin");
+    }
+
+    #[test]
+    fn pasting_a_plugin_loads_it_off_the_ui_thread() {
+        let key = "paste";
+        let hold = slow::hold(key);
+        let mut a = abc();
+        a.chans[0].s.plugins = vec![slow_desc(key)];
+        a.chans[0].live = vec![Live::Dev(fake_plugin(&slow::path(key), 1))];
+        exec(&mut a, Cmd::CopyDev(top(0, 0)));
+        exec(&mut a, Cmd::Select(1));
+        at_once(&mut a, |a| act(a, Action::Paste));
+        assert_eq!(a.chans[1].s.plugins.len(), 1);
+        assert!(matches!(a.chans[1].live[0], Live::Unloaded));
+        started(&mut a, key);
+        drop(hold);
+        wait_for_load(&mut a);
+        assert!(matches!(&a.chans[1].live[0], Live::Dev(d) if d.name == key));
+    }
+
+    #[test]
+    fn duplicating_a_plugin_loads_it_off_the_ui_thread() {
+        // A device block.
+        let key = "duplicate-device";
+        let hold = slow::hold(key);
+        let mut a = abc();
+        a.chans[0].s.plugins = vec![slow_desc(key)];
+        a.chans[0].live = vec![Live::Dev(fake_plugin(&slow::path(key), 1))];
+        at_once(&mut a, |a| exec(a, Cmd::DuplicateDev(top(0, 0))));
+        assert_eq!(dev_names(&a), [key, key]);
+        started(&mut a, key);
+        drop(hold);
+        wait_for_load(&mut a);
+        assert!(matches!(&a.chans[0].live[1], Live::Dev(d) if d.name == key));
+
+        // A strip.
+        let key = "duplicate-strip";
+        let hold = slow::hold(key);
+        let mut a = abc();
+        a.chans[0].s.plugins = vec![slow_desc(key)];
+        a.chans[0].live = vec![Live::Dev(fake_plugin(&slow::path(key), 1))];
+        exec(&mut a, Cmd::Select(0));
+        at_once(&mut a, |a| act(a, Action::Duplicate));
+        assert_eq!(a.chans[1].s.name, "A");
+        started(&mut a, key);
+        drop(hold);
+        wait_for_load(&mut a);
+        assert!(matches!(&a.chans[1].live[0], Live::Dev(d) if d.name == key));
+    }
+
+    /// A saved rack (from a file or the browser): its built-ins at once, its plugins on the
+    /// loader thread, and the status names what is missing once that is known.
+    #[test]
+    fn a_rack_with_a_plugin_loads_it_off_the_ui_thread() {
+        let key = "rack";
+        let fail = "rack-fail";
+        let (h1, h2) = (slow::hold(key), slow::hold(fail));
+        let dir = std::env::temp_dir().join(format!("bubbleton-slow-rack-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Slow.bubbletonrack");
+        let mut rack = PluginDesc::rack();
+        rack.name = "Slow".into();
+        rack.chains.as_mut().unwrap()[0].plugins = vec![util("U"), slow_desc(key), slow_desc(fail)];
+        std::fs::write(&path, serde_json::to_vec(&rack).unwrap()).unwrap();
+        let mut a = abc();
+        at_once(&mut a, |a| exec(a, Cmd::LoadRack(0, path.clone())));
+        assert!(matches!(&a.chans[0].live[0], Live::Rack(r) if r[0][0].is_some() && r[0][1].is_none()));
+        started(&mut a, key);
+        drop((h1, h2));
+        wait_for_load(&mut a);
+        assert!(matches!(&a.chans[0].live[0], Live::Rack(r) if r[0][1].is_some() && r[0][2].is_none()));
+        assert_eq!(
+            a.status,
+            "Loaded rack 'Slow'. Not installed on this PC: rack-fail: Not a plugin"
+        );
+        assert!(a.missing_plugins.contains(&slow::path(fail)));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The same rack chosen in the browser.
+        let key = "browser-rack";
+        let hold = slow::hold(key);
+        rack.chains.as_mut().unwrap()[0].plugins = vec![slow_desc(key)];
+        let mut a = abc();
+        let target = BrowserTarget { strip: 0, chain: None };
+        at_once(&mut a, |a| exec(a, Cmd::InsertDev(target, rack)));
+        started(&mut a, key);
+        drop(hold);
+        wait_for_load(&mut a);
+        assert!(matches!(&a.chans[0].live[0], Live::Rack(r) if r[0][0].is_some()));
+    }
 }

@@ -24,8 +24,12 @@ pub const W_SMALL: f32 = 170.0;
 pub const W_FOLDED: f32 = 24.0;
 /// Width of the Adaptive Gate panel.
 pub const W_GATE: f32 = 230.0;
+/// Two columns of labels and 72 px value bars.
+pub const W_VOICE: f32 = 330.0;
 /// Width of the Strobe Tuner panel.
 pub const W_TUNER: f32 = 330.0;
+/// A 420 × 84 dashboard with four points of tile padding on each side.
+pub const W_LEVELER: f32 = 428.0;
 /// Width of the "+ Add to <chain>" zone.
 pub const W_ADD: f32 = 110.0;
 /// Minimum width of the drop zone.
@@ -42,7 +46,7 @@ const DROP_TEXT: &str = "Drop Audio Effects Here\n(click to browse plugins or ad
 /// State owned by this module.
 #[derive(Default)]
 pub struct State {
-    overflow: bool,
+    pub(super) selection: super::ops::Selection,
     /// Selected chain per rack, keyed by (strip id, rack index). Absent means chain 0.
     pub(super) chain_sel: HashMap<(u32, usize), usize>,
 }
@@ -139,7 +143,24 @@ struct DropSlots {
 }
 
 impl DropSlots {
-    fn target(&self, from: DevLoc, rack: bool, pointer: Pos2) -> Option<(DevLoc, Rect)> {
+    /// The gap a block dragged from `(first device, count)` drops into, and its marker. With
+    /// `rack` (the block holds a rack) a rack and its chain are one slot, so the gap stays at
+    /// the top level. A gap inside the block or at either of its ends changes nothing.
+    fn target(&self, (from, count): (DevLoc, usize), rack: bool, pointer: Pos2) -> Option<(DevLoc, Rect)> {
+        let (to, marker) = self.gap(rack, pointer)?;
+        let list_index = |loc: DevLoc| match loc.chain {
+            None => (None, loc.dev),
+            Some((chain, idx)) => (Some((loc.dev, chain)), idx),
+        };
+        let (source, old) = list_index(from);
+        let (target, new) = list_index(to);
+        if source == target && (old..=old + count).contains(&new) {
+            return None;
+        }
+        Some((to, marker))
+    }
+
+    fn gap(&self, rack: bool, pointer: Pos2) -> Option<(DevLoc, Rect)> {
         let first = self.tiles.first()?.1;
         let mut tiles = self.tiles.iter().copied().peekable();
         while let Some((mut to, mut rect)) = tiles.next() {
@@ -160,7 +181,7 @@ impl DropSlots {
                     .iter()
                     .find(|(loc, row)| loc.dev == to.dev && row.contains(pointer))
             {
-                return marker(from, end, row, row.left() + 2.0);
+                return Some((end, marker(row, row.left() + 2.0)));
             }
             let cx = if pointer.x > rect.center().x {
                 match &mut to.chain {
@@ -171,26 +192,14 @@ impl DropSlots {
             } else {
                 (rect.left() - GAP / 2.0).max(first.left() + 2.0)
             };
-            return marker(from, to, rect, cx);
+            return Some((to, marker(rect, cx)));
         }
         None
     }
 }
 
-fn marker(from: DevLoc, to: DevLoc, rect: Rect, cx: f32) -> Option<(DevLoc, Rect)> {
-    let list_index = |loc: DevLoc| match loc.chain {
-        None => (None, loc.dev),
-        Some((chain, idx)) => (Some((loc.dev, chain)), idx),
-    };
-    let (source, old) = list_index(from);
-    let (target, new) = list_index(to);
-    if source == target && (new == old || new == old + 1) {
-        return None;
-    }
-    Some((
-        to,
-        Rect::from_min_max(pos2(cx - 2.0, rect.top()), pos2(cx + 2.0, rect.bottom())),
-    ))
+fn marker(rect: Rect, cx: f32) -> Rect {
+    Rect::from_min_max(pos2(cx - 2.0, rect.top()), pos2(cx + 2.0, rect.bottom()))
 }
 
 /// Body field of a tile.
@@ -333,7 +342,9 @@ impl DevView {
         match &self.body {
             Body::Rack => W_RACK,
             Body::Plugin(_) => W_DEV,
+            Body::Builtin(dev) if dev.kind == DevKind::Leveler => W_LEVELER,
             Body::Builtin(dev) if dev.kind == DevKind::Gate => W_GATE,
+            Body::Builtin(dev) if dev.kind == DevKind::Voice => W_VOICE,
             Body::Builtin(dev) if dev.kind == DevKind::Tuner => W_TUNER,
             _ => W_SMALL,
         }
@@ -366,7 +377,7 @@ impl TopView {
 
 fn body_of(d: &DeviceRef) -> Body {
     match d.kind {
-        DevKind::Vst2 | DevKind::Vst3 => Body::Plugin(d.clone()),
+        DevKind::Vst2 | DevKind::Vst3 | DevKind::Clap => Body::Plugin(d.clone()),
         _ => Body::Builtin(d.clone()),
     }
 }
@@ -486,8 +497,10 @@ fn panel_body(app: &mut App, ui: &mut egui::Ui) {
             .with_angle(-std::f32::consts::FRAC_PI_2),
     );
 
-    let content = Rect::from_min_max(pos2(p.min.x + 22.0, p.min.y + 4.0), pos2(p.max.x, p.max.y - 4.0));
-    let th = (p.height() - if app.dev_ui.overflow { 19.0 } else { 10.0 }).max(0.0);
+    // The tiles keep one height: a long chain's scroll bar runs in the strip under them
+    // (down to the panel's edge) instead of taking height from them.
+    let content = Rect::from_min_max(pos2(p.min.x + 22.0, p.min.y + 4.0), p.max);
+    let th = (p.height() - 10.0).max(0.0);
     let views = views(&app.chans[si], &app.missing_plugins);
     let shown: Vec<Option<usize>> = views
         .iter()
@@ -503,6 +516,7 @@ fn panel_body(app: &mut App, ui: &mut egui::Ui) {
         .collect();
     let kinds: Vec<TileKind> = views.iter().zip(&shown).map(|(v, s)| v.kind(*s)).collect();
     let row = layout(&kinds, content.width());
+    let browser_pointer = super::browser::drag_pointer(ui, p);
 
     let mut cui = ui.new_child(
         UiBuilder::new()
@@ -510,7 +524,8 @@ fn panel_body(app: &mut App, ui: &mut egui::Ui) {
             .max_rect(content)
             .layout(Layout::left_to_right(Align::Min)),
     );
-    let out = egui::ScrollArea::horizontal()
+    cui.style_mut().spacing.scroll = scroll_under_tiles();
+    egui::ScrollArea::horizontal()
         .id_salt("device_scroll")
         .auto_shrink([false, false])
         .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR | egui::scroll_area::ScrollSource::MOUSE_WHEEL)
@@ -525,12 +540,18 @@ fn panel_body(app: &mut App, ui: &mut egui::Ui) {
                 views: &views,
                 shown: &shown,
             };
-            draw_row(app, ui, &ctx);
+            draw_row(app, ui, &ctx, browser_pointer);
         });
-    let overflow = out.inner_rect.width() + 1.0 < out.content_size.x;
-    if app.dev_ui.overflow != overflow {
-        app.dev_ui.overflow = overflow;
-        ui.ctx().request_repaint();
+}
+
+/// The tile row's scroll bar: solid, and exactly as tall as the strip under the tiles
+/// (`content` runs 6 pt past their bottom), so it never takes height from them.
+fn scroll_under_tiles() -> egui::style::ScrollStyle {
+    egui::style::ScrollStyle {
+        bar_width: 4.0,
+        bar_inner_margin: 2.0,
+        bar_outer_margin: 0.0,
+        ..egui::style::ScrollStyle::solid()
     }
 }
 
@@ -548,6 +569,32 @@ impl RowCtx<'_> {
     fn rect(&self, p: &Placed) -> Rect {
         Rect::from_min_size(pos2(self.origin.x + p.x, self.origin.y), vec2(p.w, self.th))
     }
+
+    /// The two add zones are distinct even when the last rack has an empty chain.
+    fn browser_gap(&self, slots: &DropSlots, pointer: Pos2) -> Option<(DevLoc, Rect)> {
+        for p in self.row {
+            let rect = self.rect(p);
+            if pointer.x > rect.right() + GAP / 2.0 {
+                continue;
+            }
+            let (dev, chain) = match p.slot {
+                Slot::AddTo { rack, chain } => {
+                    let len = self.views.get(rack)?.chains.as_ref()?.get(chain)?.devs.len();
+                    (rack, Some((chain, len)))
+                }
+                Slot::Drop => (self.views.len(), None),
+                _ => return slots.gap(false, pointer),
+            };
+            let to = DevLoc {
+                strip: self.si,
+                dev,
+                chain,
+            };
+            let cx = (rect.left() - GAP / 2.0).max(self.origin.x + 2.0);
+            return Some((to, marker(rect, cx)));
+        }
+        None
+    }
 }
 
 /// A change of a chain's parameters or of the selected chain, applied after drawing.
@@ -558,7 +605,7 @@ enum ChainEdit {
     Pan(f32),
 }
 
-fn draw_row(app: &mut App, ui: &mut egui::Ui, ctx: &RowCtx) {
+fn draw_row(app: &mut App, ui: &mut egui::Ui, ctx: &RowCtx, browser_pointer: Option<Pos2>) {
     let mut edits: Vec<(usize, usize, ChainEdit)> = Vec::new();
     let mut slots = DropSlots::default();
     let mut drag = None;
@@ -662,6 +709,12 @@ fn draw_row(app: &mut App, ui: &mut egui::Ui, ctx: &RowCtx) {
     if let Some((from, view, rect, released)) = drag {
         drag_device(app, ui, &slots, from, view, rect, released);
     }
+    if let Some(pointer) = browser_pointer
+        && let Some((to, marker)) = ctx.browser_gap(&slots, pointer)
+    {
+        ui.painter().rect_filled(marker, 2.0, style::col(style::theme().orange));
+        super::browser::drop_at(app, ui, to);
+    }
     apply_chain_edits(app, ctx, edits);
 }
 
@@ -690,6 +743,31 @@ fn apply_chain_edits(app: &mut App, ctx: &RowCtx, edits: Vec<(usize, usize, Chai
     }
 }
 
+fn click_command(ui: &egui::Ui, loc: DevLoc) -> Cmd {
+    // The modifier can already be up by the time the frame reaches the panel.
+    let mods = ui.input(|i| {
+        i.events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                egui::Event::PointerButton {
+                    pressed: false,
+                    modifiers,
+                    ..
+                } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or(i.modifiers)
+    });
+    if mods.shift {
+        Cmd::ExtendDev(loc)
+    } else if mods.command || (!cfg!(target_os = "macos") && mods.ctrl) {
+        Cmd::ToggleSelection(loc)
+    } else {
+        Cmd::SelectDev(loc)
+    }
+}
+
 /// Only the title (the whole tile when folded) can start a drag.
 fn device_tile(app: &mut App, ui: &mut egui::Ui, ctx: &RowCtx, r: Rect, loc: DevLoc, v: &DevView) -> Response {
     let t = style::theme();
@@ -708,7 +786,7 @@ fn device_tile(app: &mut App, ui: &mut egui::Ui, ctx: &RowCtx, r: Rect, loc: Dev
     if resp.double_clicked() {
         app.queue(Cmd::ToggleDevFold(loc));
     } else if resp.clicked() {
-        app.queue(Cmd::SelectDev(loc));
+        app.queue(click_command(ui, loc));
     }
     context_menu(app, &resp, loc, is_rack);
     if v.folded {
@@ -743,8 +821,8 @@ fn device_tile(app: &mut App, ui: &mut egui::Ui, ctx: &RowCtx, r: Rect, loc: Dev
         painter.rect_filled(f, 2.0, style::col(t.field));
         device_body(app, ui, id, f, loc, v);
     }
-    if app.devsel == Some(loc) {
-        painter.rect_stroke(r, 3.0, Stroke::new(1.0, style::col(t.orange)), StrokeKind::Inside);
+    if app.selected(loc) {
+        painter.rect_stroke(r, 3.0, Stroke::new(1.0, style::col(t.amber)), StrokeKind::Inside);
     }
 
     let dr = dot_rect(r);
@@ -771,7 +849,8 @@ fn device_tile(app: &mut App, ui: &mut egui::Ui, ctx: &RowCtx, r: Rect, loc: Dev
 fn device_body(app: &mut App, ui: &mut egui::Ui, id: Id, f: Rect, loc: DevLoc, v: &DevView) {
     let t = style::theme();
     let mut area = f;
-    if let Body::Plugin(dev) = &v.body
+    if let Body::Plugin(dev) | Body::Builtin(dev) = &v.body
+        && (matches!(v.body, Body::Plugin(_)) || dev.kind == DevKind::Eq)
         && dev.imp.has_sidechain()
     {
         let row = Rect::from_min_max(pos2(f.left() + 4.0, f.bottom() - 21.0), f.max - vec2(4.0, 4.0));
@@ -785,7 +864,7 @@ fn device_body(app: &mut App, ui: &mut egui::Ui, id: Id, f: Rect, loc: DevLoc, v
     let body = ui.interact(area, id.with("body"), Sense::click());
     context_menu(app, &body, loc, matches!(v.body, Body::Rack));
     if body.clicked() {
-        app.queue(Cmd::SelectDev(loc));
+        app.queue(click_command(ui, loc));
     }
     let painter = ui.painter();
     match &v.body {
@@ -809,6 +888,12 @@ fn device_body(app: &mut App, ui: &mut egui::Ui, id: Id, f: Rect, loc: DevLoc, v
             }
         }
         Body::Builtin(dev) => {
+            if dev.kind == DevKind::Eq && body.clicked() && ui.input(|i| !i.modifiers.shift && !i.modifiers.command) {
+                app.panel_ui.eqs.open(ui.ctx(), dev);
+            }
+            if dev.kind == DevKind::Leveler && body.on_hover_text("Click for a bigger window").clicked() {
+                app.panel_ui.levelers.open(ui.ctx(), dev);
+            }
             let mut bui = ui.new_child(UiBuilder::new().id_salt(id.with("panel")).max_rect(f));
             // In the shorter, scrolling row the last gate meter reaches the tile's bottom edge.
             let mut clip = f;
@@ -816,7 +901,7 @@ fn device_body(app: &mut App, ui: &mut egui::Ui, id: Id, f: Rect, loc: DevLoc, v
                 clip.max.y += 4.0;
             }
             bui.shrink_clip_rect(clip);
-            panels::show(app, &mut bui, f, dev, loc, v.sidechain);
+            panels::show(app, &mut bui, area, dev, loc, v.sidechain);
         }
     }
 }
@@ -826,6 +911,8 @@ fn context_menu(app: &mut App, resp: &Response, loc: DevLoc, rack: bool) {
         let items = [
             ("Move Left", true, Cmd::MoveDev(loc, -1)),
             ("Move Right", true, Cmd::MoveDev(loc, 1)),
+            ("Copy                   Ctrl+C", true, Cmd::CopyDev(loc)),
+            ("Paste                  Ctrl+V", true, Cmd::PasteDev(loc)),
             ("Duplicate              Ctrl+D", true, Cmd::DuplicateDev(loc)),
             (
                 "Group into Rack        Ctrl+G",
@@ -833,7 +920,7 @@ fn context_menu(app: &mut App, resp: &Response, loc: DevLoc, rack: bool) {
                 Cmd::GroupIntoRack(loc),
             ),
             ("Save Rack...", rack, Cmd::OpenSaveRack(loc.strip, loc.dev)),
-            ("Delete                 Del", true, Cmd::DeleteDev(loc)),
+            ("Delete                 Del", true, Cmd::DeleteBlock(loc)),
         ];
         for (label, shown, cmd) in items {
             if shown && ui.button(label).clicked() {
@@ -849,6 +936,11 @@ fn drag_device(app: &mut App, ui: &egui::Ui, slots: &DropSlots, from: DevLoc, v:
         return;
     };
     let t = style::theme();
+    // A grabbed device of the selected range takes the whole range along.
+    let (block, rack) = match app.block_at(from) {
+        Some(b) => ((b.first, b.count), b.has_rack(app)),
+        None => ((from, 1), matches!(v.body, Body::Rack)),
+    };
     if !released {
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         let g = Rect::from_center_size(pointer, r.size());
@@ -857,15 +949,20 @@ fn drag_device(app: &mut App, ui: &egui::Ui, slots: &DropSlots, from: DevLoc, v:
             .layer_painter(LayerId::new(Order::Tooltip, Id::unique("dev_drag_ghost")));
         lp.rect_filled(g, 3.0, style::col(t.strip_sel).gamma_multiply(0.9));
         lp.rect_stroke(g, 3.0, Stroke::new(1.0, style::col(t.orange)), StrokeKind::Inside);
+        let label = if block.1 > 1 {
+            format!("{} devices", block.1)
+        } else {
+            v.name.clone()
+        };
         lp.text(
             pos2(g.min.x + 8.0, g.center().y),
             egui::Align2::LEFT_CENTER,
-            &v.name,
+            label,
             style::mono(11.5),
             style::col(t.text),
         );
     }
-    if let Some((to, marker)) = slots.target(from, matches!(v.body, Body::Rack), pointer) {
+    if let Some((to, marker)) = slots.target(block, rack, pointer) {
         if released {
             app.queue(Cmd::MoveDevTo { from, to });
         } else {
@@ -1120,8 +1217,8 @@ mod tests {
             ],
             rows: vec![(child(1, 3), row)],
         };
-        let target = |from, x| slots.target(from, false, pos2(x, 10.0));
-        let (to, marker) = slots.target(top(0), false, row.center()).unwrap();
+        let target = |from, x| slots.target((from, 1), false, pos2(x, 10.0));
+        let (to, marker) = slots.target((top(0), 1), false, row.center()).unwrap();
         assert_eq!(to, child(1, 3));
         assert_eq!(marker, Rect::from_min_size(row.min, vec2(4.0, 17.0)));
         assert_eq!(target(top(0), 440.0).unwrap().0, child(0, 0));
@@ -1131,18 +1228,26 @@ mod tests {
         assert_eq!(target(child(0, 1), 50.0).unwrap().0, top(0));
         assert_eq!(target(child(0, 1), 1600.0).unwrap().0, top(3));
         assert_eq!(target(child(0, 1), 440.0).unwrap().0, child(0, 0));
-        assert_eq!(slots.target(child(0, 0), false, row.center()).unwrap().0, child(1, 3));
-        assert_eq!(slots.target(top(2), true, row.center()).unwrap().0, top(1));
-        assert_eq!(slots.target(top(2), true, pos2(450.0, 10.0)).unwrap().0, top(1));
-        assert!(slots.target(top(2), true, pos2(700.0, 10.0)).is_none());
+        assert_eq!(
+            slots.target((child(0, 0), 1), false, row.center()).unwrap().0,
+            child(1, 3)
+        );
+        assert_eq!(slots.target((top(2), 1), true, row.center()).unwrap().0, top(1));
+        assert_eq!(slots.target((top(2), 1), true, pos2(450.0, 10.0)).unwrap().0, top(1));
+        assert!(slots.target((top(2), 1), true, pos2(700.0, 10.0)).is_none());
         for x in [450.0, 530.0, 600.0] {
             assert!(target(child(0, 0), x).is_none());
         }
+        // A two-device block of the chain: a gap at its end is no target either.
+        let pair = |x| slots.target((child(0, 0), 2), false, pos2(x, 10.0));
+        assert_eq!(target(child(0, 0), 700.0).unwrap().0, child(0, 2));
+        assert!(pair(700.0).is_none());
+        assert_eq!(pair(50.0).unwrap().0, top(0));
         assert!(target(top(0), 10.0).is_none());
         assert!(target(top(0), 160.0).is_none());
         assert!(
             slots
-                .target(top(0), false, pos2(rack.left() + 29.0, row.center().y))
+                .target((top(0), 1), false, pos2(rack.left() + 29.0, row.center().y))
                 .is_none()
         );
     }
@@ -1213,6 +1318,7 @@ mod tests {
             PluginDesc::builtin(crate::model::BUILTIN_UTILITY, "Utility"),
             PluginDesc::builtin(crate::model::BUILTIN_LIMITER, "Limiter"),
             PluginDesc {
+                uid: 0,
                 path: "/nonexistent/Missing.so".into(),
                 cid: String::new(),
                 name: "Missing".into(),
@@ -1300,6 +1406,29 @@ mod tests {
     }
 
     #[test]
+    fn leveler_controls_leave_display_clicks_for_the_editor() {
+        let mut app = test_app();
+        let ch = &mut app.chans[app.cur];
+        let desc = PluginDesc::builtin(crate::model::BUILTIN_2A, "RL-2A");
+        let dev = crate::device::load(&desc, 48000.0, 128).unwrap();
+        ch.s.plugins = vec![desc];
+        ch.live = vec![Live::Dev(dev.clone())];
+        let ctx = egui::Context::default();
+        ctx.run_ui(input(0.0, vec![]), |ui| show(&mut app, ui))
+            .textures_delta
+            .clear();
+        let origin = pos2(26.0, 667.0);
+        assert!(click(&mut app, &ctx, 0.2, origin + vec2(306.0, 50.0)).is_empty());
+        assert_eq!(dev.imp.params()[4].get(), 1.0);
+        assert!(app.dirty);
+        assert!(click(&mut app, &ctx, 0.4, origin + vec2(46.0, 45.0)).is_empty());
+        assert!(app.panel_ui.levelers.is_empty());
+        let clicks = click(&mut app, &ctx, 2.0, origin + vec2(208.0, 20.0));
+        assert!(matches!(clicks.as_slice(), [Cmd::SelectDev(_)]));
+        assert!(!app.panel_ui.levelers.is_empty());
+    }
+
+    #[test]
     fn headless_frames_and_clicks() {
         let mut app = test_app();
         let si = app.cur;
@@ -1352,8 +1481,9 @@ mod tests {
             })]
         );
 
-        // Rack at 550: "+ Add Chain" and the in-chain Limiter's dot (tile at 792).
-        let cmds = click(&mut app, &ctx, 4.0, pos2(550.0 + 118.0, 645.0 + 100.0 - 4.0 - 8.0));
+        // Rack at 550: "+ Add Chain" and the in-chain Limiter's dot (tile at 792). Tiles are
+        // 109 pt tall, scroll bar or not.
+        let cmds = click(&mut app, &ctx, 4.0, pos2(550.0 + 118.0, 645.0 + 109.0 - 4.0 - 8.0));
         assert_eq!(cmds, vec![Cmd::AddChain(si, 3)]);
         let cmds = click(&mut app, &ctx, 5.0, pos2(792.0 + 11.0, 655.0));
         assert_eq!(
@@ -1388,5 +1518,61 @@ mod tests {
         // Drop zone after the "+ Add to" zone opens the browser for the strip.
         let cmds = click(&mut app, &ctx, 9.0, pos2(1050.0, 700.0));
         assert_eq!(cmds, vec![Cmd::OpenBrowser(BrowserTarget { strip: si, chain: None })]);
+    }
+
+    #[test]
+    fn a_long_chain_keeps_the_tile_height_and_puts_its_scroll_bar_under_the_tiles() {
+        // The heights of the tiles drawn (their backgrounds start at the row's top), and the
+        // lowest point anything else in the row reaches.
+        let tiles = |n: usize| {
+            let mut app = test_app();
+            let ch = &mut app.chans[app.cur];
+            let desc = PluginDesc::builtin(crate::model::BUILTIN_UTILITY, "Utility");
+            ch.s.plugins = vec![desc.clone(); n];
+            ch.live = crate::device::load_chain(&ch.s.plugins, 48000.0, 256, &mut Vec::new());
+            let ctx = egui::Context::default();
+            let mut out = None;
+            for k in 0..3 {
+                let mut o = ctx.run_ui(input(k as f64 * 0.02, vec![]), |ui| show(&mut app, ui));
+                o.textures_delta.clear();
+                out = Some(o);
+            }
+            let rects: Vec<Rect> = out
+                .unwrap()
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Rect(r) if r.fill != Color32::TRANSPARENT => Some(r.rect),
+                    _ => None,
+                })
+                .collect();
+            // The panel spans the window's width; its tile row starts 4 pt under its top.
+            let top = rects.iter().find(|r| r.width() >= 1100.0).expect("panel").top() + 4.0;
+            let heights: Vec<f32> = rects
+                .iter()
+                .filter(|r| (r.top() - top).abs() < 0.5 && r.height() > 50.0 && r.width() < 600.0)
+                .map(|r| r.height())
+                .collect();
+            assert!(!heights.is_empty(), "{n} tiles: {rects:?}");
+            let bottom = top + heights[0];
+            // A scroll bar is a thin rect along the row: it must sit below the tiles.
+            let bars: Vec<Rect> = rects
+                .iter()
+                .copied()
+                .filter(|r| r.height() <= 8.0 && r.width() > 100.0 && r.top() > top)
+                .collect();
+            (heights, bottom, bars)
+        };
+        let (short, _, none) = tiles(1);
+        assert!(none.is_empty(), "{none:?}");
+        let (long, bottom, bars) = tiles(30);
+        assert!(long.iter().chain(&short).all(|h| *h == short[0]), "{short:?} {long:?}");
+        assert!(!bars.is_empty(), "the long chain overflows and shows a scroll bar");
+        for bar in bars {
+            assert!(
+                bar.top() >= bottom,
+                "the scroll bar {bar:?} covers the tiles ending at {bottom}"
+            );
+        }
     }
 }

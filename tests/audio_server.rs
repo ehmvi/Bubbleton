@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
 //! Signal tests of the assembled program against a PRIVATE PipeWire server
-//! (`tools/private-pipewire.sh`). Ignored by default; they refuse to run unless the
+//! (`tools/private-pipewire.sh`). Tests using the server are ignored by default and refuse to run unless the
 //! environment names a private server and a private HOME, so they can never reach the user's
 //! real audio server or devices.
 //!
@@ -69,7 +69,58 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
+// Exercise the real callback paths with no server or hardware.
+#[test]
+fn voice_capture_and_engine_exchange_do_not_allocate_or_free() {
+    let v = bubbleton::builtin::voice::VoiceCleaner::new();
+    v.prepare(8000., 257);
+    v.start_learn();
+    let tone = std::array::from_fn::<_, 257, _>(|i| 0.02 * (std::f32::consts::TAU * i as f32 / 64.).sin());
+    let counts = || (RT_ALLOCS.load(Ordering::Relaxed), RT_FREES.load(Ordering::Relaxed));
+    let before = counts();
+    RT.set(true);
+    for _ in 0..94 {
+        let (mut l, mut r) = (tone, tone);
+        v.process(&mut l, &mut r);
+    }
+    RT.set(false);
+    assert!(v.poll_learn());
+    assert!(!v.profile_tones().unwrap().is_empty());
+    let (mut l, mut r) = (tone, tone);
+    RT.set(true);
+    v.process(&mut l, &mut r);
+    RT.set(false);
+    v.forget_noise();
+    RT.set(true);
+    v.process(&mut l, &mut r);
+    RT.set(false);
+    assert_eq!(counts(), before);
+}
+
 // ---------------------------------------------------------------------------------------------
+/// Offline use of the callback allocation counter. No backend or server is opened.
+#[test]
+fn device_timing_parking_and_midi_wake_do_not_allocate() {
+    let mut app = App::blank(bubbleton::model::Session::default());
+    let mut rack = PluginDesc::rack();
+    rack.chains.as_mut().unwrap()[0].plugins.push(util(0.0));
+    let ch = &mut app.chans[0];
+    ch.s.midi = Some(0);
+    ch.s.plugins.push(rack);
+    ch.live = bubbleton::device::load_chain(&ch.s.plugins, 48000.0, 128, &mut vec![]);
+    app.rebuild_engine();
+    let mut engine = app.engine.engine.lock();
+    let counts = || (RT_ALLOCS.load(Ordering::Relaxed), RT_FREES.load(Ordering::Relaxed));
+    let before = counts();
+    RT.with(|rt| rt.set(true));
+    engine.process(&[], &mut [], 1_440_128, &[]);
+    let parked = app.chans[0].meter.parked.load(Ordering::Relaxed);
+    engine.process(&[], &mut [], 128, &[[0x90, 60, 127]]);
+    RT.with(|rt| rt.set(false));
+    assert_eq!(counts(), before);
+    assert!(parked && !app.chans[0].meter.parked.load(Ordering::Relaxed));
+}
+
 // Safety: never the real server.
 
 fn guard() {
@@ -434,6 +485,7 @@ fn probe_cfg() -> AudioCfg {
 
 fn plugin(path: &str) -> PluginDesc {
     PluginDesc {
+        uid: 0,
         path: path.into(),
         cid: String::new(),
         name: String::new(),
@@ -619,9 +671,7 @@ fn c_limiter_and_utility() {
 
     p.amp(0.25);
     let mut t = track("T1", 0);
-    let mut u = PluginDesc::builtin(bubbleton::model::BUILTIN_UTILITY, "Utility");
-    u.state = f32hex(&[-12.0]);
-    t.plugins.push(u);
+    t.plugins.push(util(-12.0));
     let mut app = start_app(vec![t, master()], probe_cfg(), vec![]);
     let lv = measure(&p, &mut || app.tick(), 300, 400);
     near_db(
@@ -796,6 +846,7 @@ fn e_midi_two_byte_messages() {
         name: "MidiSpy".into(),
         kind: DevKind::Vst3,
         enabled: AtomicBool::new(true),
+        busy_ns: Default::default(),
         imp: Box::new(MidiSpy(Mutex::new(Vec::with_capacity(64)))),
     });
     let base = StripCfg {
@@ -1074,6 +1125,7 @@ fn j_cpu_and_no_alloc() {
         name: "Spy".into(),
         kind: DevKind::Utility,
         enabled: AtomicBool::new(true),
+        busy_ns: Default::default(),
         imp: Box::new(Spy),
     });
     cfgs.push(StripCfg {
@@ -1258,10 +1310,35 @@ fn ids(v: &mut [Strip]) {
     }
 }
 
+/// A Utility at `db` with every other control at its default. The state lists all seven
+/// parameters: a shorter one restores nothing and would leave the Utility at 0 dB.
 fn util(db: f32) -> PluginDesc {
     let mut u = PluginDesc::builtin(BUILTIN_UTILITY, "Utility");
-    u.state = f32hex(&[db, 100.0]);
+    u.state = f32hex(&[db, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
     u
+}
+
+/// An IR Capture of 0.5 s, saved at the engine rate as 32-bit float.
+fn ir_capture() -> PluginDesc {
+    let mut d = PluginDesc::builtin(BUILTIN_IRCAPTURE, "IR Capture");
+    d.state = f32hex(&[0.5, 0.0, 1.0]);
+    d
+}
+
+/// The hand-written built-in states of this file load as written (runs without a server).
+#[test]
+fn hand_written_states_restore_their_values() {
+    let loaded = |d: &PluginDesc| {
+        let (_, dev) = bubbleton::builtin::create(&d.path).expect("built-in");
+        dev.set_state(&bubbleton::model::hex_decode(&d.state));
+        dev.params().iter().map(|p| p.get()).collect::<Vec<f32>>()
+    };
+    for db in [-12.0, -6.0, -3.0, -1.0, 0.0] {
+        assert_eq!(loaded(&util(db)), [db, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0], "util({db})");
+    }
+    let ir = ir_dev(ir_state(80.0, -3.0, 0.0, std::path::Path::new("/ir.wav")));
+    assert_eq!(loaded(&ir), [80.0, -3.0, 0.0]);
+    assert_eq!(loaded(&ir_capture()), [0.5, 0.0, 1.0]);
 }
 
 fn live_dev(app: &App, ch: usize, slot: usize) -> DeviceRef {
@@ -1884,13 +1961,13 @@ fn m7_ir_capture() {
     guard();
     let p = Probe::new();
     let ir1 = write_ir("cap_delay100_half.wav", 48000, &[(100, 0.5)], 200);
-    let cap = || {
-        let mut d = PluginDesc::builtin(BUILTIN_IRCAPTURE, "IR Capture");
-        d.state = f32hex(&[0.5, 0.0, 1.0]);
-        d
-    };
     let mut t = track("T1", 0);
-    t.plugins = vec![cap(), util(-6.0), ir_dev(ir_state(100.0, 0.0, 0.0, &ir1)), cap()];
+    t.plugins = vec![
+        ir_capture(),
+        util(-6.0),
+        ir_dev(ir_state(100.0, 0.0, 0.0, &ir1)),
+        ir_capture(),
+    ];
     let mut app = start_app(vec![t, master()], probe_cfg(), vec![]);
     let dir = bubbleton::paths::ir_dir();
     eprintln!("m7 IR folder: {}", dir.display());
@@ -1910,7 +1987,7 @@ fn m7_ir_capture() {
             db(lv.rms[1])
         );
         let t0 = Instant::now();
-        while ircapture::status() == "Capturing..." && t0.elapsed() < Duration::from_secs(4) {
+        while ircapture::status().starts_with("Capturing") && t0.elapsed() < Duration::from_secs(4) {
             app.tick();
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -2276,6 +2353,7 @@ fn m11_stress_rebuilds() {
         name: "Mark".into(),
         kind: DevKind::Utility,
         enabled: AtomicBool::new(true),
+        busy_ns: Default::default(),
         imp: Box::new(RtMark),
     });
     let mi = app.chans.len() - 1;

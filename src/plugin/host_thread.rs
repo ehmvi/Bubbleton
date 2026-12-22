@@ -106,7 +106,8 @@ struct FdWatch {
     token: Token,
     fd: RawFd,
     /// `None` while the callback runs.
-    cb: Option<Box<dyn FnMut(RawFd)>>,
+    cb: Option<Box<dyn FnMut(RawFd, i16)>>,
+    events: i16,
 }
 
 struct Timer {
@@ -131,7 +132,12 @@ fn assert_plugin_thread(what: &str) {
 }
 
 /// Plugin thread only. Calls `cb(fd)` on the plugin thread whenever `fd` is readable.
-pub fn add_fd(fd: RawFd, cb: Box<dyn FnMut(RawFd)>) -> Token {
+pub fn add_fd(fd: RawFd, mut cb: Box<dyn FnMut(RawFd)>) -> Token {
+    watch_fd(fd, libc::POLLIN, Box::new(move |fd, _| cb(fd)))
+}
+
+/// Watch a plugin-selected set of poll events, including writable descriptors.
+pub(super) fn watch_fd(fd: RawFd, events: i16, cb: Box<dyn FnMut(RawFd, i16)>) -> Token {
     assert_plugin_thread("add_fd");
     LOOP.with(|l| {
         let mut l = l.borrow_mut();
@@ -140,10 +146,17 @@ pub fn add_fd(fd: RawFd, cb: Box<dyn FnMut(RawFd)>) -> Token {
         l.fds.push(FdWatch {
             token,
             fd,
+            events,
             cb: Some(cb),
         });
         token
     })
+}
+
+/// Plugin thread only. Whether an fd watch is still registered: the loop drops the watch of
+/// a descriptor that was closed while watched.
+pub(super) fn watching(token: Token) -> bool {
+    LOOP.with(|l| l.borrow().fds.iter().any(|w| w.token == token))
 }
 
 /// Longest timer period. Periods come from plugins (VST3 `IRunLoop::registerTimer`); capping
@@ -248,7 +261,7 @@ fn run(host: &'static Host) {
             for w in &l.fds {
                 pfds.push(libc::pollfd {
                     fd: w.fd,
-                    events: libc::POLLIN,
+                    events: w.events,
                     revents: 0,
                 });
                 tokens.push(w.token);
@@ -291,7 +304,7 @@ fn run(host: &'static Host) {
                 remove(tokens[i]);
                 continue;
             }
-            run_fd(tokens[i]);
+            run_fd(tokens[i], p.revents);
         }
         run_timers();
     }
@@ -307,14 +320,14 @@ fn run_jobs(host: &Host) {
     }
 }
 
-fn run_fd(token: Token) {
+fn run_fd(token: Token, events: i16) {
     let taken = LOOP.with(|l| {
         let mut l = l.borrow_mut();
         let w = l.fds.iter_mut().find(|w| w.token == token)?;
         Some((w.fd, w.cb.take()?))
     });
     let Some((fd, mut cb)) = taken else { return };
-    let ok = guarded("an fd callback", || cb(fd));
+    let ok = guarded("an fd callback", || cb(fd, events));
     let leftover = LOOP.with(|l| {
         let mut l = l.borrow_mut();
         match l.fds.iter().position(|w| w.token == token) {

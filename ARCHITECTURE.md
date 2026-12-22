@@ -9,29 +9,52 @@ has to keep.
 | Module | Role |
 | --- | --- |
 | `model` | serialised types, palette, theme, id repair, hex |
-| `paths`, `persist` | file locations; reading and writing session, presets, theme, scan cache |
-| `dsp::*` | gain/pan/fader laws, LUFS, limiter, utility, adaptive gate, strobe tuner, WAV, sinc resampler, convolver |
+| `paths`, `persist` | file locations; reading and writing session, presets, theme, scan cache; `persist::ask` converts Ableton Live themes |
+| `dsp::*` | gain/pan/fader laws, LUFS, RL-2A leveler, limiter, utility, adaptive gate, voice cleaner, strobe tuner, WAV, sinc resampler, convolver |
+| `dsp::eq` | RL-EQ filters, dynamics, linear-phase convolution, spectrum, response curves, JSON and Pro-Q import |
 | `device` | the `Device` shared by UI and engine; `Processor` trait; `Live`; loading a chain |
-| `builtin::*` | Limiter, Utility, Adaptive Gate, IR Loader, IR Capture, Strobe Tuner as devices |
-| `engine` | the mixer: routing, sidechain history rings, latency compensation, topological order, ramps, sends, solo, meters, racks, MIDI tracks |
+| `builtin::*` | RL-EQ, RL-2A, Limiter, Utility, Adaptive Gate, Voice Cleaner, IR Loader, IR Capture, Strobe Tuner as devices |
+| `engine` | the mixer: routing, sidechain history rings, latency compensation, topological order, ramps, sends, solo, meters, racks, MIDI tracks, idle parking and device timing |
 | `audio` | JACK on Linux, Core Audio and Core MIDI on macOS |
+| `audio::programs`, `audio::pw` | strip device identities, optional Linux PipeWire binding, registry, program routing worker and UI snapshot |
 | `midi` | message routing, mapping thread, mapping rules, texts |
 | `plugin::host_thread` | non-realtime plugin calls and timers on a dedicated Linux thread or the AppKit main thread |
 | `plugin::editor` | X11 or AppKit windows for plugin editors |
 | `plugin::vst2`, `vst2_abi` | VST2 hosting |
 | `plugin::vst3`, `vst3_host` | VST3 hosting |
+| `plugin::clap`, `clap_abi`, `clap_host` | CLAP 1.2 devices, C interface and host callbacks |
 | `plugin::scan` | plugin scan and cache |
 | `shell::*` | single instance, `--tray`, tray icon, show/hide loop, autostart, icon |
 | `ui::*` | everything drawn, and the application state `ui::App` |
+| `ui::device_windows` | immediate egui viewports for built-in editors, one per live device |
+| `ui::eq` | RL-EQ tile and editor window: graph, band bar and box, numeric fields, top and bottom bars, the editor's own undo |
+| `ui::leveler` | shared RL-2A controls and meters for the tile and editor |
+| `ui::perfmon` | Performance Monitor, per-device usage samples and parking control |
+| `ui::history` | undo and redo: whole-mixer snapshots, checkpoints after each gesture, restore around running devices (matched by runtime device uid) |
+| `ui::ops::clipboard`, `ui::ops::selection` | internal copy, cut and paste of devices and strips; device focus, Shift range and Ctrl set |
 
 Threads: main/UI thread (egui, `ui::App`), audio callback (engine), MIDI mapping thread,
-Linux plugin and tray threads, instance-socket thread, short-lived workers (plugin loader, scan).
+Linux plugin and tray threads, instance-socket thread, short-lived workers (plugin loader for
+every external plugin: start-up, presets, undo, switching on, inserting, pasting, duplicating
+and racks, built-ins still load at once; scan; RL-EQ plan builds; on Linux the reader of removed
+plugins' states for undo).
 
 Shared state between threads:
-- `EngineHandle` = `Arc<parking_lot::Mutex<Engine>>` + CPU load cell. The audio callback holds
+- `EngineHandle` = `Arc<parking_lot::Mutex<Engine>>` + CPU load and parking option atomics. The audio callback holds
   the lock for a whole callback. Others hold it only for `install`, `sync`, `apply_map`.
-- `Arc<Device>`: see the threading contract at the top of `src/device.rs`.
-- `Arc<Meter>` per strip: atomics.
+- `Arc<Device>` holds an atomic nanosecond total for audio processing. The open monitor
+  samples changes at intervals of at least 500 ms to show the percentage of one core.
+  See the threading contract at the top of `src/device.rs`.
+- `builtin::eq::Eq` builds FIR and spectral plans on a short-lived builder thread per device:
+  an edit only commits the settings and the latency, so a drag frame never waits for a
+  Linear Phase build. The audio thread tries to swap the newest plan at a block boundary,
+  leaving old buffers for the builder to drop.
+  Both sides of the linear-phase crossfade read the same input history. The UI computes
+  spectra from a post-EQ `MonoRing` and reads atomic band gains and output peaks.
+- `Arc<Meter>` per strip holds atomic levels and the parked flag. The engine counts quiet
+  frames at both ends of the chain before the fader. After 30 seconds it skips the chain
+  and feeds zeros to the sidechain histories. Audio, MIDI events, held notes and
+  `Processor::is_busy` (learning or capturing) keep the chain running.
 - `Arc<midi::Shared>`: mapping copy, Map Mode flag, UI queue.
 - `shell::{QUIT, SHOW, HIDE, STUCK}` flags.
 
@@ -44,8 +67,9 @@ Shared state between threads:
   callbacks. The reader interpolates samples when rates differ and corrects for
   clock drift. The engine receives planar channels. Core MIDI callbacks enqueue
   short messages for the output callback to deliver to tracks and mappings.
-- VST2 and VST3 bundles are resolved through Core Foundation. VST3 receives a
-  CFBundle at entry and an NSView for its editor. AppKit owns plugin windows.
+- VST2, VST3 and CLAP bundles are resolved through Core Foundation. VST3 receives a
+  CFBundle at entry. CLAP receives the bundle path and embeds its Cocoa editor
+  in an NSView. AppKit owns plugin windows.
   The main dispatch queue services calls from the loader. Never join a loader
   that is still running from the UI thread. At shutdown the UI collects plugin
   state and releases devices directly, so a hung plugin can delay quitting.
@@ -63,23 +87,48 @@ Shared state between threads:
    and `asio_driver` are kept as read and ignored.
 2. **Linux per-strip devices** (`in_dev` / `out_dev`, "Audio From" / "Audio To"): other JACK
    clients' ports, connected to extra ports of our client. No bridge ring and no resampler:
-   everything runs in one graph at one rate. The list heading "WINDOWS DEVICES" reads
-   "DEVICES".
+   everything runs in one graph at one rate. The strip's own device uses the existing
+   session marker and a nonzero `win` id. Renames update the description in place. Copying
+   a strip clears its id so it gets a separate device.
+   - On Linux the worker loads libpipewire at runtime (0.3.x or 1.x, checked method
+     tables). It requires a session manager's default metadata and this process's JACK
+     node on the same server. Elsewhere the program list stays unavailable.
+   - The worker exports process-owned stereo sinks and virtual sources, with low session
+     priority and automatic filter insertion disabled. Without an independent default,
+     exports in that direction pause because Pulse can choose the only remaining device.
+     Saved routes survive and return with the default.
+   - The PipeWire loop reports graph changes to the worker. The UI sends desired devices
+     and program clicks, then reads the latest snapshot without waiting. JACK port
+     registration and linking for these devices run on a helper thread using port serials.
+     The audio callback uses the existing extra channels.
+   - A click sets or clears live stream targets. The session manager remembers future
+     streams. A stable node name in live metadata restores a stale target after a device
+     returns. Only changes to the strip itself enter the undo history.
 3. **Linux MIDI** arrives on a JACK MIDI port in the audio callback. MIDI-track events are handed to
    the engine for the same callback (there is no global track queue, so the original's
    "stale queue" bug cannot happen). `midi_in` holds JACK MIDI port names.
 4. **MIDI track switch-off**: the release list (sustain off + note-offs) is always sent once
    when a MIDI track goes from active to inactive, even if its fader is already silent.
-5. **Linux plugins** include VST3 bundles (`Contents/x86_64-linux/*.so`) and Linux VST2 `.so` files.
+5. **Linux plugins** include CLAP shared objects (`.clap`), VST3 bundles
+   (`Contents/x86_64-linux/*.so`) and VST2 `.so` files.
    The scan lists a `.so` as VST2 only if it exports a VST2 entry symbol (checked without
    loading it). A VST3 class id stored by the Windows program is matched after swapping its
-   COM byte order. Default plugin folders: see `model::default_plugin_dirs`.
+   COM byte order. CLAP uses the descriptor id as `cid`. The plugin thread retains the
+   CLAP factory per path for the process lifetime, even when all instances are off.
+   Standard folders and Linux `CLAP_PATH` entries are added once to pre-0.4.6 sessions.
+   The `clap_dirs_added` flag prevents adding them again after a user removes them.
 6. **Linux plugin editors** are separate X11 windows (XWayland on Wayland), driven by the plugin
-   thread. VST3 gets an `IRunLoop`.
+   thread. VST3 gets an `IRunLoop`. CLAP gets the X11 parent, timer and file descriptor
+   support. The plugin thread services CLAP callbacks, restarts and parameter flushes
+   even with the editor closed.
 7. **Hide to tray** closes the window; "Show" creates it again (`eframe::run_native` is
    re-entered). The app state lives outside eframe and keeps ticking while hidden. The window
    close button and "Hide to Tray" both hide; only "Quit Bubbleton" quits. Minimising is left
-   to the window manager (it does not hide).
+   to the window manager (it does not hide). The shell spaces frame starts by at least
+   16.6 ms. Idle updates run every 33 ms with a window, once a second in the tray, and
+   every 50 ms during plugin loading. Show and Quit wake the hidden loop immediately.
+   The app keeps built-in editor state across eframe runs. Editors hold weak device
+   references and reopen only for instances still in a strip or rack.
 8. **No update check** and no "Update available" link (no network access at all).
 9. **Linux autostart** is an XDG autostart file; the Preferences text is "Start at login (in the
    tray)". It is still switched on at the first run, as in the original.
@@ -104,11 +153,14 @@ Shared state between threads:
       the defaults;
     - `Engine::install` keeps ramps, held notes and loudness history of strips whose id and
       kind did not change (the original restarts them);
-    - VST3 bundles are probed in a child process during a scan (`bubbleton --probe-vst3`);
+    - VST3 and CLAP share a probe child (`bubbleton --scan-modules`). It is replaced after
+      40 modules, a crash or a 60-second timeout per module. Only successful results are
+      cached. The one-shot `--probe-vst3` command remains available for diagnostics;
     - queued VST3 edits are flushed before a state is read when no audio runs;
     - IR files: 20 s read limit, rates outside 1 kHz to 1 MHz refused, non-finite samples
-      read as 0; non-finite samples never reach an output;
-    - IR Capture gives up when its source disappears;
+      read as 0; non-finite samples never reach an output; a gain chunk counts only with a gain
+      from 1 to 2^24 in exactly four bytes;
+    - IR Capture gives up when its source disappears or the engine rate or block size changes;
     - audio restarts by itself when the server comes back or gets its first output device;
       a missing named output falls back to the first playback device; rate and block size
       are requested through the JACK client, never through the environment;
@@ -154,18 +206,47 @@ For a manual Nix shell, use `nix develop path:.` to bypass Git object format det
 Nix copies the entire directory into the store, so keep build output outside the checkout
 with `export CARGO_TARGET_DIR=~/.cache/bubbleton-target`.
 
-`cargo test` needs no display and no audio server. The macOS integration test builds a small VST3
-factory using the platform C compiler and runs it through the real probe child.
+`cargo test` needs no display and no audio server. The scan tests build native CLAP
+fixtures with the platform C compiler and run the actual probe child. macOS also tests
+a VST3 factory bundle. Tests calling the plugin thread directly run on Linux because
+the AppKit main queue cannot service calls from a libtest worker.
 On a Mac desktop, `cargo run --example shell_probe` checks the window lifecycle
-with a dummy mixer. Three groups of Linux tests are optional:
+with a dummy mixer. Four groups of Linux tests are optional:
 
 - Tests that load real plugins or files written by the original skip themselves unless the
   data is under `fixtures/` (see `fixtures/README.md`).
 - Tests marked `#[ignore]` in the library need a display: run them under a private X server
   (`Xvfb`), never on a desktop you are using.
-- `tests/audio_server.rs` (all `#[ignore]`) measures the signal path on a private PipeWire
+- The `#[ignore]` tests in `tests/audio_server.rs` measure the signal path on a private PipeWire
   server started by `tools/private-pipewire.sh`; the top of that file has the commands. The
-  tests refuse to run against any other server.
+  tests refuse to run against any other server. The parking allocation test runs offline.
+- `tests/programs_server.rs` adds a private WirePlumber and Pulse server, with hardware
+  monitors disabled. The Linux development shell supplies pactl and JACK2 for the
+  fallback tests. Run in that shell with build output outside the checkout. The tests
+  require a private home and a short socket path under `/tmp`.
+
+```sh
+(
+  set -eu
+  export TMPDIR=/tmp
+  scratch=$(mktemp -d /tmp/bubbleton-test-XXXXXXXX)
+  export PW_DIR=$scratch/pw
+  trap 'tools/private-pipewire.sh stop "$PW_DIR"' EXIT
+  unset PIPEWIRE_RUNTIME_DIR DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
+  export XDG_RUNTIME_DIR=$PW_DIR/rt PIPEWIRE_REMOTE=$PW_DIR/rt/pipewire-0
+  export PULSE_SERVER=unix:$PW_DIR/rt/pulse/native
+  cargo test --locked --test programs_server --no-run
+  envs=$(PW_SESSION=1 tools/private-pipewire.sh start "$PW_DIR")
+  eval "$envs"
+  test "$PIPEWIRE_REMOTE" = "$scratch/pw/rt/pipewire-0"
+  test "$XDG_RUNTIME_DIR" = "$scratch/pw/rt"
+  test "$PULSE_SERVER" = "unix:$scratch/pw/rt/pulse/native"
+  unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME
+  export CARGO_HOME=${CARGO_HOME:-$HOME/.cargo} HOME=$scratch/home
+  mkdir "$HOME"
+  cargo test --locked --test programs_server -- --ignored --test-threads=1
+)
+```
 
 `tools/run-isolated.sh` starts the built program on a private X server with a private home
 folder and no audio, and runs a script of mouse and keyboard actions against it.

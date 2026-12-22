@@ -11,6 +11,17 @@ use crate::model::{DB_OFF, Input, Kind, Map, Out, SEND_MAX, Target, VOL_MAX};
 use crate::util::AtomicF32;
 use parking_lot::Mutex;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const SILENCE: f32 = 3.2e-5;
+
+fn park_limit(sr: f64, enabled: bool) -> u64 {
+    if enabled { (sr * 30.0) as u64 } else { u64::MAX }
+}
+
+fn above_silence(l: &[f32], r: &[f32]) -> bool {
+    l.iter().chain(r).any(|x| x.abs() > SILENCE)
+}
 
 /// Lock-free meter cells of one strip, written by the engine and read by the UI. The cells
 /// belong to the UI strip (`ui::Channel::meter`) and survive engine rebuilds.
@@ -19,6 +30,8 @@ pub struct Meter {
     pub peak: [AtomicF32; 2],
     /// Short-term loudness in LUFS, `f32::NEG_INFINITY` when silent or just rebuilt.
     pub lufs: AtomicF32,
+    /// True while the running strip has parked its devices.
+    pub parked: AtomicBool,
 }
 
 impl Default for Meter {
@@ -26,6 +39,7 @@ impl Default for Meter {
         Meter {
             peak: [AtomicF32::new(0.0), AtomicF32::new(0.0)],
             lufs: AtomicF32::new(f32::NEG_INFINITY),
+            parked: AtomicBool::new(false),
         }
     }
 }
@@ -111,13 +125,17 @@ pub struct EngineHandle {
     pub engine: Arc<Mutex<Engine>>,
     /// Smoothed CPU load, 1.0 = the whole block time is used. Written by the audio thread.
     pub cpu: Arc<AtomicF32>,
+    /// Session option, read without locking at the start of each audio callback.
+    pub park: Arc<AtomicBool>,
 }
 
 impl EngineHandle {
     pub fn new() -> EngineHandle {
         let cpu = Arc::new(AtomicF32::new(0.0));
+        let engine = Engine::new(cpu.clone());
         EngineHandle {
-            engine: Arc::new(Mutex::new(Engine::new(cpu.clone()))),
+            park: engine.park.clone(),
+            engine: Arc::new(Mutex::new(engine)),
             cpu,
         }
     }
@@ -179,6 +197,7 @@ pub struct Engine {
     // A MIDI rack toggle changes the bypass flag before UI sync sees it.
     routing_dirty: bool,
     cpu: Arc<AtomicF32>,
+    park: Arc<AtomicBool>,
 }
 
 /// The most MIDI events handed to a chain per block (engine.md 2.9).
@@ -269,6 +288,8 @@ struct RtDevice {
     slot: RackSlot,
     key: Option<SidechainRef>,
     latency: usize,
+    enabled: bool,
+    editor: bool,
 }
 
 impl RtDevice {
@@ -293,7 +314,33 @@ impl RtDevice {
             .as_ref()
             .filter(|d| d.is_on())
             .map_or(0, |d| d.imp.latency_samples());
-        Self { slot, key, latency }
+        Self {
+            enabled: slot.is_on(),
+            editor: false,
+            slot,
+            key,
+            latency,
+        }
+    }
+
+    fn wake(&mut self) -> bool {
+        let enabled = self.slot.is_on();
+        let changed = self.enabled != enabled;
+        self.enabled = enabled;
+        let Some(dev) = self.slot.dev.as_ref().filter(|_| enabled) else {
+            return changed;
+        };
+        let editor = dev.imp.editor_open();
+        let opened = self.editor != editor;
+        self.editor = editor;
+        changed
+            || opened
+            || dev.imp.is_busy()
+            || dev
+                .imp
+                .params()
+                .iter()
+                .any(|p| p.edited.load(Ordering::Relaxed) && p.edited.swap(false, Ordering::Acquire))
     }
 
     fn same(&self, dev: Option<&DeviceRef>, source: Option<u32>) -> bool {
@@ -318,7 +365,10 @@ impl RtDevice {
             let history = if k.pre_device { &tap.pre } else { &tap.post };
             history.read(k.delay, l.len())
         });
+        let start = std::time::Instant::now();
         dev.imp.process_with_sidechain(l, r, sc);
+        dev.busy_ns
+            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 }
 
@@ -363,6 +413,8 @@ struct RtStrip {
     r: Vec<f32>,
     /// True during a sub-block once non-silent audio has been written into `l`/`r`.
     has_signal: bool,
+    /// Consecutive frames with quiet chain input and output, even when parking is disabled.
+    silent_samples: u64,
     /// Current fader gains L/R (ramp state).
     cur: [f32; 2],
     lufs: crate::dsp::lufs::Lufs,
@@ -456,6 +508,7 @@ impl RtStrip {
             l: vec![0.0; max_block],
             r: vec![0.0; max_block],
             has_signal: false,
+            silent_samples: 0,
             cur: [0.0; 2],
             lufs: crate::dsp::lufs::Lufs::new(sr),
             held: [0; 16],
@@ -496,23 +549,38 @@ impl RtStrip {
 
     /// The pre-device tap is only read locally. A post-device tap remains
     /// readable by later strips and by earlier strips in the next sub-block.
-    fn process_devices(&mut self, idx: usize, taps: &mut [Taps], m: usize, alive: bool) {
+    fn process_devices(&mut self, idx: usize, taps: &mut [Taps], m: usize, alive: bool, midi: bool, limit: u64) {
         let (l, r) = (&mut self.l[..m], &mut self.r[..m]);
-        if alive {
-            taps[idx].pre.append(l, r, self.has_signal);
-            if has_active_slots(&self.slots) {
-                if !self.has_signal {
-                    l.fill(0.0);
-                    r.fill(0.0);
-                }
-                run_slots(&mut self.slots, l, r, taps);
-                self.has_signal = true;
-            } else if self.has_signal {
-                zero_nonfinite(l);
-                zero_nonfinite(r);
+        let mut active = midi || (self.has_signal && above_silence(l, r)) || chain_busy(&mut self.slots);
+        // Verify the output through the block that completes the quiet interval. A late
+        // echo in that block starts a fresh interval. Any new activity wakes us immediately.
+        let can_park = limit != u64::MAX;
+        let run = alive && (!can_park || active || self.silent_samples < limit);
+        // Keep both delay histories advancing even when passing quiet input through dry.
+        taps[idx].pre.append(l, r, run && self.has_signal);
+        if run && has_active_slots(&self.slots) {
+            if !self.has_signal {
+                l.fill(0.0);
+                r.fill(0.0);
             }
+            run_slots(&mut self.slots, l, r, taps);
+            self.has_signal = true;
+            active = active || above_silence(l, r);
+        } else if alive && self.has_signal {
+            zero_nonfinite(l);
+            zero_nonfinite(r);
         }
-        taps[idx].post.append(l, r, alive && self.has_signal);
+        taps[idx].post.append(l, r, run && self.has_signal);
+        self.silent_samples = if active || !alive {
+            0
+        } else if run {
+            self.silent_samples.saturating_add(m as u64)
+        } else {
+            self.silent_samples
+        };
+        self.meter
+            .parked
+            .store(alive && can_park && self.silent_samples >= limit, Ordering::Relaxed);
     }
 
     /// Takes over the running state of the same strip in the previous list (see
@@ -526,6 +594,10 @@ impl RtStrip {
             *c = old.and_then(|k| o.cur_send.get(k)).copied().unwrap_or(0.0);
         }
         if same_rate {
+            // Only a chain that actually ran owns the evidence of quiet output.
+            if self.active == o.active && self.same_chain(o) {
+                self.silent_samples = o.silent_samples;
+            }
             self.lufs.clone_from(&o.lufs);
         } else {
             self.lufs.reset();
@@ -558,6 +630,25 @@ impl RtStrip {
                 };
             }
         }
+    }
+
+    fn same_chain(&self, old: &Self) -> bool {
+        let same = |a: &RtDevice, b: &RtDevice| a.enabled == b.enabled && a.same(b.slot.dev.as_ref(), b.slot.sidechain);
+        self.slots.len() == old.slots.len()
+            && self.slots.iter().zip(&old.slots).all(|(a, b)| match (a, b) {
+                (RtSlot::Dev(a), RtSlot::Dev(b)) => same(a, b),
+                (RtSlot::Rack { enabled: e, chains: a }, RtSlot::Rack { enabled: f, chains: b }) => {
+                    e == f
+                        && a.len() == b.len()
+                        && a.iter().zip(b).all(|(x, y)| {
+                            x.active == y.active
+                                && x.gain_lin == y.gain_lin
+                                && x.devs.len() == y.devs.len()
+                                && x.devs.iter().zip(&y.devs).all(|(a, b)| same(a, b))
+                        })
+                }
+                _ => false,
+            })
     }
 
     /// Exact compare with 0, as specified: a strip is processed while anything still sounds.
@@ -609,15 +700,22 @@ impl RtStrip {
                 *lin = send_gain(src);
             }
         }
+        if self.active != c.active {
+            self.silent_samples = 0;
+        }
         self.active = c.active;
         self.solo = c.solo;
         self.pre = c.pre;
         self.set_midi(c.midi);
         for (a, b) in self.slots.iter_mut().zip(&c.slots) {
             if let (RtSlot::Rack { enabled, chains }, Slot::Rack { enabled: e, chains: cs }) = (a, b) {
+                if *enabled != *e {
+                    self.silent_samples = 0;
+                }
                 *enabled = *e;
                 for (x, y) in chains.iter_mut().zip(cs) {
-                    if x.vol != y.vol || x.pan != y.pan {
+                    if x.active != y.active || x.vol != y.vol || x.pan != y.pan {
+                        self.silent_samples = 0;
                         x.vol = y.vol;
                         x.pan = y.pan;
                         x.gain_lin = stereo_gain(y.vol, y.pan);
@@ -775,7 +873,7 @@ impl RtStrip {
     /// MIDI input stage. Delivers, in one list of at most `MAX_EVENTS`, the releases still owed
     /// (sustain-offs first, then note-offs) and, while the track is active, the `events` its
     /// channel filter lets through. Releases that do not fit wait for the next sub-block.
-    /// Returns true when releases were delivered to an inactive track, so its chain runs on them.
+    /// Returns true for any delivery, including releases owed to an inactive track.
     fn midi_input(&mut self, events: &[[u8; 3]]) -> bool {
         let pass = channel_mask(self.midi);
         if self.was_active && !self.active {
@@ -802,7 +900,6 @@ impl RtStrip {
                 *bits &= !(1u128 << note);
             }
         }
-        let released = n > 0;
         if self.active {
             for e in events {
                 if n == MAX_EVENTS {
@@ -827,7 +924,7 @@ impl RtStrip {
         if n > 0 {
             deliver(&self.slots, &list[..n]);
         }
-        released && !self.active
+        n > 0
     }
 
     /// Moves the held notes of the channels in `channels` (bit c = MIDI channel c) to the
@@ -1153,6 +1250,14 @@ fn has_active_slots(slots: &[RtSlot]) -> bool {
     false
 }
 
+/// An armed capture can start after parking, so check even skipped racks.
+fn chain_busy(slots: &mut [RtSlot]) -> bool {
+    slots.iter_mut().any(|slot| match slot {
+        RtSlot::Dev(d) => d.wake(),
+        RtSlot::Rack { enabled, chains } => *enabled && chains.iter_mut().flat_map(|c| &mut c.devs).any(RtDevice::wake),
+    })
+}
+
 /// Delivers `list` (already filtered and capped by [`RtStrip::midi_input`]) to every enabled
 /// device of the chain, devices in rack chains included.
 fn deliver(slots: &[RtSlot], list: &[[u8; 3]]) {
@@ -1356,6 +1461,7 @@ impl Engine {
             b: Built::empty(),
             any_solo: false,
             routing_dirty: false,
+            park: Arc::new(AtomicBool::new(true)),
             cpu,
         }
     }
@@ -1470,10 +1576,11 @@ impl Engine {
         }
         let mb = self.b.max_block;
         if mb > 0 {
+            let limit = park_limit(self.b.sr, self.park.load(Ordering::Relaxed));
             let mut off = 0;
             while off < frames {
                 let m = (frames - off).min(mb);
-                self.sub_block(ins, outs, off, m, if off == 0 { midi } else { &[] });
+                self.sub_block(ins, outs, off, m, if off == 0 { midi } else { &[] }, limit);
                 off += m;
             }
         }
@@ -1491,7 +1598,15 @@ impl Engine {
     }
 
     /// One sub-block of `m <= max_block` frames at offset `off` (engine.md 2.2).
-    fn sub_block(&mut self, ins: &[&[f32]], outs: &mut [&mut [f32]], off: usize, m: usize, events: &[[u8; 3]]) {
+    fn sub_block(
+        &mut self,
+        ins: &[&[f32]],
+        outs: &mut [&mut [f32]],
+        off: usize,
+        m: usize,
+        events: &[[u8; 3]],
+        limit: u64,
+    ) {
         let any_solo = self.any_solo;
         let Some(fr) = self.b.first_ret else { return };
         let strips = &mut self.b.strips;
@@ -1514,10 +1629,13 @@ impl Engine {
             let (before, rest) = tracks.split_at_mut(i);
             let s = &mut rest[0];
             let mut alive = s.alive();
+            let mut midi = false;
             if s.kind == Kind::Track {
                 // A chain that gets releases while inactive runs so it can act on them. An
                 // audio track only gets the releases it still owed as a MIDI track.
-                alive |= s.midi_input(events);
+                let delivered = s.midi_input(events);
+                alive |= delivered;
+                midi = delivered || (s.midi.is_some() && s.held.iter().any(|&notes| notes != 0));
                 s.has_signal = match s.midi {
                     Some(_) => false,
                     None if alive => s.read_input(ins, off, m),
@@ -1525,7 +1643,7 @@ impl Engine {
                 };
             }
             s.was_active = s.active;
-            s.process_devices(i, taps, m, alive);
+            s.process_devices(i, taps, m, alive, midi, limit);
             let a = if s.active && (!any_solo || s.solo_audible) {
                 1.0
             } else {
@@ -1547,7 +1665,7 @@ impl Engine {
         }
 
         for (j, s) in rets.iter_mut().enumerate() {
-            s.process_devices(fr + j, taps, m, s.alive());
+            s.process_devices(fr + j, taps, m, s.alive(), false, limit);
             s.was_active = s.active;
             // Returns ignore solo.
             s.fader(m, if s.active { 1.0 } else { 0.0 });
@@ -1561,7 +1679,7 @@ impl Engine {
 
         // The Master ignores `active` and always plays, so its devices always run: `alive()`
         // would skip them while its ramp state is still 0, letting the dry mix through.
-        master.process_devices(fr + rets.len(), taps, m, true);
+        master.process_devices(fr + rets.len(), taps, m, true, false, limit);
         master.fader(m, 1.0);
         master.write_ext(outs, off, m);
     }
@@ -1642,6 +1760,7 @@ impl Engine {
                 // The Master always plays and has no activator: it stays on.
                 if d2 > 0 && s.kind != Kind::Master {
                     s.active = !s.active;
+                    s.silent_samples = 0;
                 }
             }
             Target::Solo(_) => {
@@ -1659,6 +1778,7 @@ impl Engine {
                         }
                         Some(RtSlot::Rack { enabled, .. }) => {
                             *enabled = !*enabled;
+                            s.silent_samples = 0;
                             self.routing_dirty = self.b.has_sidechains;
                         }
                         None => {}
@@ -1725,6 +1845,7 @@ mod tests {
             name: String::new(),
             kind: DevKind::Utility,
             enabled: AtomicBool::new(true),
+            busy_ns: Default::default(),
             imp: Box::new(p),
         })
     }
@@ -1899,6 +2020,26 @@ mod tests {
             assert_eq!(run(&mut e, &[0.2, 0.3], 2, 8, &[]), [[0.4; 8], [0.6; 8]]);
             assert_eq!(run(&mut e, &[0.2, 0.3], 2, 8, &[]), [[0.0; 8]; 2]);
         }
+    }
+
+    #[test]
+    fn voice_lookahead_edit_realigns_the_next_devices_key() {
+        let mut t = track(1);
+        let voice = dev(crate::builtin::voice::VoiceCleaner::new());
+        t.slots = vec![Slot::Dev(voice.clone()), listen(0)];
+        let configs = [t, master(2)];
+        let mut e = engine(copies(&configs), 32);
+        assert_eq!(e.b.taps[0].pre.l.len(), 32 + 384);
+        assert!(e.sync(&configs));
+        voice.imp.params()[crate::builtin::voice::LOOKAHEAD].set(1.5);
+        assert!(!e.sync(&configs));
+        e.install(Engine::build(copies(&configs), SR, 32));
+        assert_eq!(e.b.taps[0].pre.l.len(), 32 + 72);
+        run(&mut e, &[0., 0.], 2, 32, &[]);
+        let mut impulse = vec![0.; 83];
+        impulse[3] = 0.25;
+        let output = run_bufs(&mut e, &[impulse], 2, 83, &[]);
+        assert_eq!(output[0][75], 0.25);
     }
 
     #[test]
@@ -2813,6 +2954,223 @@ mod tests {
         e.apply_map(&map(Target::DevOn(1, 2)), on, 1);
         e.apply_map(&map(Target::DevOn(1, 9)), on, 1);
         e.apply_map(&map(Target::Vol(42)), cc, 1);
+    }
+
+    fn parked(e: &Engine, index: usize) -> bool {
+        e.b.strips[index].meter.parked.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn parking_counts_frames_including_partial_blocks() {
+        assert_eq!(park_limit(-1.0, true), 0);
+        assert_eq!(park_limit(48000.0, false), u64::MAX);
+        assert_eq!(SILENCE.to_bits(), 0x380637bd);
+        for (sr, block, frames) in [
+            (44100.0, 257, 1_323_000),
+            (48000.0, 64, 1_440_000),
+            (96000.125, 1024, 2_880_003),
+        ] {
+            let mut e = Engine::new(Arc::new(AtomicF32::default()));
+            e.install(Engine::build(vec![track(1), master(2)], sr, block));
+            e.process(&[], &mut [], frames - 1, &[]);
+            assert_eq!(e.b.strips[0].silent_samples, frames as u64 - 1);
+            assert!(!parked(&e, 0));
+            e.process(&[&[f32::NAN], &[-SILENCE]], &mut [], 1, &[]);
+            assert!(parked(&e, 0) && parked(&e, 1));
+            e.process(&[&[0.0], &[-SILENCE.next_up()]], &mut [], 1, &[]);
+            assert_eq!(e.b.strips[0].silent_samples, 0);
+            assert!(!parked(&e, 0) && !parked(&e, 1));
+        }
+    }
+
+    #[test]
+    fn parked_rack_passes_quiet_audio_and_wakes_sample_exactly() {
+        let make = |enabled| {
+            let a = gain(0.5);
+            let b = gain(0.25);
+            let mut t = rack(vec![chain(vec![a.clone()])]);
+            t.slots.push(Slot::Dev(b.clone()));
+            let mut e = engine(vec![t, master(2)], 64);
+            e.park.store(enabled, Ordering::Relaxed);
+            e.process(&[], &mut [], 1_440_000, &[]);
+            (e, a, b)
+        };
+        let (mut e, a, b) = make(true);
+        let (mut reference, _, _) = make(false);
+        assert!(parked(&e, 0));
+        assert!(!parked(&reference, 0));
+        let before = (calls(&a), calls(&b), a.busy_ns.load(Ordering::Relaxed));
+        assert!(before.2 > 0 && b.busy_ns.load(Ordering::Relaxed) > 0);
+        assert_eq!(run(&mut e, &[SILENCE], 1, 64, &[])[0], [SILENCE; 64]);
+        run(&mut reference, &[SILENCE], 1, 64, &[]);
+        assert_eq!(before, (calls(&a), calls(&b), a.busy_ns.load(Ordering::Relaxed)));
+        assert_eq!(e.b.strips[0].meter.peak[0].get(), SILENCE);
+        let mut signal = vec![vec![0.0; 64], vec![0.0; 64]];
+        signal[0][0] = SILENCE;
+        signal[1][63] = -0.75;
+        let output = run_bufs(&mut e, &signal, 2, 64, &[]);
+        assert_eq!(output, run_bufs(&mut reference, &signal, 2, 64, &[]));
+        assert_eq!(output[1][63], -0.75 / 8.0);
+        assert!(!parked(&e, 0));
+        assert_eq!(calls(&a), before.0 + 1);
+        assert_eq!(calls(&b), before.1 + 1);
+    }
+
+    #[test]
+    fn parking_option_counts_while_off_and_timing_skips_disabled_devices() {
+        let g = gain(1.0);
+        let mut t = track(1);
+        t.slots.push(Slot::Dev(g.clone()));
+        let mut e = engine(vec![t, master(2)], 64);
+        e.park.store(false, Ordering::Relaxed);
+        e.b.strips[0].silent_samples = u64::MAX - 1;
+        e.process(&[], &mut [], 640, &[]);
+        assert!(!parked(&e, 0));
+        assert_eq!(e.b.strips[0].silent_samples, u64::MAX);
+        let first = g.busy_ns.load(Ordering::Relaxed);
+        assert!(first > 0);
+        e.process(&[], &mut [], 640, &[]);
+        let second = g.busy_ns.load(Ordering::Relaxed);
+        assert!(second > first);
+        e.park.store(true, Ordering::Relaxed);
+        e.process(&[], &mut [], 64, &[]);
+        assert!(parked(&e, 0));
+        assert_eq!(calls(&g), 20);
+        e.park.store(false, Ordering::Relaxed);
+        g.set_on(false);
+        e.process(&[], &mut [], 64, &[]);
+        assert!(!parked(&e, 0));
+        assert_eq!(g.busy_ns.load(Ordering::Relaxed), second);
+    }
+
+    struct Tail(AtomicF32);
+    impl Processor for Tail {
+        fn prepare(&self, _: f64, _: usize) {}
+        fn process(&self, _: &mut [f32], r: &mut [f32]) {
+            r.fill(self.0.get());
+            self.0.set(self.0.get() * 0.5);
+        }
+        fn state(&self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn set_state(&self, _: &[u8]) {}
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[test]
+    fn generator_runs_after_inactivity_insertion_or_enable() {
+        for case in ["off", "insert", "enable"] {
+            let generator = dev(Tail(AtomicF32::new(0.5)));
+            let mut cfgs = vec![track(1), master(2)];
+            cfgs[0].active = case != "off";
+            generator.set_on(case != "enable");
+            if case != "insert" {
+                cfgs[0].slots.push(Slot::Dev(generator.clone()));
+            }
+            let mut e = engine(copies(&cfgs), 64);
+            e.process(&[], &mut [], 1_440_064, &[]);
+            cfgs[0].active = true;
+            generator.set_on(true);
+            if case == "insert" {
+                cfgs[0].slots.push(Slot::Dev(generator.clone()));
+                e.install(Engine::build(cfgs, SR, 64));
+            } else {
+                assert!(e.sync(&cfgs));
+            }
+            e.process(&[], &mut [], 64, &[]);
+            assert!(!parked(&e, 0), "{case}");
+            assert_eq!(e.b.strips[0].silent_samples, 0);
+            assert_eq!(generator.imp.as_any().downcast_ref::<Tail>().unwrap().0.get(), 0.25);
+        }
+    }
+
+    #[test]
+    fn parameter_edit_wakes_a_parked_rack() {
+        let d = dev(crate::builtin::voice::VoiceCleaner::new());
+        let mut e = engine(vec![rack(vec![chain(vec![d.clone()])]), master(2)], 64);
+        e.b.strips[0].silent_samples = 1_440_000;
+        e.process(&[], &mut [], 64, &[]);
+        assert!(parked(&e, 0));
+        d.imp.params()[0].set(5.);
+        e.process(&[], &mut [], 64, &[]);
+        assert!(!parked(&e, 0));
+        assert!(d.busy_ns.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn tail_must_finish_before_the_quiet_interval_starts() {
+        let mut t = track(1);
+        t.slots.push(Slot::Dev(dev(Tail(AtomicF32::new(4.0 * SILENCE)))));
+        let mut e = engine(vec![t, master(2)], 64);
+        // Even sound in the very last block before parking restarts the clock.
+        e.b.strips[0].silent_samples = 1_440_000 - 64;
+        for _ in 0..2 {
+            e.process(&[], &mut [], 64, &[]);
+            assert!(!parked(&e, 0));
+            assert_eq!(e.b.strips[0].silent_samples, 0);
+        }
+        e.process(&[], &mut [], 1_440_000 - 1, &[]);
+        assert!(!parked(&e, 0));
+        e.process(&[], &mut [], 1, &[]);
+        assert!(parked(&e, 0));
+    }
+
+    #[test]
+    fn midi_wakes_on_events_and_waits_for_release() {
+        let g = gain(1.0);
+        let mut t = track(1);
+        t.midi = Some(2);
+        t.slots.push(Slot::Dev(g.clone()));
+        let mut e = engine(vec![t, master(2)], 64);
+        e.b.strips[0].silent_samples = 1_440_000;
+        e.process(&[], &mut [], 64, &[[0x90, 60, 90]]);
+        assert!(parked(&e, 0));
+        e.process(&[], &mut [], 64, &[[0xb1, 7, 42]]);
+        assert!(!parked(&e, 0));
+        assert_eq!(calls(&g), 1);
+        e.process(&[], &mut [], 64, &[[0x91, 60, 90]]);
+        e.process(&[], &mut [], 1_440_064, &[]);
+        assert_eq!(e.b.strips[0].silent_samples, 0);
+        e.process(&[], &mut [], 64, &[[0x81, 60, 0]]);
+        e.process(&[], &mut [], 1_440_000, &[]);
+        assert!(parked(&e, 0));
+    }
+
+    #[test]
+    fn learning_in_a_parked_rack_wakes_the_strip() {
+        use crate::builtin::gate::AdaptiveGate;
+        let d = dev(AdaptiveGate::new());
+        let gate = d.imp.as_any().downcast_ref::<AdaptiveGate>().unwrap();
+        let mut e = engine(vec![rack(vec![chain(vec![d.clone()])]), master(2)], 64);
+        e.b.strips[0].silent_samples = 1_440_000;
+        e.process(&[], &mut [], 64, &[]);
+        assert!(parked(&e, 0));
+        gate.start_learn();
+        e.process(&[], &mut [], 64, &[]);
+        assert!(!parked(&e, 0));
+        assert!(gate.learn_remaining_secs() < 3.0);
+        assert_eq!(e.b.strips[0].silent_samples, 0);
+    }
+
+    #[test]
+    fn parked_sidechain_delay_histories_advance_with_zeros() {
+        let mut t = track(1);
+        t.slots = vec![Slot::Dev(limiter()), listen(0)];
+        let mut reader = track(2);
+        reader.slots = vec![listen(1)];
+        let mut e = engine(vec![t, reader, master(3)], 32);
+        e.b.strips[0].silent_samples = 1_440_000;
+        e.b.taps[0].pre.l.fill(0.75);
+        e.b.taps[0].post.r.fill(0.75);
+        run(&mut e, &[SILENCE, SILENCE], 2, 128, &[]);
+        assert!(parked(&e, 0));
+        for history in [&e.b.taps[0].pre, &e.b.taps[0].post] {
+            assert!(!history.l.is_empty());
+            assert!(history.l.iter().chain(&history.r).all(|&x| x == 0.0));
+        }
+        assert_eq!(run(&mut e, &[0.25], 2, 32, &[]), [[0.0; 32]; 2]);
     }
 
     #[test]

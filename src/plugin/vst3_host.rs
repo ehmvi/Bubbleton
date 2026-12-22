@@ -15,7 +15,6 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use vst3::ComRef;
@@ -453,6 +452,7 @@ pub fn push_edit(q: &mut Vec<(ParamID, ParamValue)>, id: ParamID, value: ParamVa
 
 pub struct ComponentHandler {
     pub edits: EditQueue,
+    pub edited: AtomicBool,
 }
 
 impl Class for ComponentHandler {
@@ -461,7 +461,10 @@ impl Class for ComponentHandler {
 
 impl ComponentHandler {
     pub fn new(edits: EditQueue) -> ComWrapper<ComponentHandler> {
-        ComWrapper::new(ComponentHandler { edits })
+        ComWrapper::new(ComponentHandler {
+            edits,
+            edited: AtomicBool::new(false),
+        })
     }
 }
 
@@ -472,6 +475,7 @@ impl IComponentHandlerTrait for ComponentHandler {
 
     unsafe fn performEdit(&self, id: ParamID, value: ParamValue) -> tresult {
         push_edit(&mut self.edits.lock(), id, value);
+        self.edited.store(true, Ordering::Release);
         crate::plugin::vst3::PLUGIN_EDITED.store(true, Ordering::Relaxed);
         kResultOk
     }

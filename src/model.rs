@@ -19,18 +19,25 @@ pub fn version_newer(entry: &str, seen: &str) -> bool {
 /// Display name and `PluginDesc::name` of a rack. A rack has `path == ""` and `chains == Some(..)`.
 pub const RACK_NAME: &str = "Audio Effect Rack";
 
+pub const BUILTIN_EQ: &str = "builtin:eq";
+/// Tube-style leveling compressor.
+pub const BUILTIN_2A: &str = "builtin:2a";
 pub const BUILTIN_LIMITER: &str = "builtin:limiter";
 pub const BUILTIN_UTILITY: &str = "builtin:utility";
 pub const BUILTIN_GATE: &str = "builtin:gate";
+pub const BUILTIN_VOICE: &str = "builtin:voice";
 pub const BUILTIN_IRLOADER: &str = "builtin:irloader";
 pub const BUILTIN_IRCAPTURE: &str = "builtin:ircapture";
 pub const BUILTIN_TUNER: &str = "builtin:tuner";
 
 /// Built-in device paths and display names in browser order.
 pub const BUILTINS: &[(&str, &str)] = &[
+    (BUILTIN_EQ, "RL-EQ"),
+    (BUILTIN_2A, "RL-2A"),
     (BUILTIN_LIMITER, "Limiter"),
     (BUILTIN_UTILITY, "Utility"),
     (BUILTIN_GATE, "Adaptive Gate"),
+    (BUILTIN_VOICE, "Voice Cleaner"),
     (BUILTIN_IRLOADER, "IR Loader"),
     (BUILTIN_IRCAPTURE, "IR Capture"),
     (BUILTIN_TUNER, "Strobe Tuner"),
@@ -46,6 +53,10 @@ pub struct Session {
     pub strips: Vec<Strip>,
     pub audio: AudioCfg,
     pub plugin_dirs: Vec<String>,
+    /// Bubbleton has its own version numbers. Remember this migration even
+    /// after a user removes every CLAP folder in Preferences.
+    #[serde(default)]
+    pub clap_dirs_added: bool,
     /// Plugin catalogue shown in the browser (result of the last scan).
     pub plugins: Vec<Entry>,
     pub autostart_set: bool,
@@ -55,17 +66,52 @@ pub struct Session {
     /// Name of the current preset, or "".
     pub preset: String,
     pub seen_version: String,
+    /// Kept only for file compatibility.
+    pub count_me: bool,
+    /// Kept only for file compatibility.
+    pub setup_asked: bool,
     /// Show knobs for sends and pan on all strips.
     pub expanded: bool,
     /// Selected theme label. The colours are stored in theme.json.
     pub theme: String,
+    /// Spectrum settings shared by the RL-EQ windows.
+    pub eq_analyzer: EqAnalyzer,
+    /// Pause device chains after 30 seconds of silence.
+    pub park: bool,
+    /// Favourite plugin keys in the form `path|cid`.
+    pub favs: Vec<String>,
+    /// Saved rack file stems hidden from the browser.
+    pub hidden_racks: Vec<String>,
+    /// Kept only for file compatibility.
+    pub nag_at: u64,
+}
+
+/// Spectrum display settings shared by all RL-EQ windows.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(default)]
+pub struct EqAnalyzer {
+    pub range: f32,
+    pub res: usize,
+    pub speed: usize,
+    pub tilt: f32,
+}
+
+impl Default for EqAnalyzer {
+    fn default() -> Self {
+        Self {
+            range: 90.,
+            res: 2,
+            speed: 2,
+            tilt: 4.5,
+        }
+    }
 }
 
 /// Audio settings. The field names are those of the Windows program so that files stay
 /// compatible.
 /// - `asio`, `asio_driver`: unused, kept as read.
-/// - `wasapi_in`: input device name, "" = "No Device".
-/// - `wasapi_out`: output device name, "" = "Default".
+/// - `wasapi_in`: input device name, "" = none.
+/// - `wasapi_out`: output device name, "" = the system default.
 /// - `sr`: requested sample rate, 0 = use the server rate. `block`: requested buffer size.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct AudioCfg {
@@ -100,6 +146,9 @@ pub struct Strip {
     /// "Audio To" device name. "" = the main device.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub out_dev: String,
+    /// Stable identity shared by this strip’s playback and recording devices.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub win: u64,
     /// Fader in dB. `<= -70.0` is silence.
     pub vol: f32,
     /// -1.0 (left) ..= 1.0 (right).
@@ -147,9 +196,12 @@ pub enum Out {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct PluginDesc {
-    /// `builtin:*`, a `.vst3` bundle path, a VST2 plugin path, or "" for a rack.
+    /// Runtime identity across moves and history restores. Copies receive a new identity.
+    #[serde(skip)]
+    pub uid: u64,
+    /// `builtin:*`, a `.vst3` bundle path, a CLAP or VST2 plugin path, or "" for a rack.
     pub path: String,
-    /// VST3 class id as 32 upper-case hex digits, otherwise "".
+    /// VST3 class id as 32 upper-case hex digits or CLAP descriptor id, otherwise "".
     pub cid: String,
     pub name: String,
     pub enabled: bool,
@@ -163,6 +215,10 @@ pub struct PluginDesc {
     /// Collapse this device in the device panel.
     #[serde(default, skip_serializing_if = "is_false")]
     pub folded: bool,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 fn is_false(value: &bool) -> bool {
@@ -390,6 +446,7 @@ impl Strip {
             },
             in_dev: String::new(),
             out_dev: String::new(),
+            win: 0,
             vol: 0.0,
             pan: 0.0,
             sends: match kind {
@@ -418,6 +475,7 @@ impl PluginDesc {
 
     pub fn builtin(path: &str, name: &str) -> PluginDesc {
         PluginDesc {
+            uid: 0,
             path: path.to_string(),
             cid: String::new(),
             name: name.to_string(),
@@ -432,6 +490,7 @@ impl PluginDesc {
     /// A new rack with one empty chain called "Chain 1".
     pub fn rack() -> PluginDesc {
         PluginDesc {
+            uid: 0,
             path: String::new(),
             cid: String::new(),
             name: RACK_NAME.to_string(),
@@ -485,14 +544,22 @@ impl Default for Session {
             ],
             audio: AudioCfg::default(),
             plugin_dirs: default_plugin_dirs(),
+            clap_dirs_added: true,
             plugins: Vec::new(),
             autostart_set: false,
             midi_in: Vec::new(),
             maps: Vec::new(),
             preset: String::new(),
             seen_version: String::new(),
+            count_me: true,
+            setup_asked: false,
             expanded: false,
             theme: String::new(),
+            eq_analyzer: EqAnalyzer::default(),
+            park: true,
+            favs: Vec::new(),
+            hidden_racks: Vec::new(),
+            nag_at: 0,
         }
     }
 }
@@ -509,6 +576,7 @@ pub fn default_plugin_dirs() -> Vec<String> {
         }
         dirs.push(path);
     }
+    add_clap_dirs(&mut dirs);
     dirs
 }
 
@@ -534,7 +602,39 @@ pub fn default_plugin_dirs() -> Vec<String> {
         }
         v.push(format!("/run/current-system/sw/lib/{sub}"));
     }
+    add_clap_dirs(&mut v);
     v
+}
+
+/// Add native CLAP search paths without duplicating user folders.
+pub(crate) fn add_clap_dirs(dirs: &mut Vec<String>) {
+    let mut add = |path: String| {
+        if !path.is_empty() && !dirs.iter().any(|d| d.eq_ignore_ascii_case(&path)) {
+            dirs.push(path);
+        }
+    };
+    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty());
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(home) = home {
+            add(format!("{home}/.clap"));
+        }
+        add("/usr/lib/clap".into());
+        add("/usr/local/lib/clap".into());
+        if let Some(paths) = std::env::var_os("CLAP_PATH") {
+            for path in std::env::split_paths(&paths) {
+                add(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let path = "/Library/Audio/Plug-Ins/CLAP";
+        if let Some(home) = home {
+            add(format!("{home}{path}"));
+        }
+        add(path.into());
+    }
 }
 
 /// Highest volume the fader reaches (dB).
@@ -693,19 +793,15 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
-/// Accepts both cases. Stops at the first character that is not a hex digit and ignores an
-/// odd trailing digit.
+/// Decode each byte pair independently. Ignore malformed pairs and an odd final byte.
+/// Splitting bytes first keeps damaged non-ASCII states safe to read.
 pub fn hex_decode(s: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len() / 2);
-    let mut hi: Option<u8> = None;
-    for c in s.bytes() {
-        let Some(v) = (c as char).to_digit(16) else { break };
-        match hi.take() {
-            Some(h) => out.push((h << 4) | v as u8),
-            None => hi = Some(v as u8),
-        }
-    }
-    out
+    s.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .filter_map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect()
 }
 
 #[cfg(test)]
@@ -769,6 +865,7 @@ mod tests {
         assert_eq!(hex_encode(&[1, 0xab, 0]), "01ab00");
         assert_eq!(hex_decode("01AB00"), vec![1, 0xab, 0]);
         assert_eq!(hex_decode("01a"), vec![1]);
+        assert_eq!(hex_decode("0Fzz+d€x01b"), vec![15, 13, 1]);
     }
 
     #[test]

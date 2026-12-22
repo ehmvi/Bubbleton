@@ -57,9 +57,9 @@ const LOAD_SR: f64 = 48000.0;
 const LOAD_BLOCK: usize = 1024;
 /// Audio counts as running when `process` ran this recently; longer than the longest period
 /// (8192 frames at 44.1 kHz is 186 ms).
-const AUDIO_RUNNING: Duration = Duration::from_millis(200);
+pub(super) const AUDIO_RUNNING: Duration = Duration::from_millis(200);
 /// Longest wait of `flush_edits` for the audio thread to take queued edits.
-const DRAIN_WAIT: Duration = Duration::from_millis(500);
+pub(super) const DRAIN_WAIT: Duration = Duration::from_millis(500);
 /// Most audio buses a plugin may have per direction; more fail the load.
 const MAX_BUSES: usize = 64;
 /// Most channels per audio bus, the 64 speakers a VST3 speaker arrangement can name; more fail
@@ -74,7 +74,7 @@ fn plugin_count(n: i32, max: usize) -> Option<usize> {
 }
 
 /// Monotonic milliseconds, never 0. Realtime-safe (`clock_gettime` through the vDSO).
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: valid out pointer.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
@@ -1001,6 +1001,10 @@ impl Processor for Vst3 {
     fn close_editor(&self) {
         let s = Arc::clone(&self.s);
         host_thread::call(move || s.close_editor_here());
+    }
+
+    fn is_busy(&self) -> bool {
+        self.s._handler.edited.swap(false, Ordering::Acquire)
     }
 
     fn editor_open(&self) -> bool {
