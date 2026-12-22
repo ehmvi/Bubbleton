@@ -9,6 +9,8 @@ What changed in each version of Bubbleton. The format follows
 ### Added
 
 - Sessions preserve EQ analyzer settings, strip device IDs and additional compatibility fields.
+- The Strobe Tuner has an A4 reference from 380 to 480 Hz in 0.1 Hz steps. Drag or type it,
+  double-click for 440 Hz. Tuners in older sessions keep 440 Hz.
 - RL-EQ now plays saved settings for up to 100 bands, including dynamic and spectral processing,
   Mid/Side routing and linear phase. The device panel shows a placeholder until the editor is ready.
 - **RL-2A** is a built-in tube-style leveling compressor with Comp and Limit modes,

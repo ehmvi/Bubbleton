@@ -29,6 +29,8 @@ const FONT: f32 = 10.5;
 const DRAG_PX: f32 = 150.0;
 const DRAG_PX_FINE: f32 = 600.0;
 
+/// Hover text of the Strobe Tuner's A4 box.
+const A4_TIP: &str = "What to tune to. Drag or type, double-click for 440 Hz.";
 const HINT_CAPTURE: &str = "Use two: IR Capture, then the plugin to copy, then IR Capture. Click Capture IR on either.";
 
 /// State owned by this module.
@@ -71,7 +73,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, dev: &DeviceRef,
     let params = dev.imp.params();
     let painter = ui.painter_at(rect);
     let t = theme();
-    for (i, p) in params.iter().enumerate() {
+    // The tuner draws its single control inside its own layout.
+    let rows = if dev.kind == DevKind::Tuner { &[][..] } else { params };
+    for (i, p) in rows.iter().enumerate() {
         let Some(row) = row_rect(rect, i) else { break };
         painter.text(
             pos2(rect.left() + 4.0, row.center().y),
@@ -88,7 +92,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, dev: &DeviceRef,
                 p.set(if v >= 0.5 { 0.0 } else { 1.0 });
                 app.dirty = true;
             }
-        } else if value_bar(app, ui, id, c, p) {
+        } else if value_bar(app, ui, id, c, p, None) {
             app.dirty = true;
         }
     }
@@ -111,6 +115,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, dev: &DeviceRef,
         DevKind::Tuner => {
             if let Some(tuner) = dev.imp.as_any().downcast_ref::<StrobeTuner>() {
                 strobe(&painter, rect, tuner.update_ui(Instant::now()));
+                if let Some(p) = params.first() {
+                    let (label, c) = a4_geometry(rect);
+                    painter.text(
+                        label,
+                        Align2::LEFT_CENTER,
+                        "A4",
+                        egui::FontId::proportional(FONT),
+                        col(t.dim),
+                    );
+                    if value_bar(app, ui, base.with("a4"), c, p, Some(A4_TIP)) {
+                        app.dirty = true;
+                    }
+                }
                 ui.ctx().request_repaint_after(Duration::from_millis(33));
             }
         }
@@ -192,7 +209,7 @@ fn voice_panel(app: &mut App, ui: &mut egui::Ui, f: Rect, id: Id, dev: &DeviceRe
         let p = &dev.imp.params()[i];
         painter.text(cell.left_center(), Align2::LEFT_CENTER, p.name, mono(FONT), col(t.text));
         cell.min.x = cell.right() - CTRL_W;
-        if value_bar(app, ui, id.with(("fx", i)), cell, p) {
+        if value_bar(app, ui, id.with(("fx", i)), cell, p, None) {
             if i == LOOKAHEAD {
                 // Engine sync rechecks latency and rebuilds sidechain delays when needed.
                 app.touch();
@@ -431,14 +448,6 @@ fn strobe(painter: &egui::Painter, rect: Rect, snap: tuner::Snapshot) {
             col(t.dim),
         );
     }
-    painter.text(
-        inner.left_bottom(),
-        Align2::LEFT_BOTTOM,
-        "A4 = 440 Hz",
-        prop(9.5),
-        col(t.dim),
-    );
-
     painter.rect_filled(s, 2.0, col(t.win_bg));
     let row_h = (s.height() - 4.0) / 3.0;
     let base = col(if snap.in_tune { t.orange } else { t.cyan });
@@ -494,6 +503,17 @@ fn strobe(painter: &egui::Painter, rect: Rect, snap: tuner::Snapshot) {
     );
 }
 
+/// Left-centre anchor of the tuner's "A4" label and the 58 x 15 value box at the bottom left
+/// of the tile's inner rect (the body inset by 6).
+fn a4_geometry(rect: Rect) -> (Pos2, Rect) {
+    let inner = rect.shrink(6.0);
+    let c = Rect::from_min_max(
+        pos2(inner.left() + 20.0, inner.bottom() - 15.0),
+        pos2(inner.left() + 78.0, inner.bottom()),
+    );
+    (pos2(inner.left(), c.center().y), c)
+}
+
 /// Rect of parameter row `i`, or `None` when it does not fit in the field.
 fn row_rect(f: Rect, i: usize) -> Option<Rect> {
     let top = f.top() + 3.0 + PITCH * i as f32;
@@ -521,10 +541,15 @@ fn fraction(v: f32, min: f32, max: f32) -> f32 {
     }
 }
 
-/// Value at bar position `t`. The "rate" unit only takes whole values (its texts are a table).
+/// Value at bar position `t`. The "rate" unit only takes whole values (its texts are a table),
+/// and a frequency moves in steps of 0.1 Hz.
 fn value_at(t: f32, p: &Param) -> f32 {
     let v = (p.min + t.clamp(0.0, 1.0) * (p.max - p.min)).clamp(p.min, p.max);
-    if p.unit == "rate" { v.round() } else { v }
+    match p.unit {
+        "rate" => v.round(),
+        "Hz" => ((v * 10.0).round() / 10.0).clamp(p.min, p.max),
+        _ => v,
+    }
 }
 
 /// New bar position after a vertical pointer move of `dy` points (positive downward).
@@ -555,8 +580,9 @@ fn typed_value(text: &str, p: &Param) -> Option<f32> {
 }
 
 /// The value bar of one parameter: drawing, drag, typed entry, double-click reset.
+/// With a `tip`, it is a plain box (no filled share) that shows the tip on hover.
 /// Returns true when the value changed.
-fn value_bar(app: &mut App, ui: &mut egui::Ui, id: Id, c: Rect, p: &Param) -> bool {
+fn value_bar(app: &mut App, ui: &mut egui::Ui, id: Id, c: Rect, p: &Param, tip: Option<&str>) -> bool {
     let t = theme();
     let st = &mut app.panel_ui;
     let double = ui.input(|i| {
@@ -627,7 +653,7 @@ fn value_bar(app: &mut App, ui: &mut egui::Ui, id: Id, c: Rect, p: &Param) -> bo
     let painter = ui.painter_at(c);
     painter.rect_filled(c, 1.0, col(t.field));
     let frac = fraction(v, p.min, p.max);
-    if frac > 0.0 {
+    if frac > 0.0 && tip.is_none() {
         let fill = Rect::from_min_max(c.min, pos2(c.left() + frac * c.width(), c.bottom()));
         painter.rect_filled(fill, 1.0, col(t.teal));
     }
@@ -641,6 +667,9 @@ fn value_bar(app: &mut App, ui: &mut egui::Ui, id: Id, c: Rect, p: &Param) -> bo
         mono(FONT),
         col(t.text),
     );
+    if let Some(tip) = tip {
+        r.on_hover_text(tip);
+    }
     changed
 }
 
@@ -788,7 +817,9 @@ fn in_a_chain(app: &App, dev: &DeviceRef) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{BUILTIN_IRCAPTURE, BUILTIN_IRLOADER, BUILTIN_LIMITER, BUILTIN_UTILITY, PluginDesc, Session};
+    use crate::model::{
+        BUILTIN_IRCAPTURE, BUILTIN_IRLOADER, BUILTIN_LIMITER, BUILTIN_TUNER, BUILTIN_UTILITY, PluginDesc, Session,
+    };
     use egui::vec2;
 
     /// Field of a 190 x 109 tile at (22, 625): the Limiter of screen 24b.
@@ -952,7 +983,7 @@ mod tests {
             out.textures_delta.clear();
             let text = labels(&out);
             assert!(text.contains(&label));
-            assert!(text.contains(&"A4 = 440 Hz"));
+            assert!(!text.contains(&"A4 = 440 Hz"));
             assert!(text.contains(&if snap.has_note { "A4" } else { "Pluck a string" }));
             let bars = out
                 .shapes
@@ -1123,6 +1154,70 @@ mod tests {
         for _ in 0..3 {
             step(&mut app, vec![]);
         }
+    }
+
+    /// The tuner's A4 box: geometry, text, drag in 0.1 Hz steps, double-click to 440 Hz, typing.
+    #[test]
+    fn tuner_a4_box() {
+        let f = field();
+        let (label, c) = a4_geometry(f);
+        assert_eq!(label, pos2(32.0, 715.5));
+        assert_eq!(c, Rect::from_min_max(pos2(52.0, 708.0), pos2(110.0, 723.0)));
+
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        let devs = vec![crate::device::load(&PluginDesc::builtin(BUILTIN_TUNER, ""), 48000.0, 256).unwrap()];
+        let a4 = &devs[0].imp.params()[0];
+        let mut t = 0.0;
+        let mut step = |app: &mut App, ev: Vec<egui::Event>| {
+            t += 0.05;
+            let out = ctx.run_ui(input(ev, t), |ui| {
+                let loc = DevLoc {
+                    strip: 0,
+                    dev: 0,
+                    chain: None,
+                };
+                show(app, ui, f, &devs[0], loc, None);
+            });
+            let texts = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            out.drop_without_applying_deltas();
+            texts
+        };
+        let texts = step(&mut app, vec![]);
+        assert!(texts.iter().any(|s| s == "A4") && texts.iter().any(|s| s == "440 Hz"));
+        assert!(!texts.iter().any(|s| s == "A4 = 440 Hz"));
+
+        let at = c.center();
+        step(&mut app, vec![egui::Event::PointerMoved(at)]);
+        step(&mut app, vec![press(at, true)]);
+        for k in 1..=6 {
+            step(
+                &mut app,
+                vec![egui::Event::PointerMoved(at - vec2(0.0, 5.0 * k as f32))],
+            );
+        }
+        step(&mut app, vec![press(at - vec2(0.0, 30.0), false)]);
+        let v = a4.get();
+        assert!(v > 455.0 && v <= 460.0, "{v}");
+        assert_eq!((v * 10.0).round() / 10.0, v);
+        assert!(app.dirty);
+        for _ in 0..2 {
+            step(&mut app, vec![press(at, true)]);
+            step(&mut app, vec![press(at, false)]);
+        }
+        step(&mut app, vec![]);
+        assert_eq!(a4.get(), 440.0);
+        assert_eq!(typed_value("432.54 Hz", a4), Some(432.5));
+        assert_eq!(typed_value("1000", a4), Some(480.0));
+        assert_eq!(typed_value("x", a4), None);
+        assert_eq!(entry_text("Hz", 432.5), "432.5 Hz");
     }
 
     /// Answers a "Load IR..." dialog opened for `dev` with a file that does not exist; returns

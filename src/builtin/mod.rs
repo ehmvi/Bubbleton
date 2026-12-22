@@ -34,13 +34,15 @@ pub fn create(path: &str) -> Option<(DevKind, Box<dyn Processor>)> {
 }
 
 /// Value text of a built-in parameter: "{:.1} dB", "{:.0} ms", "{:.0} %", "{:.1} s",
-/// "50L".."C".."50R", "On"/"Off", "24-bit"/"32-bit float", "Project".."192 kHz".
+/// "{} Hz" (shortest text of the f32), "50L".."C".."50R", "On"/"Off", "24-bit"/"32-bit float",
+/// "Project".."192 kHz".
 pub fn value_text(unit: &str, v: f32) -> String {
     match unit {
         "%" => format!("{v:.0} %"),
         "s" => format!("{v:.1} s"),
         "dB" => format!("{v:.1} dB"),
         "ms" => format!("{v:.0} ms"),
+        "Hz" => format!("{v} Hz"),
         "bal" => {
             let n = (v * 50.0).round() as i32;
             match n {

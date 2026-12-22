@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// One parameter of a built-in device, in its own unit (dB, ms, %, -1..1, 0/1).
 pub struct Param {
     pub name: &'static str,
-    /// "dB", "ms", "%", "s", "bal", "on", "fmt" or "rate". Decides the control and the text.
+    /// "dB", "ms", "%", "s", "Hz", "bal", "on", "fmt" or "rate". Decides the control and the text.
     pub unit: &'static str,
     pub min: f32,
     pub max: f32,
