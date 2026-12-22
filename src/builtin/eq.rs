@@ -111,6 +111,10 @@ impl Processor for Eq {
         self.meters.publish(&e, l, r);
     }
 
+    fn is_busy(&self) -> bool {
+        self.changed.load(Ordering::Acquire)
+    }
+
     fn has_sidechain(&self) -> bool {
         true
     }

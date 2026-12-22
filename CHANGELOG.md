@@ -29,6 +29,7 @@ What changed in each version of Bubbleton. The format follows
 
 ### Fixed
 
+- Silent strips wake when you enable or edit a device, so generators can start without input.
 - RL-2A now applies the intended high-frequency roll-off in its detector.
 - Steep RL-EQ shelves, tilts and bells follow the displayed curve without unintended dips.
 - Moving mixer controls no longer waits for a busy CLAP editor to report latency.

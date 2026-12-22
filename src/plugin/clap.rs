@@ -459,6 +459,7 @@ impl Shared {
             };
             if block != 0 {
                 self.prepare(rate, block);
+                self.data.wake.store(true, Relaxed);
             }
         }
         if self.data.latency_changed.swap(false, Acquire) {
@@ -701,6 +702,10 @@ impl Processor for Clap {
     fn has_editor(&self) -> bool {
         self.0.has_editor
     }
+    fn is_busy(&self) -> bool {
+        self.0.data.wake.swap(false, Acquire)
+    }
+
     fn editor_open(&self) -> bool {
         self.0.data.window.load(Relaxed) != 0
     }

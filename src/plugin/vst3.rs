@@ -1003,6 +1003,10 @@ impl Processor for Vst3 {
         host_thread::call(move || s.close_editor_here());
     }
 
+    fn is_busy(&self) -> bool {
+        self.s._handler.edited.swap(false, Ordering::Acquire)
+    }
+
     fn editor_open(&self) -> bool {
         self.s.editor_open.load(Ordering::Relaxed)
     }

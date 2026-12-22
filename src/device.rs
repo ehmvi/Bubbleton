@@ -3,6 +3,7 @@
 //!
 //! Threading contract, the same for every implementation of [`Processor`]:
 //! - `process`, `process_with_sidechain`, `is_busy` and `midi` are called on the audio thread only.
+//! - `params` and `editor_open` are also read there and must be lock-free.
 //! - Everything else is called from non-realtime threads (UI thread, loader thread).
 //! - `prepare` is only called while the device is not being processed: before it is handed to
 //!   the engine, or while the caller holds the engine lock.
@@ -27,6 +28,7 @@ pub struct Param {
     pub max: f32,
     pub default: f32,
     pub value: AtomicF32,
+    pub(crate) edited: AtomicBool,
 }
 
 impl Param {
@@ -38,6 +40,7 @@ impl Param {
             max,
             default,
             value: AtomicF32::new(default),
+            edited: AtomicBool::new(false),
         }
     }
     pub fn get(&self) -> f32 {
@@ -47,7 +50,11 @@ impl Param {
     /// stores the default instead: NaN would pass through `clamp` and silence the whole mix.
     pub fn set(&self, v: f32) {
         let v = if v.is_finite() { v } else { self.default };
-        self.value.set(v.clamp(self.min, self.max))
+        let v = v.clamp(self.min, self.max);
+        if self.get() != v {
+            self.value.set(v);
+            self.edited.store(true, Ordering::Release);
+        }
     }
 }
 

@@ -14,6 +14,7 @@ pub static PLUGIN_EDITED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Default)]
 pub(super) struct Data {
+    pub wake: AtomicBool,
     pub callback: AtomicBool,
     pub restart: AtomicBool,
     pub latency_changed: AtomicBool,
@@ -36,7 +37,7 @@ impl Data {
             host_version: concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast(),
             get_extension,
             request_restart,
-            request_process: ignore,
+            request_process,
             request_callback,
         }
     }
@@ -76,7 +77,11 @@ unsafe extern "C" fn clear(_: H, _: u32, _: u32) {}
 unsafe extern "C" fn accept(_: H) -> bool {
     true
 }
-unsafe extern "C" fn mark_dirty(_: H) {
+unsafe extern "C" fn request_process(h: H) {
+    unsafe { data(h) }.wake.store(true, Release);
+}
+unsafe extern "C" fn mark_dirty(h: H) {
+    unsafe { request_process(h) };
     PLUGIN_EDITED.store(true, Relaxed);
 }
 unsafe extern "C" fn request_callback(h: H) {
@@ -89,6 +94,7 @@ unsafe extern "C" fn latency_changed(h: H) {
     unsafe { data(h) }.latency_changed.store(true, Release);
 }
 unsafe extern "C" fn request_flush(h: H) {
+    unsafe { request_process(h) };
     unsafe { data(h) }.flush.store(true, Release);
 }
 unsafe extern "C" fn closed(h: H, _: bool) {
