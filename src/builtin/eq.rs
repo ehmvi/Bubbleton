@@ -136,6 +136,21 @@ mod tests {
     use crate::dsp::eq::{Band, Mode};
 
     #[test]
+    fn state_is_json_and_bad_input_keeps_the_last_edit() {
+        let eq = Eq::new();
+        eq.set_state(br#"{"bands":[{"f":{"shape":"LowCut","slope":null}}],"mode":"NaturalPhase"}"#);
+        let saved = eq.state();
+        assert!(saved.starts_with(br#"{"bands":["#));
+        assert_eq!(eq.settings().mode, Mode::NaturalPhase);
+        assert_eq!(eq.settings().bands[0].f.slope, f64::INFINITY);
+        eq.set_state(b"not JSON");
+        assert_eq!(eq.state(), saved);
+        let copy = Eq::new();
+        copy.set_state(&saved);
+        assert_eq!(copy.settings(), eq.settings());
+    }
+
+    #[test]
     fn sample_rate_change_and_nonblocking_pickup() {
         let eq = Eq::new();
         let band = Band {
