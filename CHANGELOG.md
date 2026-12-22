@@ -6,7 +6,15 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Load CLAP plugins on Linux and macOS, including modules with several effects or
+  instruments. Open their editors, route MIDI and sidechains, and save settings in sessions.
+
 ### Fixed
+
+- Rescan retries plugins that failed to open and lists their paths in the status bar.
+  A crashed or stalled CLAP or VST3 plugin no longer prevents scanning the next module.
 
 - Send letters now sit beside the knobs in the expanded mixer so the arcs stay clear of the labels.
 - A NaN or infinite sample from a plugin no longer becomes full-scale DC in the Limiter, and
