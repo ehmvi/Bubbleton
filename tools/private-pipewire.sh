@@ -24,9 +24,15 @@
 # gets its socket folder under ${TMPDIR:-/tmp}/bubbleton-pwrt-<hash> instead. `stop` removes it.
 # PipeWire comes from the flake's nixpkgs (the build pipewire.jack is taken from), so client
 # and server match. PW=<pipewire store path> skips that lookup.
+#
+# PW_SESSION=1 (at start) also runs WirePlumber and pipewire-pulse, as a desktop does, for the
+# "programs" tests: WirePlumber with every hardware monitor off (no ALSA, Bluetooth, camera),
+# its config, state and data under <dir>/xdg; pipewire-pulse on <rt>/pulse/native. The server
+# then leaves the "default" metadata to WirePlumber. WP=<wireplumber store path> skips its lookup.
+#   tools/private-pipewire.sh wp-stop <dir> / wp-start <dir>   stop or start WirePlumber alone
 set -u
 CMD=${1:-}; DIR=${2:-}
-[ -n "$CMD" ] && [ -n "$DIR" ] || { sed -n '2,28p' "$0"; exit 2; }
+[ -n "$CMD" ] && [ -n "$DIR" ] || { sed -n '2,33p' "$0"; exit 2; }
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PW=${PW:-}
 [ -x "$PW/bin/pipewire" ] || PW=$(nix build --no-link --print-out-paths --inputs-from "path:$ROOT" "nixpkgs#pipewire^out" | head -1)
@@ -42,6 +48,34 @@ envs() {
   echo "export XDG_RUNTIME_DIR=$RT"
   echo "export PIPEWIRE_REMOTE=$RT/pipewire-0"
   echo "export PW_BIN=$PW/bin"
+  if [ -f "$DIR/session" ]; then
+    echo "export PW=$PW WP=$(cat "$DIR/session") PW_DIR=$DIR"
+    echo "export PATH=$PW/bin:\$PATH"
+    echo "export PULSE_SERVER=unix:$RT/pulse/native"
+    echo "export WP_BIN=$(cat "$DIR/session")/bin"
+  fi
+}
+
+wp_path() {
+  [ -x "${WP:-}/bin/wireplumber" ] || WP=$(nix build --no-link --print-out-paths --inputs-from "path:$ROOT" "nixpkgs#wireplumber^out" | head -1)
+  echo "$WP"
+}
+
+# The session daemons see only <dir>: no D-Bus, no user config or state.
+session_env=(env -i PATH="$PATH" HOME="$DIR" XDG_RUNTIME_DIR="$RT" PIPEWIRE_REMOTE="$RT/pipewire-0"
+  XDG_CONFIG_HOME="$DIR/xdg/config" XDG_STATE_HOME="$DIR/xdg/state" XDG_DATA_HOME="$DIR/xdg/data"
+  XDG_CACHE_HOME="$DIR/xdg/cache" DISABLE_RTKIT=1)
+
+wp_start() {
+  "${session_env[@]}" setsid "$(cat "$DIR/session")/bin/wireplumber" >"$DIR/wp.log" 2>&1 </dev/null &
+  echo $! >"$DIR/wp.pid"
+}
+
+stop_pid() { # pidfile
+  [ -f "$1" ] || return 0
+  local P; P=$(cat "$1"); kill "$P" 2>/dev/null
+  for _ in $(seq 30); do kill -0 "$P" 2>/dev/null || break; sleep 0.1; done
+  kill -9 "$P" 2>/dev/null; rm -f "$1"
 }
 
 null_node() { # name class positions driver priority monitor
@@ -99,7 +133,7 @@ context.modules = [
     { name = libpipewire-module-link-factory }
 ]
 context.objects = [
-    { factory = metadata args = { metadata.name = default } }
+$([ "${PW_SESSION:-}" = 1 ] || echo '    { factory = metadata args = { metadata.name = default } }')
 $(null_node "Test Sink" Audio/Sink "FL FR" true 2000 true)
 $(null_node "Test Source" Audio/Source "FL FR" false 0 true)
 $(null_node "Test Source 2" Audio/Source "FL FR" false 0 true)
@@ -113,20 +147,47 @@ C
   echo $! >"$DIR/pw.pid"
   for _ in $(seq 50); do [ -S "$RT/pipewire-0" ] && break; sleep 0.1; done
   [ -S "$RT/pipewire-0" ] || { echo "pipewire did not start; see $DIR/pw.log" >&2; cat "$DIR/pw.log" >&2; exit 1; }
+  rm -f "$DIR/session"
+  if [ "${PW_SESSION:-}" = 1 ]; then
+    wp_path >"$DIR/session"
+    mkdir -p "$DIR/xdg/config/wireplumber/wireplumber.conf.d" "$DIR/xdg/state" "$DIR/xdg/data" "$DIR/xdg/cache" "$DIR/pulse"
+    cat >"$DIR/xdg/config/wireplumber/wireplumber.conf.d/90-private.conf" <<W
+wireplumber.profiles = {
+  main = {
+    hardware.audio = disabled
+    hardware.bluetooth = disabled
+    hardware.video-capture = disabled
+    support.reserve-device = disabled
+    support.portal-permissionstore = disabled
+    script.client.access-portal = disabled
+    support.logind = disabled
+  }
+}
+W
+    install -m 644 "$PW/share/pipewire/pipewire-pulse.conf" "$DIR/pulse/pipewire-pulse.conf"
+    wp_start
+    "${session_env[@]}" PIPEWIRE_CONFIG_DIR="$DIR/pulse" setsid "$PW/bin/pipewire-pulse" >"$DIR/pulse.log" 2>&1 </dev/null &
+    echo $! >"$DIR/pulse.pid"
+    # Ready once WirePlumber has picked the default sink and the pulse socket answers.
+    for _ in $(seq 100); do
+      [ -S "$RT/pulse/native" ] && "${session_env[@]}" "$PW/bin/pw-metadata" -n default 2>/dev/null | grep -q default.audio.sink && break
+      sleep 0.1
+    done
+  fi
   envs
   ;;
 env) envs ;;
+wp-stop) stop_pid "$DIR/wp.pid" ;;
+wp-start) [ -f "$DIR/session" ] && wp_start ;;
 tool)
   shift 2
   T=$1; shift
-  env -i PATH="$PATH" HOME="$DIR" XDG_RUNTIME_DIR="$RT" PIPEWIRE_REMOTE="$RT/pipewire-0" "$PW/bin/$T" "$@"
+  B=$PW/bin; [ -x "$B/$T" ] || B=$(cat "$DIR/session" 2>/dev/null)/bin
+  env -i PATH="$PATH" HOME="$DIR" XDG_RUNTIME_DIR="$RT" PIPEWIRE_REMOTE="$RT/pipewire-0" "$B/$T" "$@"
   ;;
 stop)
-  if [ -f "$DIR/pw.pid" ]; then
-    P=$(cat "$DIR/pw.pid"); kill "$P" 2>/dev/null
-    for _ in $(seq 30); do kill -0 "$P" 2>/dev/null || break; sleep 0.1; done
-    kill -9 "$P" 2>/dev/null; rm -f "$DIR/pw.pid"
-  fi
+  stop_pid "$DIR/wp.pid"; stop_pid "$DIR/pulse.pid"; stop_pid "$DIR/pw.pid"
+  rm -f "$DIR/session"
   rm -rf "$RT"
   ;;
 *) echo "unknown command $CMD" >&2; exit 2 ;;

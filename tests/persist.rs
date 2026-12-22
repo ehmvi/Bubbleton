@@ -167,9 +167,10 @@ fn legacy_and_current_session_fields_round_trip() {
 
 #[test]
 fn session_053_round_trip() {
+    use bubbleton::audio::programs::OWN_DEVICE;
     // Check the wire format independently of platform-specific plugin path migration.
     let json = r#"{"strips":[{"id":1,"kind":"Track","name":"1 Audio","color":1,"input":{"Stereo":0},"out":"Master","vol":0.0,"pan":0.0,"sends":[-70.0,-70.0],"active":true,"solo":false,"pre":false,"plugins":[{"path":"builtin:tuner","cid":"","name":"Strobe Tuner","enabled":true,"state":"0000dc43"}],"parent":0,"folded":false},
-{"id":2,"kind":"Track","name":"Discord","color":8,"input":{"Stereo":0},"out":"Master","in_dev":"Windows","win":9182736451029384756,"vol":0.0,"pan":0.0,"sends":[-70.0,-70.0],"active":true,"solo":false,"pre":false,"plugins":[],"parent":0,"folded":false},
+{"id":2,"kind":"Track","name":"Discord","color":8,"input":{"Stereo":0},"out":"Master","in_dev":"@own@","win":9182736451029384756,"vol":0.0,"pan":0.0,"sends":[-70.0,-70.0],"active":true,"solo":false,"pre":false,"plugins":[],"parent":0,"folded":false},
 {"id":3,"kind":"Return","name":"Return","color":7,"input":"None","out":"Master","vol":0.0,"pan":0.0,"sends":[],"active":true,"solo":false,"pre":false,"plugins":[],"parent":0,"folded":false},
 {"id":4,"kind":"Return","name":"Return","color":10,"input":"None","out":"Master","vol":0.0,"pan":0.0,"sends":[],"active":true,"solo":false,"pre":false,"plugins":[],"parent":0,"folded":false},
 {"id":5,"kind":"Master","name":"Main","color":3,"input":"None","out":{"Ext":{"Stereo":0}},"vol":0.0,"pan":0.0,"sends":[],"active":true,"solo":false,"pre":false,"plugins":[],"parent":0,"folded":false}],
@@ -178,9 +179,13 @@ fn session_053_round_trip() {
 "autostart_set":false,"midi_in":[],"maps":[{"msg":[176,7],"target":{"Vol":1},"min":0.0,"max":1.0}],
 "preset":"","seen_version":"0.5.3","count_me":false,"setup_asked":true,"expanded":false,"theme":"Default",
 "eq_analyzer":{"range":60.0,"res":1,"speed":3,"tilt":2.5},"park":false,"favs":["builtin:eq|"],"hidden_racks":["Old"],"nag_at":123456789}"#;
+    let json = json.replace("@own@", OWN_DEVICE);
+    let json = json.as_str();
     let s: Session = serde_json::from_str(json).unwrap();
     let encoded = serde_json::to_string(&s).unwrap();
-    assert!(encoded.contains(r#""in_dev":"Windows","win":9182736451029384756,"vol":0.0"#));
+    assert!(encoded.contains(&format!(
+        r#""in_dev":"{OWN_DEVICE}","win":9182736451029384756,"vol":0.0"#
+    )));
     assert!(encoded.ends_with(r#""nag_at":123456789}"#));
     let expected: serde_json::Value = serde_json::from_str(json).unwrap();
     let actual = serde_json::to_value(&s).unwrap();

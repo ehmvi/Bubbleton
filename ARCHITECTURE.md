@@ -16,6 +16,7 @@ has to keep.
 | `builtin::*` | RL-EQ, RL-2A, Limiter, Utility, Adaptive Gate, Voice Cleaner, IR Loader, IR Capture, Strobe Tuner as devices |
 | `engine` | the mixer: routing, sidechain history rings, latency compensation, topological order, ramps, sends, solo, meters, racks, MIDI tracks, idle parking and device timing |
 | `audio` | JACK on Linux, Core Audio and Core MIDI on macOS |
+| `audio::programs`, `audio::pw` | strip device identities, optional Linux PipeWire binding, registry, program routing worker and UI snapshot |
 | `midi` | message routing, mapping thread, mapping rules, texts |
 | `plugin::host_thread` | non-realtime plugin calls and timers on a dedicated Linux thread or the AppKit main thread |
 | `plugin::editor` | X11 or AppKit windows for plugin editors |
@@ -86,8 +87,23 @@ Shared state between threads:
    and `asio_driver` are kept as read and ignored.
 2. **Linux per-strip devices** (`in_dev` / `out_dev`, "Audio From" / "Audio To"): other JACK
    clients' ports, connected to extra ports of our client. No bridge ring and no resampler:
-   everything runs in one graph at one rate. The list heading "WINDOWS DEVICES" reads
-   "DEVICES".
+   everything runs in one graph at one rate. The strip's own device uses the existing
+   session marker and a nonzero `win` id. Renames update the description in place. Copying
+   a strip clears its id so it gets a separate device.
+   - On Linux the worker loads libpipewire at runtime (0.3.x or 1.x, checked method
+     tables). It requires a session manager's default metadata and this process's JACK
+     node on the same server. Elsewhere the program list stays unavailable.
+   - The worker exports process-owned stereo sinks and virtual sources, with low session
+     priority and automatic filter insertion disabled. Without an independent default,
+     exports in that direction pause because Pulse can choose the only remaining device.
+     Saved routes survive and return with the default.
+   - The PipeWire loop reports graph changes to the worker. The UI sends desired devices
+     and program clicks, then reads the latest snapshot without waiting. JACK port
+     registration and linking for these devices run on a helper thread using port serials.
+     The audio callback uses the existing extra channels.
+   - A click sets or clears live stream targets. The session manager remembers future
+     streams. A stable node name in live metadata restores a stale target after a device
+     returns. Only changes to the strip itself enter the undo history.
 3. **Linux MIDI** arrives on a JACK MIDI port in the audio callback. MIDI-track events are handed to
    the engine for the same callback (there is no global track queue, so the original's
    "stale queue" bug cannot happen). `midi_in` holds JACK MIDI port names.
@@ -195,7 +211,7 @@ fixtures with the platform C compiler and run the actual probe child. macOS also
 a VST3 factory bundle. Tests calling the plugin thread directly run on Linux because
 the AppKit main queue cannot service calls from a libtest worker.
 On a Mac desktop, `cargo run --example shell_probe` checks the window lifecycle
-with a dummy mixer. Three groups of Linux tests are optional:
+with a dummy mixer. Four groups of Linux tests are optional:
 
 - Tests that load real plugins or files written by the original skip themselves unless the
   data is under `fixtures/` (see `fixtures/README.md`).
@@ -204,6 +220,33 @@ with a dummy mixer. Three groups of Linux tests are optional:
 - The `#[ignore]` tests in `tests/audio_server.rs` measure the signal path on a private PipeWire
   server started by `tools/private-pipewire.sh`; the top of that file has the commands. The
   tests refuse to run against any other server. The parking allocation test runs offline.
+- `tests/programs_server.rs` adds a private WirePlumber and Pulse server, with hardware
+  monitors disabled. The Linux development shell supplies pactl and JACK2 for the
+  fallback tests. Run in that shell with build output outside the checkout. The tests
+  require a private home and a short socket path under `/tmp`.
+
+```sh
+(
+  set -eu
+  export TMPDIR=/tmp
+  scratch=$(mktemp -d /tmp/bubbleton-test-XXXXXXXX)
+  export PW_DIR=$scratch/pw
+  trap 'tools/private-pipewire.sh stop "$PW_DIR"' EXIT
+  unset PIPEWIRE_RUNTIME_DIR DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
+  export XDG_RUNTIME_DIR=$PW_DIR/rt PIPEWIRE_REMOTE=$PW_DIR/rt/pipewire-0
+  export PULSE_SERVER=unix:$PW_DIR/rt/pulse/native
+  cargo test --locked --test programs_server --no-run
+  envs=$(PW_SESSION=1 tools/private-pipewire.sh start "$PW_DIR")
+  eval "$envs"
+  test "$PIPEWIRE_REMOTE" = "$scratch/pw/rt/pipewire-0"
+  test "$XDG_RUNTIME_DIR" = "$scratch/pw/rt"
+  test "$PULSE_SERVER" = "unix:$scratch/pw/rt/pulse/native"
+  unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME
+  export CARGO_HOME=${CARGO_HOME:-$HOME/.cargo} HOME=$scratch/home
+  mkdir "$HOME"
+  cargo test --locked --test programs_server -- --ignored --test-threads=1
+)
+```
 
 `tools/run-isolated.sh` starts the built program on a private X server with a private home
 folder and no audio, and runs a script of mouse and keyboard actions against it.

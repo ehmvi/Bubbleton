@@ -146,7 +146,7 @@ pub struct Strip {
     /// "Audio To" device name. "" = the main device.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub out_dev: String,
-    /// Kept only for file compatibility.
+    /// Stable identity shared by this strip’s playback and recording devices.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub win: u64,
     /// Fader in dB. `<= -70.0` is silence.

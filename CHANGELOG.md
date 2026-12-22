@@ -8,6 +8,11 @@ What changed in each version of Bubbleton. The format follows
 
 ### Added
 
+- On Linux with PipeWire and WirePlumber, choose a running program in **Audio From**
+  to hear it on a track, or in **Audio To** to let it record a strip. Click again to
+  return it to the default device. New audio tracks and returns appear in other
+  programs' sound settings under their strip names. Selecting a microphone in
+  Preferences can also create a Mic track for calls.
 - Right-click a plugin or built-in to pin it above the other plugins in the browser.
   You can also hide saved racks from the list and bring them back by saving under the same name.
 - Select several plugins with Ctrl or Command, or a range with Shift. Drag them together

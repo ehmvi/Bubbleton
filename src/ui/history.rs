@@ -60,6 +60,8 @@ pub(super) fn visit(devices: &mut [PluginDesc], f: &mut impl FnMut(&mut PluginDe
 fn comparable(s: &Strip) -> Strip {
     let mut s = s.clone();
     s.folded = false;
+    // Repairing a missing strip device id is not a routing edit.
+    s.win = 0;
     visit(&mut s.plugins, &mut |d| {
         d.folded = false;
         if !d.path.starts_with("builtin:") {
@@ -83,6 +85,7 @@ impl Entry {
 
 impl Snapshot {
     fn take(app: &mut App) -> Self {
+        app.identify_strip_devices();
         app.identify_devices();
         let mut pool = HashMap::new();
         for ch in &mut app.chans {
