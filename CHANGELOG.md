@@ -123,6 +123,8 @@ What changed in each version of Bubbleton. The format follows
   instead of being cut off mid-word at the edge.
 - The RL-EQ top bar keeps its captions at 10 pt or more in one size at any window width,
   shortening them ("Zero Lat.", "Spec. HQ") instead of shrinking the text.
+- "Click to open" on an RL-EQ tile sits in its own strip under the miniature curve, and is
+  left out when the tile is too short for both, so the curve never runs through it.
 
 - Send letters now sit beside the knobs in the expanded mixer so the arcs stay clear of the labels.
 - A NaN or infinite sample from a plugin no longer becomes full-scale DC in the Limiter, and
