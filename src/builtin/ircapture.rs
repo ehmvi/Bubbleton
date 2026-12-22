@@ -30,6 +30,8 @@ const ARMED: u8 = 1;
 const CAPTURING: u8 = 2;
 const DONE: u8 = 3;
 const ONLY_ONE: u8 = 4;
+/// The engine was prepared again at another rate or block size during a capture.
+const INTERRUPTED: u8 = 5;
 
 const DEFAULT_RATE: f64 = 48000.0;
 
@@ -44,7 +46,7 @@ const TXT_NOTHING: &str =
     "Nothing reached the second IR Capture. Put them in this order on one track: IR Capture, your plugin, IR Capture.";
 const TXT_INTERRUPTED: &str = "The capture was interrupted. Try again.";
 
-/// Session state number (0 idle, 1 armed, 2 capturing, 3 done, 4 only one device).
+/// Session state number (0 idle, 1 armed, 2 capturing, 3 done, 4 only one device, 5 interrupted).
 static STATE: AtomicU8 = AtomicU8::new(IDLE);
 /// Id of the source device, 0 = none.
 static SOURCE: AtomicUsize = AtomicUsize::new(0);
@@ -61,6 +63,8 @@ static CAP_N: AtomicUsize = AtomicUsize::new(0);
 static PRE: AtomicUsize = AtomicUsize::new(0);
 /// Capture rate (f64 bits).
 static CAP_RATE: AtomicU64 = AtomicU64::new(DEFAULT_RATE.to_bits());
+/// Largest block size of the engine when the capture started.
+static CAP_BLOCK: AtomicUsize = AtomicUsize::new(0);
 /// Source of device ids; ids start at 1 so that 0 means "no device".
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -101,6 +105,8 @@ pub struct IrCapture {
     params: [Param; 3],
     /// Engine rate from the last `prepare` (f64 bits).
     rate: AtomicU64,
+    /// Largest block from the last `prepare`.
+    block: AtomicUsize,
 }
 
 impl Default for IrCapture {
@@ -149,6 +155,7 @@ impl IrCapture {
                 Param::new("Format", "fmt", 0.0, 1.0, 1.0),
             ],
             rate: AtomicU64::new(DEFAULT_RATE.to_bits()),
+            block: AtomicUsize::new(0),
         }
     }
 
@@ -159,8 +166,7 @@ impl IrCapture {
     }
 
     fn engine_rate(&self) -> f64 {
-        let fe = f64::from_bits(self.rate.load(Ordering::Relaxed));
-        if fe.is_finite() && fe > 0.0 { fe } else { DEFAULT_RATE }
+        valid_rate(f64::from_bits(self.rate.load(Ordering::Relaxed)))
     }
 
     /// Audio thread, state 2. The source plays the excitation for `pre + n` samples, then
@@ -223,13 +229,20 @@ impl IrCapture {
     }
 }
 
+/// The rate a capture runs at: `sr`, or the default when it is not a usable rate.
+fn valid_rate(sr: f64) -> f64 {
+    if sr.is_finite() && sr > 0.0 { sr } else { DEFAULT_RATE }
+}
+
 fn start_at(dev: &IrCapture, now: Instant) {
     // Starting replaces the buffers and the session's save settings, so it may only leave
-    // states that hold nothing to keep: IDLE, or ONLY_ONE (a failed session with no recording).
+    // states that hold nothing to keep: IDLE, ONLY_ONE or INTERRUPTED (failed sessions with no
+    // recording).
     // DONE holds a finished recording until `tick` saves it (at most a frame later), so a click
     // then is refused rather than throwing the recording away. The audio thread never leaves
-    // IDLE, DONE or ONLY_ONE, so this check cannot go stale before the store below; every other
-    // transition is a compare-exchange or happens on this thread.
+    // IDLE, DONE, ONLY_ONE or INTERRUPTED, and `prepare` enters INTERRUPTED only from ARMED or
+    // CAPTURING, so this check cannot go stale before the store below; every other transition
+    // is a compare-exchange or happens on this thread.
     if matches!(STATE.load(Ordering::Acquire), ARMED | CAPTURING | DONE) {
         return;
     }
@@ -254,6 +267,7 @@ fn start_at(dev: &IrCapture, now: Instant) {
     CAP_N.store(n, Ordering::Relaxed);
     PRE.store(pre, Ordering::Relaxed);
     CAP_RATE.store(fe.to_bits(), Ordering::Relaxed);
+    CAP_BLOCK.store(dev.block.load(Ordering::Relaxed), Ordering::Relaxed);
     SOURCE.store(0, Ordering::Relaxed);
     RECORDER.store(0, Ordering::Relaxed);
     SEEN.store(false, Ordering::Relaxed);
@@ -314,6 +328,12 @@ fn tick(dir: impl FnOnce() -> PathBuf, now: Instant) {
             STATE.store(IDLE, Ordering::Release);
             take_buffers();
             SESSION.lock().status = TXT_ONLY_ONE.to_string();
+        }
+        INTERRUPTED => {
+            STATE.store(IDLE, Ordering::Release);
+            take_buffers();
+            CAP_RATE.store(DEFAULT_RATE.to_bits(), Ordering::Relaxed);
+            SESSION.lock().status = TXT_INTERRUPTED.to_string();
         }
         DONE => {
             let (exc, l, r) = take_buffers();
@@ -438,7 +458,7 @@ fn save(dir: &Path, ir: &Rendered, float: bool) -> String {
         (wav::Format::Float32, 1.0)
     } else {
         let peak = chans.iter().flat_map(|c| c.iter()).fold(0.0f32, |m, x| m.max(x.abs()));
-        (wav::Format::Pcm24, peak.max(1.0))
+        (wav::Format::Pcm24, peak.clamp(1.0, wav::MAX_GAIN))
     };
     if let Err(e) = wav::write_capture(&path, ir.fs.round() as u32, &chans, fmt, gain) {
         return format!("Couldn't save the IR: {e}");
@@ -469,8 +489,24 @@ impl Processor for IrCapture {
         is_capturing()
     }
 
-    fn prepare(&self, sr: f64, _max_block: usize) {
+    fn prepare(&self, sr: f64, max_block: usize) {
         self.rate.store(sr.to_bits(), Ordering::Relaxed);
+        self.block.store(max_block, Ordering::Relaxed);
+        // The excitation is planned in samples at the capture rate: after a change of rate the
+        // recording would mix two rates and the file would carry the old one. A change of block
+        // size restarts the audio in the same way. Every device is prepared again then, so any
+        // one of them may end the capture; the UI tick reports it. STATE is read first: its
+        // acquire makes the settings stored before arming visible.
+        let state = STATE.load(Ordering::Acquire);
+        if matches!(state, ARMED | CAPTURING)
+            && (valid_rate(sr).to_bits() != CAP_RATE.load(Ordering::Relaxed)
+                || max_block != CAP_BLOCK.load(Ordering::Relaxed))
+        {
+            // In this order, so a capture that leaves ARMED meanwhile is still caught.
+            for from in [ARMED, CAPTURING] {
+                let _ = STATE.compare_exchange(from, INTERRUPTED, Ordering::AcqRel, Ordering::Relaxed);
+            }
+        }
     }
 
     fn process(&self, l: &mut [f32], r: &mut [f32]) {
@@ -824,6 +860,53 @@ mod tests {
         reset();
     }
 
+    /// The engine prepared again at another rate or block size while a capture is armed or
+    /// running: the capture ends with the "interrupted" text and writes no file, since its
+    /// samples would mix two rates under the old rate's label.
+    #[test]
+    fn rate_or_block_change_interrupts_the_capture() {
+        let _g = SERIAL.lock();
+        for (after, sr, block) in [
+            (0, 96000.0, 64),
+            (100, 96000.0, 64),
+            (100, 48000.0, 128),
+            (100, 44100.0, 64),
+        ] {
+            reset();
+            let a = dev(48000.0, 0.5);
+            let b = dev(48000.0, 0.5);
+            a.start_capture();
+            let (mut l, mut r) = (vec![0.0f32; 64], vec![0.0f32; 64]);
+            for _ in 0..after {
+                a.process(&mut l, &mut r);
+                b.process(&mut l, &mut r);
+            }
+            assert!(is_capturing());
+            // The same settings again leave it running (a device added meanwhile).
+            dev(48000.0, 2.0);
+            assert!(is_capturing());
+            a.prepare(sr, block);
+            b.prepare(sr, block);
+            assert!(!is_capturing(), "after {after} blocks, {sr} Hz, {block}");
+            // The device outputs pass through again, and nothing is recorded.
+            l.fill(0.25);
+            a.process(&mut l, &mut r);
+            b.process(&mut l, &mut r);
+            assert!(l.iter().all(|&x| x == 0.25));
+            tick(no_dir, Instant::now());
+            assert_eq!(STATE.load(Ordering::Acquire), IDLE);
+            assert_eq!(status(), TXT_INTERRUPTED);
+            assert!(REC.lock().l.is_empty() && EXC.lock().is_empty());
+            // A new capture takes the new settings.
+            a.start_capture();
+            assert_eq!(f64::from_bits(CAP_RATE.load(Ordering::Relaxed)), valid_rate(sr));
+            assert_eq!(CAP_BLOCK.load(Ordering::Relaxed), block);
+            a.prepare(sr, block);
+            assert!(is_capturing());
+        }
+        reset();
+    }
+
     /// A FIR "plugin" with `(delay, gain)` taps per channel. Keeps the whole input history
     /// (test only).
     struct Fir {
@@ -909,10 +992,10 @@ mod tests {
         let ptr = REC.lock().l.as_ptr();
         let blocks = run(&a, &b, &mut |l, r| fir.process(l, r), 100, &mut |i| {
             if i == 0 {
-                // A click while capturing is ignored; a rate change does not touch the capture.
+                // A click while capturing is ignored, and so is a prepare at the same settings.
                 b.params[0].set(1.0);
                 b.start_capture();
-                a.prepare(96000.0, 64);
+                a.prepare(44100.0, 64);
             }
         });
         assert_eq!(blocks, 1 + 486);

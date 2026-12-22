@@ -28,8 +28,9 @@ What changed in each version of Bubbleton. The format follows
 - The File menu also opens the Racks and Impulse Responses folders.
 - The status bar shows Bubbleton's version at its right end.
 - Drop an Ableton Live theme (.ask, Live 10 and newer) onto the window to use its colours.
-  Text and accents are adjusted where needed to stay readable. The theme is kept in the
-  Themes folder and listed with the other themes.
+  Text, dim text and accents are made lighter or darker where needed to stay readable, also
+  on light and mid-grey themes: text keeps a contrast of 4.5:1, the rest 3:1. The theme is
+  kept in the Themes folder and listed with the other themes.
 - **RL-2A** is a built-in tube-style leveling compressor with Comp and Limit modes,
   HF emphasis and a dry/wet mix. Click the gain reduction or output meter
   to open a larger, resizable window.
@@ -62,8 +63,11 @@ What changed in each version of Bubbleton. The format follows
   and the status shows how long. The strip stays silent meanwhile.
 - A 24-bit capture louder than full scale is turned down to fit instead of clipping. The
   IR Loader turns it back up. "Load IR..." switches Normalize off for a capture and back on
-  for the next ordinary file.
-- A dropped theme is kept in the Themes folder under its own file name. Any other dropped
+  for the next ordinary file, and a capture dropped onto the window loads with Normalize off.
+- A change of sample rate or buffer size during an IR capture stops it with "The capture was
+  interrupted", instead of saving a file labelled with the old rate.
+- A dropped theme is kept in the Themes folder under its own file name, or with a number
+  added ("Blue 2") when a different theme already has that name. Any other dropped
   file is tried as a plugin, and the status bar says when it can't be loaded. When several
   files are dropped at once, the last one's message stays.
 - Preferences call the audio devices "Microphone" and "Headphones or Speakers". An empty
@@ -71,6 +75,8 @@ What changed in each version of Bubbleton. The format follows
 
 ### Fixed
 
+- A WAV file with a damaged level mark (zero, negative or absurd) loads as an ordinary file
+  in the IR Loader instead of being silenced, inverted or played far too loud.
 - Incomplete built-in settings no longer restore just some of the controls.
 - MIDI ports whose names carry stray characters at the end, or that are listed twice, show
   once under a clean name, and ports ticked under such names stay ticked.

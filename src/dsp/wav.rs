@@ -19,28 +19,38 @@ pub struct Wav {
 /// id is fixed by the captures that already exist, so files stay interchangeable.
 pub const GAIN_CHUNK_ID: [u8; 4] = *b"rsty";
 
-/// Whether the file ends with a gain chunk, the mark of a file IR Capture wrote: at least
-/// 13 bytes, with the chunk id 12 bytes before the end. Only the tail is read.
+/// Whether the file ends with a valid gain chunk, the mark of a file IR Capture wrote: at
+/// least 13 bytes, the last 12 of them the chunk id, the size 4 and a gain [`chunk_gain`]
+/// accepts. Only the tail is read.
 pub fn is_capture(path: &Path) -> bool {
     use std::io::{Read, Seek, SeekFrom};
-    let tail = || -> std::io::Result<[u8; 4]> {
+    let tail = || -> std::io::Result<[u8; 12]> {
         let mut f = std::fs::File::open(path)?;
         let len = f.metadata()?.len();
         if len < 13 {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
         f.seek(SeekFrom::Start(len - 12))?;
-        let mut id = [0; 4];
-        f.read_exact(&mut id)?;
-        Ok(id)
+        let mut tail = [0; 12];
+        f.read_exact(&mut tail)?;
+        Ok(tail)
     };
-    tail().is_ok_and(|id| id == GAIN_CHUNK_ID)
+    tail().is_ok_and(|t| t[..4] == GAIN_CHUNK_ID && chunk_gain(u32_at(&t, 4), &t[8..]).is_some())
 }
 
-/// The gain a gain chunk body holds: a finite f32 in exactly four bytes, else none.
-fn chunk_gain(body: &[u8]) -> Option<f32> {
+/// Largest gain a gain chunk may hold: 2^24, far beyond any IR a capture turns down (+144 dB).
+pub const MAX_GAIN: f32 = 16_777_216.0;
+
+/// The gain a gain chunk holds: a chunk of declared `size` 4 whose four bytes are all there,
+/// holding a gain from 1 to [`MAX_GAIN`], the only gains IR Capture writes (it only ever turns a
+/// file down). Anything else is no gain chunk, so a damaged or hand-made one cannot silence,
+/// invert or blow up the IR.
+fn chunk_gain(size: u32, body: &[u8]) -> Option<f32> {
+    if size != 4 {
+        return None;
+    }
     let g = f32::from_le_bytes(body.try_into().ok()?);
-    g.is_finite().then_some(g)
+    (1.0..=MAX_GAIN).contains(&g).then_some(g)
 }
 
 /// Lowest and highest sample rate accepted. Choice (the original only refuses 0): a WAV that
@@ -88,7 +98,8 @@ pub fn read_max(path: &Path, max_frames: impl Fn(u32) -> usize) -> Result<Wav, S
     }
     let mut fmt: Option<Vec<u8>> = None;
     let mut data: Option<(usize, usize)> = None;
-    let mut gain: Option<Vec<u8>> = None;
+    // The declared size and at most five bytes of the body: enough to tell a valid chunk.
+    let mut gain: Option<(u32, Vec<u8>)> = None;
     let mut pos = 12usize;
     loop {
         let h = at(pos, 8)?;
@@ -99,7 +110,7 @@ pub fn read_max(path: &Path, max_frames: impl Fn(u32) -> usize) -> Result<Wav, S
             // Only the first 40 bytes of a fmt body are ever looked at.
             b"fmt " => fmt = Some(at(start, (end - start).min(40))?),
             b"data" => data = Some((start, end - start)),
-            id if id == GAIN_CHUNK_ID => gain = Some(at(start, (end - start).min(5))?),
+            id if id == GAIN_CHUNK_ID => gain = Some((size as u32, at(start, (end - start).min(5))?)),
             _ => {}
         }
         let next = start.saturating_add(size).saturating_add(size & 1);
@@ -148,10 +159,11 @@ pub fn read_max(path: &Path, max_frames: impl Fn(u32) -> usize) -> Result<Wav, S
             b.push(0);
         }
     }
-    if let Some(g) = gain {
+    // Only a valid chunk is passed on, rebuilt as the writer writes it.
+    if let Some(g) = gain.and_then(|(size, body)| chunk_gain(size, &body)) {
         b.extend_from_slice(&GAIN_CHUNK_ID);
-        b.extend_from_slice(&(g.len() as u32).to_le_bytes());
-        b.extend_from_slice(&g);
+        b.extend_from_slice(&4u32.to_le_bytes());
+        b.extend_from_slice(&g.to_le_bytes());
     }
     let mut w = parse(&b)?;
     w.total_frames = total;
@@ -243,7 +255,7 @@ pub fn parse(b: &[u8]) -> Result<Wav, String> {
         match id {
             b"fmt " => fmt = Some(body),
             b"data" => data = Some(body),
-            id if id == GAIN_CHUNK_ID => gain = chunk_gain(body).unwrap_or(1.0),
+            id if id == GAIN_CHUNK_ID => gain = chunk_gain(size as u32, body).unwrap_or(1.0),
             _ => {}
         }
         let next = start.saturating_add(size).saturating_add(size & 1);
@@ -530,6 +542,65 @@ mod tests {
         for (a, b) in l.iter().zip(&w.channels[0]) {
             assert!((a - b).abs() <= 1.0 / 8_388_607.0 + 1e-9, "{a} {b}");
         }
+    }
+
+    /// Only gains a capture can have (1 to 2^24) in a complete 4-byte chunk count. Any other
+    /// chunk is no gain chunk: both readers leave the samples as they are and the file is no
+    /// capture. Sizes that claim more than the file holds read nothing past its end.
+    #[test]
+    fn gain_chunks_a_capture_cannot_write_are_ignored() {
+        let base = build(&fmt_body(3, 1, 48000, 32), &0.5f32.to_le_bytes());
+        let with = |size: u32, body: &[u8]| {
+            let mut b = base.clone();
+            b.extend_from_slice(&GAIN_CHUNK_ID);
+            b.extend_from_slice(&size.to_le_bytes());
+            b.extend_from_slice(body);
+            b
+        };
+        let g = |v: f32| v.to_le_bytes();
+        let cases: [(&str, Vec<u8>, f32); 14] = [
+            ("one", with(4, &g(1.0)), 1.0),
+            ("four", with(4, &g(4.0)), 4.0),
+            ("2^24", with(4, &g(MAX_GAIN)), MAX_GAIN),
+            ("zero", with(4, &g(0.0)), 0.0),
+            ("negative", with(4, &g(-1.0)), 0.0),
+            ("below one", with(4, &g(0.999)), 0.0),
+            ("tiny", with(4, &g(1e-30)), 0.0),
+            ("huge", with(4, &g(1e30)), 0.0),
+            ("above 2^24", with(4, &g(MAX_GAIN * 2.0)), 0.0),
+            ("inf", with(4, &g(f32::INFINITY)), 0.0),
+            ("nan", with(4, &g(f32::NAN)), 0.0),
+            ("truncated", with(4, &[0, 0, 0x80]), 0.0),
+            ("oversized", with(u32::MAX, &g(2.0)), 0.0),
+            ("eight bytes", with(8, &[g(2.0), g(2.0)].concat()), 0.0),
+        ];
+        for (what, bytes, want) in cases {
+            let p = tmp(&format!("gain-{}", what.replace(' ', "-")));
+            std::fs::write(&p, &bytes).unwrap();
+            let gain = if want > 0.0 { want } else { 1.0 };
+            for (reader, w) in [("parse", parse(&bytes)), ("read_max", read_max(&p, |_| 1000))] {
+                let w = w.unwrap_or_else(|e| panic!("{what} {reader}: {e}"));
+                assert_eq!(w.gain, gain, "{what} {reader}");
+                assert_eq!(w.channels[0], [0.5 * gain], "{what} {reader}");
+                assert_eq!(w.total_frames, 1, "{what} {reader}");
+            }
+            // The capture mark needs the chunk at the end of the file: not so when truncated.
+            assert_eq!(is_capture(&p), want > 0.0, "{what}");
+            let _ = std::fs::remove_file(&p);
+        }
+        // A data chunk and a gain chunk that both claim 4 GiB: only what the file holds is read.
+        let mut b = with(u32::MAX, &g(2.0));
+        b[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+        let p = tmp("gain-claims");
+        std::fs::write(&p, &b).unwrap();
+        let w = read_max(&p, |_| usize::MAX).unwrap();
+        assert!(
+            w.total_frames <= b.len() / 4 && w.gain == 1.0,
+            "{} frames",
+            w.total_frames
+        );
+        assert_eq!(parse(&b).unwrap().frames(), w.frames());
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

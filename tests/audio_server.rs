@@ -671,9 +671,7 @@ fn c_limiter_and_utility() {
 
     p.amp(0.25);
     let mut t = track("T1", 0);
-    let mut u = PluginDesc::builtin(bubbleton::model::BUILTIN_UTILITY, "Utility");
-    u.state = f32hex(&[-12.0]);
-    t.plugins.push(u);
+    t.plugins.push(util(-12.0));
     let mut app = start_app(vec![t, master()], probe_cfg(), vec![]);
     let lv = measure(&p, &mut || app.tick(), 300, 400);
     near_db(
@@ -1312,10 +1310,35 @@ fn ids(v: &mut [Strip]) {
     }
 }
 
+/// A Utility at `db` with every other control at its default. The state lists all seven
+/// parameters: a shorter one restores nothing and would leave the Utility at 0 dB.
 fn util(db: f32) -> PluginDesc {
     let mut u = PluginDesc::builtin(BUILTIN_UTILITY, "Utility");
-    u.state = f32hex(&[db, 100.0]);
+    u.state = f32hex(&[db, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
     u
+}
+
+/// An IR Capture of 0.5 s, saved at the engine rate as 32-bit float.
+fn ir_capture() -> PluginDesc {
+    let mut d = PluginDesc::builtin(BUILTIN_IRCAPTURE, "IR Capture");
+    d.state = f32hex(&[0.5, 0.0, 1.0]);
+    d
+}
+
+/// The hand-written built-in states of this file load as written (runs without a server).
+#[test]
+fn hand_written_states_restore_their_values() {
+    let loaded = |d: &PluginDesc| {
+        let (_, dev) = bubbleton::builtin::create(&d.path).expect("built-in");
+        dev.set_state(&bubbleton::model::hex_decode(&d.state));
+        dev.params().iter().map(|p| p.get()).collect::<Vec<f32>>()
+    };
+    for db in [-12.0, -6.0, -3.0, -1.0, 0.0] {
+        assert_eq!(loaded(&util(db)), [db, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0], "util({db})");
+    }
+    let ir = ir_dev(ir_state(80.0, -3.0, 0.0, std::path::Path::new("/ir.wav")));
+    assert_eq!(loaded(&ir), [80.0, -3.0, 0.0]);
+    assert_eq!(loaded(&ir_capture()), [0.5, 0.0, 1.0]);
 }
 
 fn live_dev(app: &App, ch: usize, slot: usize) -> DeviceRef {
@@ -1938,13 +1961,13 @@ fn m7_ir_capture() {
     guard();
     let p = Probe::new();
     let ir1 = write_ir("cap_delay100_half.wav", 48000, &[(100, 0.5)], 200);
-    let cap = || {
-        let mut d = PluginDesc::builtin(BUILTIN_IRCAPTURE, "IR Capture");
-        d.state = f32hex(&[0.5, 0.0, 1.0]);
-        d
-    };
     let mut t = track("T1", 0);
-    t.plugins = vec![cap(), util(-6.0), ir_dev(ir_state(100.0, 0.0, 0.0, &ir1)), cap()];
+    t.plugins = vec![
+        ir_capture(),
+        util(-6.0),
+        ir_dev(ir_state(100.0, 0.0, 0.0, &ir1)),
+        ir_capture(),
+    ];
     let mut app = start_app(vec![t, master()], probe_cfg(), vec![]);
     let dir = bubbleton::paths::ir_dir();
     eprintln!("m7 IR folder: {}", dir.display());

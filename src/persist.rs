@@ -295,17 +295,34 @@ pub fn read_theme_file(path: &Path) -> Result<Theme, &'static str> {
     }
 }
 
-/// A dropped theme: read it, then copy the file as it is, under its own name, into the Themes
-/// folder (a failed copy does not stop the theme from being used). Returns the theme's name,
-/// the file stem.
+/// A dropped theme: read it, then copy the file as it is into the Themes folder (a failed copy
+/// does not stop the theme from being used). The copy keeps the file's own name unless a
+/// different theme already has it: then it takes the first free name with a number ("Blue 2.json"),
+/// so a theme the user made is never replaced. A file with the same bytes is reused as it is.
+/// Returns the theme's name, the stem of the file in the Themes folder.
 pub fn import_theme_file(src: &Path) -> Result<(String, Theme), String> {
     let theme = read_theme_file(src)?;
     let stem = src.file_stem().ok_or(THEME_INVALID)?.to_string_lossy().into_owned();
-    if let Some(name) = src.file_name() {
-        let dir = paths::themes_dir();
-        let dest = dir.join(name);
-        if src != dest && std::fs::create_dir_all(&dir).is_ok() {
-            let _ = std::fs::read(src).map(|bytes| write_atomic(&dest, &bytes));
+    let Ok(bytes) = std::fs::read(src) else {
+        return Ok((stem, theme));
+    };
+    let dir = paths::themes_dir();
+    let ext = src.extension().map(|e| e.to_string_lossy().into_owned());
+    // Bounded so a folder that cannot be read or written ends the search.
+    for n in 1..=1000 {
+        let name = if n == 1 { stem.clone() } else { format!("{stem} {n}") };
+        let dest = dir.join(match &ext {
+            Some(ext) => format!("{name}.{ext}"),
+            None => name.clone(),
+        });
+        match std::fs::read(&dest) {
+            Ok(existing) if existing == bytes => return Ok((name, theme)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let _ = std::fs::create_dir_all(&dir).and_then(|()| write_atomic(&dest, &bytes));
+                return Ok((name, theme));
+            }
+            // A different theme, or something that is not a readable file (a folder).
+            _ => {}
         }
     }
     Ok((stem, theme))

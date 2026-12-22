@@ -123,6 +123,21 @@ impl IrLoader {
         let was = self.ui.lock().capture;
         self.load_ir(path);
         let is = self.ui.lock().capture;
+        self.picked(was, is);
+    }
+
+    /// The state of a new IR Loader for a file the user chose some other way (dropped on the
+    /// window): what "Load IR..." leaves on a fresh IR Loader, without reading the file twice.
+    pub fn picked_state(path: &Path) -> Vec<u8> {
+        let d = IrLoader::new();
+        d.ui.lock().path = path.to_string_lossy().into_owned();
+        d.picked(false, wav::is_capture(path));
+        d.state()
+    }
+
+    /// Normalize after a user's pick, from whether the file before (`was`) and the new one
+    /// (`is`) are captures. Shared by both ways of picking so they cannot differ.
+    fn picked(&self, was: bool, is: bool) {
         if is {
             self.params[NORMALIZE].set(0.0);
         } else if was {
@@ -586,6 +601,25 @@ mod tests {
         f.load_picked(Path::new("/nonexistent/x.wav"));
         assert_eq!(f.params[NORMALIZE].get(), 1.0);
         for p in [cap, plain, mid] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// A file dropped on the window gives the state "Load IR..." gives on a fresh IR Loader.
+    #[test]
+    fn picked_state_matches_load_ir_button() {
+        let cap = tmp("picked-capture");
+        let plain = tmp("picked-plain");
+        wav::write_capture(&cap, 48000, &[&[3.0, 0.0, 0.0, 0.0]], wav::Format::Pcm24, 4.0).unwrap();
+        wav::write(&plain, 48000, &[&[0.5, 0.0]], wav::Format::Float32).unwrap();
+        for (p, normalize) in [(&cap, 0.0), (&plain, 1.0), (&tmp("picked-missing"), 1.0)] {
+            let d = IrLoader::new();
+            d.load_picked(p);
+            let picked = IrLoader::picked_state(p);
+            assert_eq!(picked, d.state(), "{}", p.display());
+            assert_eq!(picked[8..12], f32::to_le_bytes(normalize), "{}", p.display());
+        }
+        for p in [cap, plain] {
             let _ = std::fs::remove_file(p);
         }
     }
