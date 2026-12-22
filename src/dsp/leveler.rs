@@ -328,7 +328,10 @@ impl Leveler {
             self.output = 0.0;
         }
         if !self.gain.is_finite() || !left.valid() || !right.valid() {
+            // The VU meter is not part of the processing state a reset rebuilds.
+            let output = self.output;
             *self = Self::new(self.sr);
+            self.output = output;
         }
     }
 }
@@ -559,10 +562,15 @@ mod tests {
         assert_eq!(d.process(&mut l, &mut r, COMP), (0.0, 0.0));
         assert_eq!(l, r);
         assert_eq!(r, [0.0; 5]);
+        tone(&mut d, COMP, 1000.0, 0.5, 100);
+        let meter = d.output;
+        assert!(meter > 0.1);
         d.channels[1].filters[2][0] = f32::NAN;
-        d.process(&mut [0.5; 5], &mut r, COMP);
+        let (_, vu) = d.process(&mut [0.5; 5], &mut r, COMP);
         assert!(d.previous.is_none());
         assert_eq!(d.gain, 1.0);
+        // The meter is not part of the rebuilt state: it keeps its reading.
+        assert!(vu > 0.9 * meter && d.output == vu, "{vu} after {meter}");
         d.process(&mut [0.5; 5], &mut r, COMP);
         assert!(d.gain < 1.0);
         assert_eq!(r, [0.0; 5]);
