@@ -97,6 +97,8 @@ What changed in each version of Bubbleton. The format follows
 - Moving mixer controls no longer waits for a busy CLAP editor to report latency.
 - Rescan retries plugins that failed to open and lists their paths in the status bar.
   A crashed or stalled CLAP or VST3 plugin no longer prevents scanning the next module.
+- Deleting RL-EQ bands from the band bar or the right-click menu no longer crashes while the
+  band box shows another band, and a menu over a band no longer highlights that band.
 
 - Send letters now sit beside the knobs in the expanded mixer so the arcs stay clear of the labels.
 - A NaN or infinite sample from a plugin no longer becomes full-scale DC in the Limiter, and

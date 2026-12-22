@@ -209,9 +209,13 @@ impl Editor {
         };
         let sr = eq.sample_rate();
         let p = ui.painter_at(rect);
-        // Handles under last frame's bar or box cannot be reached.
-        let covered =
-            |pt: Pos2| self.bar.is_some_and(|r| r.contains(pt)) || self.band_box.is_some_and(|(_, r)| r.contains(pt));
+        // Handles under last frame's bar or box, or under a popup, cannot be reached.
+        let layer = ui.layer_id();
+        let covered = |pt: Pos2| {
+            self.bar.is_some_and(|r| r.contains(pt))
+                || self.band_box.is_some_and(|(_, r)| r.contains(pt))
+                || ui.ctx().layer_id_at(pt).is_some_and(|l| l != layer)
+        };
         let hover = ui
             .input(|i| i.pointer.hover_pos())
             .filter(|&pt| !covered(pt))
@@ -228,6 +232,8 @@ impl Editor {
         a.spectrum(&p, &shown, self.analyzer.peaks(), prefs.range);
         a.curves(&p, s, &hz, &live, |i| self.selection.contains(&i) || hover == Some(i));
         self.mouse(ui, a, s, sr, hover);
+        // The menu's Delete may have moved later bands down.
+        let hover = hover.filter(|_| !self.removed);
         a.handles(&p, s, &self.selection);
         self.choose_box(ui, a, s, hover);
         self.band_bar(ui, a, s, &live);

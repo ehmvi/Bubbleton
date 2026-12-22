@@ -110,7 +110,7 @@ impl List {
 impl Editor {
     pub(super) fn menu(&mut self, ui: &mut Ui, s: &mut Settings, i: usize) {
         let targets = self.targets(i);
-        let b = s.bands[i];
+        let Some(&b) = s.bands.get(i) else { return };
         let mut edit = None;
         for (name, list) in [
             ("Shape", List::Shape),
@@ -140,8 +140,10 @@ impl Editor {
             }
         }
         if let Some(edit) = edit {
-            for &j in &targets {
-                edit.apply(&mut s.bands[j]);
+            for &j in targets.iter() {
+                if let Some(b) = s.bands.get_mut(j) {
+                    edit.apply(b);
+                }
             }
         }
         if ui.button("Delete").clicked() {

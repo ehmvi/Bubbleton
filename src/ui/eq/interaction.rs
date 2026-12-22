@@ -54,7 +54,9 @@ impl Axes {
         let ratio = 3000f64.powf((d.x / self.rect.width()) as f64);
         let db = d.y as f64 * self.range / (0.45 * self.rect.height() as f64) * 100. / s.scale.max(1.);
         for &i in targets {
-            let f = &mut s.bands[i].f;
+            let Some(f) = s.bands.get_mut(i).map(|b| &mut b.f) else {
+                continue;
+            };
             if !command(m) {
                 f.hz = (f.hz * ratio).clamp(10., (0.49 * sr).min(30000.));
             }
@@ -97,7 +99,9 @@ pub(super) fn scroll(ui: &Ui, s: &mut Settings, targets: &[usize]) {
                 MouseWheelUnit::Page => page,
             };
             for &i in targets {
-                wheel(&mut s.bands[i], ((delta.x + delta.y) * k) as f64, *modifiers);
+                if let Some(b) = s.bands.get_mut(i) {
+                    wheel(b, ((delta.x + delta.y) * k) as f64, *modifiers);
+                }
             }
             false
         });
@@ -127,7 +131,16 @@ impl Editor {
             *i -= targets.iter().filter(|&&j| j < *i).count();
             true
         });
+        self.forget_positions();
+        self.removed = true;
+    }
+
+    /// Drop every band position kept from earlier in the frame or from an earlier
+    /// frame, except the selection, which callers keep in step themselves.
+    pub(super) fn forget_positions(&mut self) {
         self.mouse = Mouse::default();
+        self.band_box = None;
+        self.listen = None;
     }
 
     fn click_handle(&mut self, s: &mut Settings, i: usize, m: Modifiers, double: bool) {
@@ -135,7 +148,9 @@ impl Editor {
             self.selection = vec![i];
             self.mouse.type_hz = Some(i);
         } else if m.alt {
-            s.bands[i].on = !s.bands[i].on;
+            if let Some(b) = s.bands.get_mut(i) {
+                b.on = !b.on;
+            }
         } else if command(m) {
             if self.selection.contains(&i) {
                 self.selection.retain(|&j| j != i);
@@ -232,7 +247,7 @@ impl Editor {
             self.mouse.rubber = None;
         }
         if graph.hovered() && !graph.dragged() {
-            if let Some(i) = hover.filter(|&i| i < s.bands.len()) {
+            if let Some(i) = hover.filter(|&i| !self.removed && i < s.bands.len()) {
                 scroll(ui, s, &self.targets(i));
             } else if self.selection.is_empty()
                 && let Some(pos) = pos
