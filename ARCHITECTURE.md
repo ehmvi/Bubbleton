@@ -13,7 +13,7 @@ has to keep.
 | `dsp::*` | gain/pan/fader laws, LUFS, RL-2A leveler, limiter, utility, adaptive gate, voice cleaner, strobe tuner, WAV, sinc resampler, convolver |
 | `device` | the `Device` shared by UI and engine; `Processor` trait; `Live`; loading a chain |
 | `builtin::*` | RL-2A, Limiter, Utility, Adaptive Gate, Voice Cleaner, IR Loader, IR Capture, Strobe Tuner as devices |
-| `engine` | the mixer: routing, sidechain history rings, latency compensation, topological order, ramps, sends, solo, meters, racks, MIDI tracks |
+| `engine` | the mixer: routing, sidechain history rings, latency compensation, topological order, ramps, sends, solo, meters, racks, MIDI tracks, idle parking and device timing |
 | `audio` | JACK on Linux, Core Audio and Core MIDI on macOS |
 | `midi` | message routing, mapping thread, mapping rules, texts |
 | `plugin::host_thread` | non-realtime plugin calls and timers on a dedicated Linux thread or the AppKit main thread |
@@ -25,15 +25,21 @@ has to keep.
 | `ui::*` | everything drawn, and the application state `ui::App` |
 | `ui::device_windows` | immediate egui viewports for built-in editors, one per live device |
 | `ui::leveler` | shared RL-2A controls and meters for the tile and editor |
+| `ui::perfmon` | Performance Monitor, per-device usage samples and parking control |
 
 Threads: main/UI thread (egui, `ui::App`), audio callback (engine), MIDI mapping thread,
 Linux plugin and tray threads, instance-socket thread, short-lived workers (plugin loader, scan).
 
 Shared state between threads:
-- `EngineHandle` = `Arc<parking_lot::Mutex<Engine>>` + CPU load cell. The audio callback holds
+- `EngineHandle` = `Arc<parking_lot::Mutex<Engine>>` + CPU load and parking option atomics. The audio callback holds
   the lock for a whole callback. Others hold it only for `install`, `sync`, `apply_map`.
-- `Arc<Device>`: see the threading contract at the top of `src/device.rs`.
-- `Arc<Meter>` per strip: atomics.
+- `Arc<Device>` holds an atomic nanosecond total for audio processing. The open monitor
+  samples changes at intervals of at least 500 ms to show the percentage of one core.
+  See the threading contract at the top of `src/device.rs`.
+- `Arc<Meter>` per strip holds atomic levels and the parked flag. The engine counts quiet
+  frames at both ends of the chain before the fader. After 30 seconds it skips the chain
+  and feeds zeros to the sidechain histories. Audio, MIDI events, held notes and
+  `Processor::is_busy` (learning or capturing) keep the chain running.
 - `Arc<midi::Shared>`: mapping copy, Map Mode flag, UI queue.
 - `shell::{QUIT, SHOW, HIDE, STUCK}` flags.
 
@@ -81,7 +87,9 @@ Shared state between threads:
 7. **Hide to tray** closes the window; "Show" creates it again (`eframe::run_native` is
    re-entered). The app state lives outside eframe and keeps ticking while hidden. The window
    close button and "Hide to Tray" both hide; only "Quit Bubbleton" quits. Minimising is left
-   to the window manager (it does not hide).
+   to the window manager (it does not hide). The shell spaces frame starts by at least
+   16.6 ms. Idle updates run every 33 ms with a window, once a second in the tray, and
+   every 50 ms during plugin loading. Show and Quit wake the hidden loop immediately.
    The app keeps built-in editor state across eframe runs. Editors hold weak device
    references and reopen only for instances still in a strip or rack.
 8. **No update check** and no "Update available" link (no network access at all).
@@ -169,7 +177,7 @@ with a dummy mixer. Three groups of Linux tests are optional:
   (`Xvfb`), never on a desktop you are using.
 - The `#[ignore]` tests in `tests/audio_server.rs` measure the signal path on a private PipeWire
   server started by `tools/private-pipewire.sh`; the top of that file has the commands. The
-  tests refuse to run against any other server.
+  tests refuse to run against any other server. The parking allocation test runs offline.
 
 `tools/run-isolated.sh` starts the built program on a private X server with a private home
 folder and no audio, and runs a script of mouse and keyboard actions against it.

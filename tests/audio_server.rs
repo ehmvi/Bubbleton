@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
 //! Signal tests of the assembled program against a PRIVATE PipeWire server
-//! (`tools/private-pipewire.sh`). Ignored by default; they refuse to run unless the
+//! (`tools/private-pipewire.sh`). Tests using the server are ignored by default and refuse to run unless the
 //! environment names a private server and a private HOME, so they can never reach the user's
 //! real audio server or devices.
 //!
@@ -98,6 +98,29 @@ fn voice_capture_and_engine_exchange_do_not_allocate_or_free() {
 }
 
 // ---------------------------------------------------------------------------------------------
+/// Offline use of the callback allocation counter. No backend or server is opened.
+#[test]
+fn device_timing_parking_and_midi_wake_do_not_allocate() {
+    let mut app = App::blank(bubbleton::model::Session::default());
+    let mut rack = PluginDesc::rack();
+    rack.chains.as_mut().unwrap()[0].plugins.push(util(0.0));
+    let ch = &mut app.chans[0];
+    ch.s.midi = Some(0);
+    ch.s.plugins.push(rack);
+    ch.live = bubbleton::device::load_chain(&ch.s.plugins, 48000.0, 128, &mut vec![]);
+    app.rebuild_engine();
+    let mut engine = app.engine.engine.lock();
+    let counts = || (RT_ALLOCS.load(Ordering::Relaxed), RT_FREES.load(Ordering::Relaxed));
+    let before = counts();
+    RT.with(|rt| rt.set(true));
+    engine.process(&[], &mut [], 1_440_128, &[]);
+    let parked = app.chans[0].meter.parked.load(Ordering::Relaxed);
+    engine.process(&[], &mut [], 128, &[[0x90, 60, 127]]);
+    RT.with(|rt| rt.set(false));
+    assert_eq!(counts(), before);
+    assert!(parked && !app.chans[0].meter.parked.load(Ordering::Relaxed));
+}
+
 // Safety: never the real server.
 
 fn guard() {
@@ -824,6 +847,7 @@ fn e_midi_two_byte_messages() {
         name: "MidiSpy".into(),
         kind: DevKind::Vst3,
         enabled: AtomicBool::new(true),
+        busy_ns: Default::default(),
         imp: Box::new(MidiSpy(Mutex::new(Vec::with_capacity(64)))),
     });
     let base = StripCfg {
@@ -1102,6 +1126,7 @@ fn j_cpu_and_no_alloc() {
         name: "Spy".into(),
         kind: DevKind::Utility,
         enabled: AtomicBool::new(true),
+        busy_ns: Default::default(),
         imp: Box::new(Spy),
     });
     cfgs.push(StripCfg {
@@ -2304,6 +2329,7 @@ fn m11_stress_rebuilds() {
         name: "Mark".into(),
         kind: DevKind::Utility,
         enabled: AtomicBool::new(true),
+        busy_ns: Default::default(),
         imp: Box::new(RtMark),
     });
     let mi = app.chans.len() - 1;

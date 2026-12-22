@@ -13,6 +13,15 @@ What changed in each version of Bubbleton. The format follows
   to open a larger, resizable window.
 - Voice Cleaner reduces steady hum and background noise on microphone tracks. It can follow
   the room automatically or learn its sound from three seconds of quiet.
+- Click CPU to open the Performance Monitor. Check each device's CPU use, latency and
+  location, switch devices on or off, and see which strips are parked.
+- Idle strips pause their plugins after 30 seconds of quiet input and output. Sound and
+  MIDI wake them immediately. Held notes, effect tails, noise learning and IR capture
+  keep them awake. You can turn off parking in the Performance Monitor.
+
+### Changed
+
+- The mixer draws at most about 60 frames per second and wakes less often in the tray.
 
 ### Fixed
 

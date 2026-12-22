@@ -2,7 +2,7 @@
 //! shared by the UI (panel, editor, state) and the engine (audio thread).
 //!
 //! Threading contract, the same for every implementation of [`Processor`]:
-//! - `process`, `process_with_sidechain` and `midi` are called on the audio thread only.
+//! - `process`, `process_with_sidechain`, `is_busy` and `midi` are called on the audio thread only.
 //! - Everything else is called from non-realtime threads (UI thread, loader thread).
 //! - `prepare` is only called while the device is not being processed: before it is handed to
 //!   the engine, or while the caller holds the engine lock.
@@ -16,7 +16,7 @@ use crate::model::{ChainDesc, PluginDesc};
 use crate::util::AtomicF32;
 use std::any::Any;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// One parameter of a built-in device, in its own unit (dB, ms, %, -1..1, 0/1).
 pub struct Param {
@@ -75,6 +75,10 @@ pub trait Processor: Send + Sync {
     fn process_with_sidechain(&self, l: &mut [f32], r: &mut [f32], _sc: Option<(&[f32], &[f32])>) {
         self.process(l, r);
     }
+    /// Audio thread. Learning and capture need process calls even on a silent strip.
+    fn is_busy(&self) -> bool {
+        false
+    }
     /// Whether this device accepts an external detector input.
     fn has_sidechain(&self) -> bool {
         false
@@ -126,6 +130,8 @@ pub struct Device {
     /// "Device on". When false the engine skips `midi` and `process` and passes audio through.
     /// The UI keeps it equal to `PluginDesc::enabled`; the MIDI thread may toggle it directly.
     pub enabled: AtomicBool,
+    /// Cumulative time in audio processing, sampled by the Performance Monitor.
+    pub busy_ns: AtomicU64,
     pub imp: Box<dyn Processor>,
 }
 
@@ -212,6 +218,7 @@ pub fn load(desc: &PluginDesc, sr: f64, max_block: usize) -> Result<DeviceRef, S
         },
         kind,
         enabled: AtomicBool::new(desc.enabled),
+        busy_ns: AtomicU64::new(0),
         imp: loaded.imp,
     };
     if !desc.state.is_empty() {

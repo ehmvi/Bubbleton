@@ -105,9 +105,9 @@ const SAVE_DIRTY: Duration = Duration::from_secs(2);
 /// Quiet time after a plugin reported an edit before the session is saved.
 const SAVE_EDITED: Duration = Duration::from_secs(5);
 
-/// The autosave rule of app-shell 2.10 (strictly greater, so exactly 2 s does not save).
+/// Session edits save at two seconds. Plugin-only edits wait beyond five seconds.
 fn save_due(dirty: bool, edited: bool, elapsed: Duration) -> bool {
-    (dirty && elapsed > SAVE_DIRTY) || (edited && elapsed > SAVE_EDITED)
+    (dirty && elapsed >= SAVE_DIRTY) || (edited && elapsed > SAVE_EDITED)
 }
 
 /// True when a plugin reported a parameter change since the last save.
@@ -346,7 +346,7 @@ impl App {
     }
 
     /// Everything that must happen regularly whether or not a window exists. Called at the
-    /// start of every frame, and about every 50 ms by `shell` while the window is hidden.
+    /// start of every frame, and once per second while hidden (50 ms while loading).
     /// Order: finished plugin loads (then start audio) -> audio restart if wanted -> finished
     /// scan -> MIDI messages (apply mappings to the model, or learn) -> IR capture tick ->
     /// `flush_engine` -> refresh the shared MIDI maps -> session save timer.
@@ -488,6 +488,7 @@ impl App {
     /// devices now switch on: the engine never gets a strip switched on with the devices it
     /// needs still unloaded, which would play it dry for a frame.
     pub fn flush_engine(&mut self) {
+        self.engine.park.store(self.sess.park, Ordering::Relaxed);
         self.sync_unloaded_devices();
         if self.need_rebuild {
             self.rebuild_engine();
@@ -778,7 +779,7 @@ impl App {
     // ---- private -------------------------------------------------------------------------
 
     /// Rate and block size of the running audio, else of the settings (0 = 48000 / 128).
-    fn rate_block(&self) -> (f64, usize) {
+    pub(super) fn rate_block(&self) -> (f64, usize) {
         match &self.audio {
             Some(b) => (b.info().sr, b.info().block),
             None => {
@@ -1097,7 +1098,8 @@ mod tests {
     #[test]
     fn save_rule() {
         let s = Duration::from_secs;
-        assert!(!save_due(true, false, s(2)));
+        assert!(!save_due(true, false, s(2) - Duration::from_nanos(1)));
+        assert!(save_due(true, false, s(2)));
         assert!(save_due(true, false, s(2) + Duration::from_nanos(1)));
         assert!(!save_due(false, false, s(100)));
         assert!(!save_due(false, true, s(5)));
@@ -1731,6 +1733,7 @@ mod tests {
             name: "Stuck".into(),
             kind: device::DevKind::Vst3,
             enabled: std::sync::atomic::AtomicBool::new(true),
+            busy_ns: Default::default(),
             imp: Box::new(Stuck),
         }))];
         app.chans[2].s.vol = -7.0;
