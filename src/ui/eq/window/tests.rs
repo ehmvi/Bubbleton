@@ -603,3 +603,108 @@ fn top_bar_text_is_never_under_ten_points() {
         }
     }
 }
+
+/// Each text drawn inside `area` over its background (but the delete "x"): its text, font
+/// size, drawn rectangle and the smallest filled cell under its centre, if any.
+fn texts_in(out: &egui::FullOutput, area: Rect) -> Vec<(String, f32, Rect, Option<Rect>)> {
+    // Texts painted before the background, such as the graph's labels, are not its own.
+    let start = out
+        .shapes
+        .iter()
+        .rposition(|c| matches!(&c.shape, egui::Shape::Rect(r) if (r.rect.min - area.min).length() < 0.5 && (r.rect.max - area.max).length() < 0.5))
+        .unwrap_or(0);
+    let cells: Vec<Rect> = out.shapes[start..]
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Rect(r) if r.fill.a() > 0 && r.rect.width() < area.width() * 0.9 => Some(r.rect),
+            _ => None,
+        })
+        .collect();
+    out.shapes[start..]
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.job.text != "x" => {
+                let drawn = t.galley.rect.translate(t.pos.to_vec2());
+                area.contains(drawn.center()).then(|| {
+                    let cell = cells
+                        .iter()
+                        .filter(|r| r.contains(drawn.center()))
+                        .min_by(|a, b| a.area().total_cmp(&b.area()))
+                        .copied();
+                    let size = t.galley.job.sections.first().map_or(0., |s| s.format.font_id.size);
+                    (t.galley.job.text.clone(), size, drawn, cell)
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn band_bar_band_box_and_bottom_bar_share_one_text_size() {
+    use crate::dsp::eq::{Place, SLOPES};
+    // The longest value of every field: each caption must fit its cell at the one size,
+    // shortening its name rather than shrinking.
+    let worst = |shape: Shape, hz: f64, gain: f64| Band {
+        f: Filter {
+            shape,
+            hz,
+            gain,
+            q: 0.025,
+            slope: SLOPES[SLOPES.len() - 2],
+        },
+        place: Place::Stereo,
+        dynamic: true,
+        auto: false,
+        spectral: true,
+        threshold: -90.,
+        range: 30.,
+        attack: 100.,
+        release: 100.,
+        density: 100.,
+        ..Band::default()
+    };
+    for shape in Shape::ALL {
+        for width in [760., 1000.] {
+            let mut rig = Rig::new(Settings {
+                bands: vec![worst(shape, 12345., -30.), worst(shape, 120., 30.)],
+                scale: 200.,
+                output: -36.,
+                pan: -1.,
+                ..Settings::default()
+            });
+            rig.size = vec2(width, 600.);
+            // Select band 0 for the bar and hover band 1 for the box.
+            rig.editor.selection = vec![0];
+            rig.frame(0.016, vec![]);
+            let s = rig.eq.settings();
+            let a = super::super::Axes {
+                rect: Rect::from_min_size(pos2(6., 30.), vec2(width - 12., 540.)),
+                range: 12.,
+            };
+            rig.frame(0.016, vec![Event::PointerMoved(a.handle(&s.bands[1], s.scale))]);
+            let (_, out) = rig.frame_out(0.016, vec![]);
+            let bar = rig.editor.bar.expect("band bar");
+            let (shown, boxed) = rig.editor.band_box.expect("band box");
+            assert_eq!(shown, 1);
+            let bottom = Rect::from_min_max(pos2(0., 570.), pos2(width, 600.));
+            let mut sizes = vec![];
+            for area in [bar, boxed, bottom] {
+                let texts = texts_in(&out, area);
+                assert!(texts.len() >= 3, "{shape:?} {width}: {texts:?}");
+                for (text, size, drawn, cell) in texts {
+                    sizes.push((text.clone(), size));
+                    let room = cell.unwrap_or(area);
+                    assert!(
+                        drawn.width() <= room.width() - 1. && room.contains_rect(drawn.shrink2(vec2(0., 2.))),
+                        "{shape:?} {width}: {text:?} ({drawn:?}) overflows {room:?}"
+                    );
+                }
+            }
+            assert!(
+                sizes.iter().all(|(_, f)| *f == sizes[0].1 && *f >= 10.),
+                "{shape:?} {width}: {sizes:?}"
+            );
+        }
+    }
+}

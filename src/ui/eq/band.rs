@@ -2,7 +2,7 @@
 //! band box (the hovered band, edits only that band).
 use super::{
     Axes, Editor, band_color,
-    bars::{button, cross, hold},
+    bars::{BAR_FONT, button, cross, hold},
     interaction::scroll,
     menu::{Edit, List},
     numeric::{Entry, Field},
@@ -235,7 +235,7 @@ impl Editor {
                 pos2(r.right() - 8., r.top() + 38.),
                 Align2::RIGHT_CENTER,
                 format!("{now:+.1} dB now"),
-                mono(10.5),
+                mono(BAR_FONT),
                 now_color(now),
             );
         }
@@ -335,7 +335,7 @@ impl Editor {
                 pos2(r.left() + 170., r.top() + 30.5),
                 Align2::RIGHT_CENTER,
                 format!("{now:+.1} now"),
-                mono(10.5),
+                mono(BAR_FONT),
                 now_color(now),
             );
         }

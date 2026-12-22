@@ -1,4 +1,5 @@
 //! Numeric controls keep knob positions in the model and type in displayed units.
+use super::bars::{BAR_FONT, fits};
 use crate::{
     model::Theme,
     ui::style::{col, mono, theme},
@@ -165,6 +166,26 @@ impl Field {
         }
     }
 
+    /// What a field `width` points wide shows: its label when that fits at the bars' one text
+    /// size, else the label with its name shortened ("Thr -30.0 dB", "Rel 1000 ms").
+    pub(super) fn caption(self, v: f64, small: bool, width: f32) -> String {
+        let label = self.label(v, small);
+        if fits(&label, width, BAR_FONT) {
+            return label;
+        }
+        let (name, short) = match self {
+            Threshold => ("Thresh", "Thr"),
+            Range => ("Range", "Rng"),
+            Attack => ("Attack", "Att"),
+            Release => ("Release", "Rel"),
+            Density => ("Density", "Dens"),
+            Scale => ("Gain Scale", "Scale"),
+            Output => ("Output", "Out"),
+            _ => return label,
+        };
+        label.replacen(name, short, 1)
+    }
+
     /// The label without its name or a trailing " dB": what the text box opens with.
     fn bare(self, v: f64, small: bool) -> String {
         let label = self.label(v, small);
@@ -249,7 +270,7 @@ impl Entry {
                 r,
                 TextEdit::singleline(buf)
                     .id(id)
-                    .font(mono(10.5))
+                    .font(mono(BAR_FONT))
                     .frame(egui::Frame::NONE)
                     .text_color(col(t.text))
                     .margin(egui::Margin::ZERO)
@@ -276,7 +297,7 @@ impl Entry {
             p.rect_stroke(r, 1., Stroke::new(1., col(t.dim)), StrokeKind::Inside);
         }
         let level = matches!(field, Density | Scale).then(|| field.fraction(v) as f32);
-        caption(&p, &t, r, &field.label(v, small), level);
+        caption(&p, &t, r, &field.caption(v, small, r.width()), level);
         if response.double_clicked() {
             return Some(field.reset());
         }
@@ -309,7 +330,9 @@ fn caption(p: &egui::Painter, t: &Theme, r: Rect, label: &str, level: Option<f32
             p.rect_filled(bar, 0., col(t.cyan));
         }
     }
-    let size = 10.5f32.min((r.width() - 2.) / (label.chars().count() as f32 * 0.61));
+    let size = BAR_FONT
+        .min((r.width() - 2.) / (label.chars().count() as f32 * 0.61))
+        .max(10.);
     p.text(text.center(), Align2::CENTER_CENTER, label, mono(size), col(t.text));
 }
 

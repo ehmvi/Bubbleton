@@ -11,8 +11,22 @@ use std::hash::Hash;
 
 const HINT: &str = "Click: add a band. Drag: move. Right-click: more. Wheel: Q (Ctrl: gain, Alt: dynamic range).";
 
-fn label(ui: &Ui, r: Rect, text: &str, color: Color32, max: f32) {
-    let size = max.min((r.width() - 2.) / (text.chars().count() as f32 * 0.61));
+/// Text size of the band bar, the band box and the bottom bar: one size for all three. A
+/// caption too long for its cell at this size shows its short form instead (see
+/// `Field::caption`), as the top bar's captions do.
+pub(super) const BAR_FONT: f32 = 10.5;
+
+/// Whether `text` fits a cell `width` points wide at `font`.
+pub(super) fn fits(text: &str, width: f32, font: f32) -> bool {
+    caption_width(text.chars().count(), font) <= width
+}
+
+/// Draws a caption centred in its cell at `font`. Only a caption with no shorter form that
+/// still does not fit is made smaller, and never under 10 pt.
+fn label(ui: &Ui, r: Rect, text: &str, color: Color32, font: f32) {
+    let size = font
+        .min((r.width() - 2.) / (text.chars().count() as f32 * 0.61))
+        .max(TOP_FONT.0);
     ui.painter_at(r)
         .text(r.center(), Align2::CENTER_CENTER, text, mono(size), color);
 }
@@ -50,7 +64,7 @@ pub(super) fn button(
     text: &str,
     active: Option<Color32>,
 ) -> Response {
-    button_font(ui, id, r, text, active, 12.)
+    button_font(ui, id, r, text, active, BAR_FONT)
 }
 
 /// [`button`] with its caption at `font` points at most.
@@ -76,7 +90,7 @@ pub(super) fn hold(ui: &Ui, id: Id, r: Rect, text: &str) -> (bool, Response) {
     let held = response.is_pointer_button_down_on();
     let fill = col(if held { t.solo } else { t.off });
     ui.painter_at(r).rect_filled(r, 1., fill);
-    label(ui, r, text, if held { ink(&t, fill) } else { col(t.text) }, 10.5);
+    label(ui, r, text, if held { ink(&t, fill) } else { col(t.text) }, BAR_FONT);
     (held, response)
 }
 
@@ -365,12 +379,12 @@ impl Editor {
         // clipped mid-letter by the window edge.
         let text = self.status.as_ref().map_or(HINT, |(msg, _)| msg.as_str());
         let x = rect.left() + 614.;
-        let text = elide(ui, text, mono(10.5), rect.right() - 6. - x);
+        let text = elide(ui, text, mono(BAR_FONT), rect.right() - 6. - x);
         ui.painter_at(rect).text(
             pos2(x, rect.center().y),
             Align2::LEFT_CENTER,
             text,
-            mono(10.5),
+            mono(BAR_FONT),
             col(t.dim),
         );
     }
