@@ -647,6 +647,8 @@ impl App {
                     self.status.clear();
                 }
                 let (sr, block) = (b.info().sr, b.info().block);
+                #[cfg(target_os = "linux")]
+                self.core.programs.restart(b.client_name());
                 self.audio = Some(b);
                 for c in &self.chans {
                     device::for_each(&c.live, &mut |d| d.imp.prepare(sr, block));

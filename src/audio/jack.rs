@@ -996,6 +996,19 @@ impl Backend {
                 continue;
             }
             if !serials.is_empty() {
+                // Registering and then discarding an oversized group would
+                // keep waking us for another attempt on every graph change.
+                let main = if *is_input { &self.main_in } else { &self.main_out };
+                let used = main.ports.len()
+                    + self
+                        .extra
+                        .iter()
+                        .filter(|g| g.is_input == *is_input)
+                        .map(|g| g.ports.len())
+                        .sum::<usize>();
+                if used + serials.len() > MAX_CH {
+                    continue;
+                }
                 let key = (dev.clone(), *is_input, serials.clone());
                 let worker = self
                     .program_ports

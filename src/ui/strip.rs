@@ -1750,6 +1750,29 @@ mod tests {
     }
 
     #[test]
+    fn copied_devices_get_distinct_stable_ids() {
+        for action in [Action::Duplicate, Action::Paste] {
+            let mut a = App::blank(crate::model::Session::default());
+            a.core.programs.view.available = true;
+            Dir::Play.select(&mut a.chans[0].s);
+            a.chans[0].s.win = 12;
+            ops::exec(&mut a, Cmd::Select(0));
+            ops::exec(&mut a, Cmd::Action(Action::Copy, 0));
+            ops::exec(&mut a, Cmd::Action(action, 0));
+            assert_eq!(a.chans[1].s.win, 0);
+            a.finish_edits(false);
+            let id = a.chans[1].s.win;
+            assert!(Dir::Play.active(&a.chans[1].s));
+            assert_ne!(id, 0);
+            assert_ne!(id, 12);
+            a.undo_redo(false);
+            assert_eq!(a.chans[0].s.win, 12);
+            a.undo_redo(true);
+            assert_eq!(a.chans[1].s.win, id);
+        }
+    }
+
+    #[test]
     fn headless_program_popups() {
         for dir in [Dir::Play, Dir::Rec] {
             for (available, saved, streams) in [

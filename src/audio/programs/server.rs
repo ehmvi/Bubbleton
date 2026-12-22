@@ -57,6 +57,7 @@ pub struct Connection {
     devices: HashMap<(u64, Dir), Export>,
     lib: &'static Lib,
     tl: *mut c_void,
+    running: bool,
     ctx: *mut c_void,
     core: *mut c_void,
     shared: Box<Shared>,
@@ -214,6 +215,7 @@ unsafe extern "C" fn on_global_remove(data: *mut c_void, id: u32) {
                 let mut s = sh.snap.lock();
                 s.has_metadata = false;
                 s.meta.clear();
+                s.changes += 1;
             }
             (sh.lib.pw_proxy_destroy)(b.proxy);
         }
@@ -284,6 +286,7 @@ impl Connection {
                 devices: HashMap::new(),
                 lib,
                 tl,
+                running: false,
                 ctx: ptr::null_mut(),
                 core: ptr::null_mut(),
                 shared: Box::new(Shared {
@@ -318,6 +321,7 @@ impl Connection {
             {
                 return None;
             }
+            conn.running = true;
             Some(conn)
         }
     }
@@ -333,7 +337,9 @@ impl Drop for Connection {
     fn drop(&mut self) {
         unsafe {
             let lib = self.lib;
-            (lib.pw_thread_loop_stop)(self.tl);
+            if self.running {
+                (lib.pw_thread_loop_stop)(self.tl);
+            }
             for (_, d) in self.devices.drain() {
                 (lib.pw_proxy_destroy)(d.proxy);
                 (lib.pw_impl_node_destroy)(d.node);

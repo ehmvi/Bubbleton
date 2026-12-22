@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 enum Command {
+    Client(String, Latest),
     Devices(Vec<Device>),
     Toggle(Request),
 }
@@ -27,9 +28,13 @@ struct Request {
 }
 
 impl Request {
-    fn status(&self, ok: bool) -> String {
+    fn status(&self, ok: bool, devices: &[Device]) -> String {
         let (p, s) = (&self.name, &self.strip);
         if !ok {
+            let s = devices
+                .iter()
+                .find(|d| d.win == self.win && d.dir == self.dir)
+                .map_or(s, |d| &d.name);
             format!("Couldn't move {p}. Pick \"{s}\" in the program itself.")
         } else if self.back {
             format!("{p} uses the default device again.")
@@ -40,9 +45,9 @@ impl Request {
         }
     }
 
-    fn poll(&mut self, conn: &Connection, snap: &Snap) -> Option<String> {
+    fn poll(&mut self, conn: &Connection, snap: &Snap, devices: &[Device]) -> Option<String> {
         if self.clicked.elapsed() > Duration::from_secs(9) {
-            return Some(self.status(false));
+            return Some(self.status(false, devices));
         }
         let node = node_name(self.win, self.dir);
         let (id, serial) = graph::find_node(snap, &node)?;
@@ -50,7 +55,7 @@ impl Request {
             .into_iter()
             .find(|p| p.key == self.key)?;
         if self.sent.is_some() && graph::is_on(&p, (id, &serial)) != self.back {
-            return Some(self.status(true));
+            return Some(self.status(true, devices));
         }
         if self.sent.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
             for stream in p.streams {
@@ -65,7 +70,6 @@ impl Request {
 type Latest = Arc<Mutex<Option<View>>>;
 
 pub(super) struct Worker {
-    client: String,
     tx: Sender<Command>,
     view: Latest,
     status: Receiver<String>,
@@ -81,18 +85,20 @@ impl Worker {
         let jack = client.to_owned();
         std::thread::Builder::new()
             .name("bubbleton-programs".into())
-            .spawn(move || run(&jack, rx, latest, report))
+            .spawn(move || run(jack, rx, latest, report))
             .ok()?;
         Some(Self {
-            client: client.to_owned(),
             tx,
             view,
             status,
             devices: vec![],
         })
     }
-    pub fn matches(&self, client: &str) -> bool {
-        self.client == client
+    pub fn restart(&mut self, client: &str) {
+        // A snapshot in flight for the previous JACK client cannot supply
+        // serials for this one, even when both clients have the same name.
+        self.view = Latest::default();
+        let _ = self.tx.send(Command::Client(client.into(), self.view.clone()));
     }
     pub fn update(&mut self, devices: Vec<Device>, view: &mut View, status: &mut String) -> bool {
         if self.devices != devices {
@@ -123,7 +129,7 @@ impl Worker {
     }
 }
 
-fn run(jack: &str, rx: Receiver<Command>, latest: Latest, report: Sender<String>) {
+fn run(mut jack: String, rx: Receiver<Command>, mut latest: Latest, report: Sender<String>) {
     let mut devices = vec![];
     let mut pending = HashMap::new();
     let mut next = Instant::now();
@@ -137,6 +143,11 @@ fn run(jack: &str, rx: Receiver<Command>, latest: Latest, report: Sender<String>
             Ok(cmd) => {
                 for c in std::iter::once(cmd).chain(rx.try_iter()) {
                     match c {
+                        Command::Client(name, slot) => {
+                            jack = name;
+                            latest = slot;
+                            changed = true;
+                        }
                         Command::Devices(d) => {
                             devices = d;
                             changed = true;
@@ -166,7 +177,7 @@ fn run(jack: &str, rx: Receiver<Command>, latest: Latest, report: Sender<String>
             pending.clear();
             continue;
         }
-        if !graph::available(&snap, jack, std::process::id()) {
+        if !graph::available(&snap, &jack, std::process::id()) {
             if changed {
                 if !snap.has_metadata {
                     conn.set_devices(&[]);
@@ -200,7 +211,7 @@ fn run(jack: &str, rx: Receiver<Command>, latest: Latest, report: Sender<String>
             *latest.lock() = Some(view(&snap, &active, blocked));
         }
         pending.retain(|_, r| {
-            if let Some(msg) = r.poll(conn, &snap) {
+            if let Some(msg) = r.poll(conn, &snap, &devices) {
                 let _ = report.send(msg);
                 return false;
             }
@@ -261,14 +272,21 @@ mod tests {
             clicked: Instant::now(),
             sent: None,
         };
-        assert_eq!(r.status(true), r#"Player plays into "Music"."#);
+        assert_eq!(r.status(true, &[]), r#"Player plays into "Music"."#);
         r.dir = Dir::Rec;
-        assert_eq!(r.status(true), r#"Player records "Music"."#);
+        assert_eq!(r.status(true, &[]), r#"Player records "Music"."#);
         r.back = true;
-        assert_eq!(r.status(true), "Player uses the default device again.");
+        assert_eq!(r.status(true, &[]), "Player uses the default device again.");
         assert_eq!(
-            r.status(false),
-            r#"Couldn't move Player. Pick "Music" in the program itself."#
+            r.status(
+                false,
+                &[Device {
+                    win: 1,
+                    dir: Dir::Rec,
+                    name: "Music 2".into()
+                }]
+            ),
+            r#"Couldn't move Player. Pick "Music 2" in the program itself."#
         );
     }
 }

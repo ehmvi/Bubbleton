@@ -178,10 +178,18 @@ pub struct Programs {
 }
 
 impl Programs {
+    #[cfg(target_os = "linux")]
+    pub fn restart(&mut self, client: &str) {
+        self.view.ports.clear();
+        if let Some(worker) = &mut self.worker {
+            worker.restart(client);
+        }
+    }
+
     /// Returns true when the JACK backend needs to reconcile its port groups.
     #[cfg(target_os = "linux")]
     pub fn update(&mut self, client: &str, devices: Vec<Device>, status: &mut String) -> bool {
-        if self.worker.as_ref().is_none_or(|w| !w.matches(client)) {
+        if self.worker.is_none() {
             self.view = View::default();
             self.worker = worker::Worker::spawn(client);
         }
