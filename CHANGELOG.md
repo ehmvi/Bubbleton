@@ -121,6 +121,8 @@ What changed in each version of Bubbleton. The format follows
 - Escape in an RL-EQ text box only cancels the typing; the selected bands stay selected.
 - The RL-EQ window's hint and status messages end with "…" when the window is too narrow,
   instead of being cut off mid-word at the edge.
+- The RL-EQ top bar keeps its captions at 10 pt or more in one size at any window width,
+  shortening them ("Zero Lat.", "Spec. HQ") instead of shrinking the text.
 
 - Send letters now sit beside the knobs in the expanded mixer so the arcs stay clear of the labels.
 - A NaN or infinite sample from a plugin no longer becomes full-scale DC in the Limiter, and

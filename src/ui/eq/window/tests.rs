@@ -564,3 +564,42 @@ fn status_and_hint_are_cut_to_the_window_never_clipped() {
         }
     }
 }
+
+/// Font sizes of the texts drawn in the top bar, but the "RL-EQ" title.
+fn top_bar_fonts(out: &egui::FullOutput) -> Vec<(String, f32)> {
+    out.shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.pos.y < 30. && t.galley.job.text != "RL-EQ" => Some((
+                t.galley.job.text.clone(),
+                t.galley.job.sections.first().map_or(0., |s| s.format.font_id.size),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn top_bar_text_is_never_under_ten_points() {
+    for mode in [
+        crate::dsp::eq::Mode::ZeroLatency,
+        crate::dsp::eq::Mode::NaturalPhase,
+        crate::dsp::eq::Mode::LinearPhase,
+    ] {
+        for width in [760., 1000.] {
+            let mut rig = Rig::new(Settings {
+                mode,
+                resolution: 3,
+                ..Settings::default()
+            });
+            rig.size = vec2(width, 600.);
+            let (_, out) = rig.frame_out(0.016, vec![]);
+            let fonts = top_bar_fonts(&out);
+            assert!(fonts.len() >= 10, "{fonts:?}");
+            assert!(fonts.iter().all(|(_, f)| *f >= 10.), "{mode:?} at {width}: {fonts:?}");
+            // The buttons share one size; only the readout (the last text) may differ.
+            let buttons = &fonts[..fonts.len() - 1];
+            assert!(buttons.iter().all(|(_, f)| *f == buttons[0].1), "{fonts:?}");
+        }
+    }
+}
