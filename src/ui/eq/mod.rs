@@ -11,6 +11,7 @@ mod window;
 pub(super) use window::{Editor, windows};
 
 pub(super) use tile::tile;
+pub(super) use undo::MERGE as UNDO_MERGE;
 
 use super::style::{col, is_light};
 use crate::{dsp::eq::Band, model::Theme};

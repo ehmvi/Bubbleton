@@ -5,7 +5,7 @@ use crate::dsp::eq::Settings;
 /// Oldest steps are dropped beyond this many.
 pub(super) const DEPTH: usize = 200;
 /// Changes closer together than this, in seconds, form one step (a drag, a wheel turn).
-pub(super) const MERGE: f64 = 0.6;
+pub(in crate::ui) const MERGE: f64 = 0.6;
 
 #[derive(Default)]
 pub(super) struct History {

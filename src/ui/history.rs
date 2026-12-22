@@ -8,6 +8,11 @@ use std::time::{Duration, Instant};
 
 const DEPTH: usize = 100;
 
+/// A wheel turn needs no held button, so its frames are merged by time: one entry once the wheel
+/// has been still this long. The RL-EQ window's own history uses the same time, so one turn on
+/// a band is one step in both.
+pub(super) const WHEEL_QUIET: Duration = Duration::from_millis((super::eq::UNDO_MERGE * 1000.) as u64);
+
 #[derive(Default)]
 pub(super) struct History {
     current: Option<Snapshot>,
@@ -16,6 +21,8 @@ pub(super) struct History {
     next_id: u64,
     pub(super) pending: bool,
     pub(super) midi_change: Option<Instant>,
+    /// The last frame in which a mouse wheel turned, in any window.
+    pub(super) wheel_change: Option<Instant>,
 }
 
 struct Entry {
@@ -134,7 +141,13 @@ impl App {
     pub(super) fn finish_edits(&mut self, busy: bool) {
         let h = &mut self.core.history;
         h.pending |= self.dirty;
-        if h.pending && !busy && !self.loading && h.midi_change.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+        let quiet = |change: Option<Instant>, period| change.is_none_or(|t| t.elapsed() >= period);
+        if h.pending
+            && !busy
+            && !self.loading
+            && quiet(h.midi_change, Duration::from_secs(1))
+            && quiet(h.wheel_change, WHEEL_QUIET)
+        {
             self.checkpoint();
         }
     }
@@ -330,6 +343,38 @@ mod tests {
         }
         assert_eq!(app.core.history.undo.len(), DEPTH);
         assert_eq!(app.core.history.undo[0].strips[0].name, "9");
+    }
+
+    /// One wheel turn on an RL-EQ band changes the device every frame without a held button:
+    /// the whole turn is one entry once the wheel has been still for the EQ's merge time.
+    #[test]
+    fn a_wheel_burst_is_one_entry() {
+        let mut app = App::blank(Session::default());
+        let desc = PluginDesc::builtin(model::BUILTIN_EQ, "RL-EQ");
+        app.chans[0].live = device::load_chain(std::slice::from_ref(&desc), 48000.0, 128, &mut Vec::new());
+        app.chans[0].s.plugins = vec![desc];
+        let Live::Dev(dev) = &app.chans[0].live[0] else {
+            unreachable!()
+        };
+        let dev = dev.clone();
+        let eq = dev.imp.as_any().downcast_ref::<crate::builtin::eq::Eq>().unwrap();
+        let before = eq.settings();
+        app.begin_edits();
+        for i in 1..=10 {
+            let mut s = eq.settings();
+            s.output = -(i as f64);
+            eq.set_settings(s);
+            app.core.history.wheel_change = Some(Instant::now());
+            app.touch();
+            app.finish_edits(false);
+        }
+        assert!(app.core.history.undo.is_empty(), "the turn is still going");
+        app.core.history.wheel_change = Some(Instant::now() - WHEEL_QUIET);
+        app.finish_edits(false);
+        assert_eq!(app.core.history.undo.len(), 1);
+        app.undo_redo(false);
+        assert_eq!(eq.settings(), before);
+        assert_eq!(WHEEL_QUIET, Duration::from_secs_f64(crate::ui::eq::UNDO_MERGE));
     }
 
     /// Reading a built-in's state twice gives the same blob, so an idle mixer never records an

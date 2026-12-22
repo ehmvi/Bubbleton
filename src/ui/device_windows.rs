@@ -10,11 +10,28 @@ thread_local! {
     /// input, which the main window's pointer state does not show, and a knob drag there
     /// must still give one undo entry.
     static POINTER_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A mouse wheel turned in an editor window, for the same reason: a wheel turn holds no
+    /// button, and its frames must still merge into one undo entry.
+    static WHEEL_TURNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether a pointer button was held or released in an editor window since the last call.
 pub(super) fn take_pointer_busy() -> bool {
     POINTER_BUSY.take()
+}
+
+/// Whether a mouse wheel turned in an editor window since the last call.
+pub(super) fn take_wheel_turned() -> bool {
+    WHEEL_TURNED.take()
+}
+
+/// Whether this frame of a window has a mouse wheel event.
+pub(super) fn wheel_in(ui: &Ui) -> bool {
+    ui.input(|i| {
+        i.events
+            .iter()
+            .any(|e| matches!(e, eframe::egui::Event::MouseWheel { .. }))
+    })
 }
 
 /// Per-instance UI state, independent of the current strip or visible rack chain.
@@ -70,6 +87,9 @@ impl<T: Default> Windows<T> {
                 }
                 if ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
                     POINTER_BUSY.set(true);
+                }
+                if wheel_in(ui) {
+                    WHEEL_TURNED.set(true);
                 }
                 changed |= draw(ui, &dev, state);
                 true
@@ -166,6 +186,46 @@ mod tests {
         }
         assert_eq!(busy, [true, true, true, false]);
         assert!(!take_pointer_busy());
+    }
+
+    /// A wheel event in an editor window is reported once, like a held button.
+    #[test]
+    fn editor_wheel_turns_reach_the_checkpoint() {
+        let desc = PluginDesc::builtin(crate::model::BUILTIN_EQ, "RL-EQ");
+        let dev = device::load(&desc, 48000.0, 128).unwrap();
+        let mut app = App::blank(Session::default());
+        app.chans[0].live = vec![Live::Dev(dev.clone())];
+        let ctx = Context::default();
+        let mut windows = Windows::<()>::default();
+        windows.open(&ctx, &dev);
+        let wheel = eframe::egui::Event::MouseWheel {
+            unit: eframe::egui::MouseWheelUnit::Line,
+            delta: eframe::egui::vec2(0., 1.),
+            phase: eframe::egui::TouchPhase::Move,
+            source: eframe::egui::MouseWheelSource::Wheel,
+            modifiers: Default::default(),
+        };
+        let _ = take_wheel_turned();
+        let mut turned = Vec::new();
+        for events in [vec![wheel], vec![]] {
+            let input = eframe::egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |_| {
+                windows.show(
+                    &ctx,
+                    &app.chans,
+                    "RL-EQ".into(),
+                    ViewportBuilder::default(),
+                    |_, _, _| false,
+                );
+            })
+            .textures_delta
+            .clear();
+            turned.push(take_wheel_turned());
+        }
+        assert_eq!(turned, [true, false]);
     }
 
     #[test]

@@ -151,6 +151,11 @@ pub fn frame(app: &mut App, ui: &mut egui::Ui) {
     // window or in an editor window, nor in the frame of its release.
     let main = ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
     let editors = super::device_windows::take_pointer_busy();
+    if super::device_windows::take_wheel_turned() | super::device_windows::wheel_in(ui) {
+        app.core.history.wheel_change = Some(std::time::Instant::now());
+        // Commit the burst once it is over even when nothing else redraws.
+        ui.ctx().request_repaint_after(super::history::WHEEL_QUIET);
+    }
     app.finish_edits(main || editors);
     super::style::draw_scanlines(ui.ctx());
 }
