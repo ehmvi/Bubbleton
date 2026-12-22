@@ -12,6 +12,13 @@ use std::hash::{BuildHasher, RandomState};
 /// the strip's own device, as stored in sessions
 pub const OWN_DEVICE: &str = "Windows";
 
+/// An unsupported session route. Keep its saved value, never resolve it as hardware.
+pub(crate) const LEGACY_DEVICE: &str = "ASIO programs";
+
+pub(crate) fn reserved(name: &str) -> bool {
+    matches!(name, OWN_DEVICE | LEGACY_DEVICE)
+}
+
 /// Direction from the program's point of view.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Dir {
@@ -117,6 +124,16 @@ pub fn device_names<'a>(strips: impl IntoIterator<Item = &'a Strip>, preview: Op
 mod tests {
     use super::*;
     #[test]
+    fn legacy_route_stays_unavailable() {
+        let mut s = Strip::new(Kind::Track, "Music", 0, 0);
+        s.in_dev = LEGACY_DEVICE.into();
+        assert_eq!(View::default().collapsed(&s, Dir::Play), "Missing device");
+        assert!(reserved(&s.in_dev));
+        assert!(device_names([&s], None).is_empty());
+        assert_eq!(s.in_dev, LEGACY_DEVICE);
+    }
+
+    #[test]
     fn stable_unique_ids_and_names_across_directions() {
         let mut a = Strip::new(Kind::Track, " Drums ", 0, 0);
         a.in_dev = OWN_DEVICE.into();
@@ -221,6 +238,9 @@ impl View {
             Dir::Play => &s.in_dev,
             Dir::Rec => &s.out_dev,
         };
+        if dev == LEGACY_DEVICE {
+            return "Missing device".into();
+        }
         if dev != OWN_DEVICE {
             return dev.clone();
         }

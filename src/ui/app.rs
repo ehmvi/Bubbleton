@@ -274,7 +274,9 @@ fn strip_cfg(c: &Channel, audio: Option<&Backend>) -> StripCfg {
     let s = &c.s;
     let ports = |dev: &str, input: bool| {
         audio.map_or(Ports::default(), |b| {
-            if dev == OWN_DEVICE {
+            if dev == programs::LEGACY_DEVICE {
+                Ports::default()
+            } else if dev == OWN_DEVICE {
                 b.ports(
                     &programs::node_name(s.win, if input { Dir::Play } else { Dir::Rec }),
                     input,
@@ -322,7 +324,7 @@ fn wanted_extra(strips: &[&Strip], main_in: &str, main_out: &str) -> Vec<(String
         if audio_track
             && s.input != Input::None
             && !s.in_dev.is_empty()
-            && s.in_dev != OWN_DEVICE
+            && !programs::reserved(&s.in_dev)
             && s.in_dev != main_in
         {
             let k = (s.in_dev.clone(), true);
@@ -330,7 +332,11 @@ fn wanted_extra(strips: &[&Strip], main_in: &str, main_out: &str) -> Vec<(String
                 v.push(k);
             }
         }
-        if matches!(s.out, Out::Ext(_)) && !s.out_dev.is_empty() && s.out_dev != OWN_DEVICE && s.out_dev != main_out {
+        if matches!(s.out, Out::Ext(_))
+            && !s.out_dev.is_empty()
+            && !programs::reserved(&s.out_dev)
+            && s.out_dev != main_out
+        {
             let k = (s.out_dev.clone(), false);
             if !v.contains(&k) {
                 v.push(k);
@@ -450,10 +456,14 @@ impl App {
     /// Sources for a routing popup, excluding this mixer's own devices.
     pub fn strip_sources(&self, input: bool) -> Vec<crate::audio::Dev> {
         #[cfg(target_os = "linux")]
-        if let Some(b) = &self.audio {
-            return b.strip_sources(input, self.programs());
-        }
-        crate::audio::all_sources(input)
+        let mut sources = self.audio.as_ref().map_or_else(
+            || crate::audio::all_sources(input),
+            |b| b.strip_sources(input, self.programs()),
+        );
+        #[cfg(not(target_os = "linux"))]
+        let mut sources = crate::audio::all_sources(input);
+        sources.retain(|d| !programs::reserved(&d.name));
+        sources
     }
 
     /// Creation defaults apply only to fresh strips, never to a paste or restore.

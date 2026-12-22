@@ -1775,12 +1775,14 @@ mod tests {
     #[test]
     fn headless_program_popups() {
         for dir in [Dir::Play, Dir::Rec] {
-            for (available, saved, streams) in [
-                (false, false, false),
-                (false, true, false),
-                (true, false, false),
-                (true, true, true),
-                (true, false, true),
+            for (available, saved, streams, paused) in [
+                (false, false, false, false),
+                (false, true, false, false),
+                (true, false, false, false),
+                (true, true, false, false),
+                (true, true, true, false),
+                (true, false, true, false),
+                (true, true, false, true),
             ] {
                 let mut a = App::blank(crate::model::Session::default());
                 if saved {
@@ -1789,6 +1791,9 @@ mod tests {
                 }
                 let view = &mut a.core.programs.view;
                 view.available = available;
+                if paused {
+                    view.blocked.push(dir);
+                }
                 if streams {
                     view.rows = vec![
                         program_row(Dir::Play, "Player", vec![5]),
@@ -1859,7 +1864,7 @@ mod tests {
                 };
                 let has = |s: &str| texts.iter().any(|t| t == s);
                 assert!(has("DEVICES") && has("Hardware"), "{texts:?}");
-                assert_eq!(has(device), available, "{texts:?}");
+                assert_eq!(has(device), available && !paused, "{texts:?}");
                 assert_eq!(has(title), streams);
                 assert_eq!(has(program), streams);
                 assert!(!has(other) && !has(OWN_DEVICE));
