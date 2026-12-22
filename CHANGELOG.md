@@ -191,6 +191,8 @@ What changed in each version of Bubbleton. The format follows
   menu and in the RL-EQ top bar.
 - Menu shortcuts are right-aligned the same way in every menu (File, Create, Edit, Options and
   a strip's right-click menu) instead of being padded with spaces.
+- Selected rows in the plugin browser pick their text colour from the theme so it reads at
+  4.5:1 or more on the selection fill; orange built-in and rack names no longer vanish on it.
 
 ## [0.1.0] - 2026-12-19
 

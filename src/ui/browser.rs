@@ -1,8 +1,8 @@
 //! Plugin browser window. Specs: `clap-scan-browser` 2.13 and `select-edits` 2.3.
-use super::style::{col, theme};
+use super::style::{col, readable_on, theme};
 use super::{App, BrowserTarget, Cmd, DevLoc};
 use crate::builtin;
-use crate::model::{Entry, PluginDesc, RACK_NAME, Session};
+use crate::model::{Entry, PluginDesc, RACK_NAME, Session, Theme};
 use eframe::egui;
 use std::path::PathBuf;
 
@@ -389,8 +389,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 |ui, range| {
                     for index in range {
                         let row = &st.cached_rows[index];
-                        let color = col(if row.orange { t.orange } else { t.text });
                         let selected = row.key.as_ref().is_some_and(|key| st.selected.contains(key));
+                        let color = row_color(&t, row.orange, selected.then(|| ui.visuals().selection.bg_fill));
                         let label = egui::RichText::new(&row.text).color(color);
                         let mut r = if row.key.is_some() {
                             ui.add(egui::Button::selectable(selected, label).sense(egui::Sense::click_and_drag()))
@@ -431,6 +431,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if !open {
         close(app);
     }
+}
+
+/// A row's text colour: orange for built-ins and racks, else the theme's text. On the
+/// selection fill it is whatever of the theme reads there at 4.5:1, row by row.
+fn row_color(t: &Theme, orange: bool, selection: Option<egui::Color32>) -> egui::Color32 {
+    let preferred = if orange { t.orange } else { t.text };
+    selection.map_or(col(preferred), |fill| readable_on(t, preferred, fill))
 }
 
 #[cfg(test)]
@@ -1026,6 +1033,25 @@ mod tests {
             egui::Shape::Text(t) => v.push((t.galley.text().to_string(), t.visual_bounding_rect())),
             egui::Shape::Vec(list) => list.iter().for_each(|s| collect(s, v)),
             _ => {}
+        }
+    }
+
+    #[test]
+    fn selected_rows_read_at_4_5_to_1_in_every_built_in_theme() {
+        use crate::ui::style::{PRESETS, contrast, visuals};
+        for (name, t) in PRESETS {
+            // The fill egui draws under a selected row in this theme.
+            let fill = visuals(&t).selection.bg_fill;
+            for orange in [true, false] {
+                let text = row_color(&t, orange, Some(fill));
+                let ratio = contrast(text, fill);
+                assert!(
+                    ratio >= 4.5,
+                    "{name}, orange {orange}: {text:?} on {fill:?} is {ratio:.2}:1"
+                );
+            }
+            // Unselected rows keep their colours.
+            assert_eq!(row_color(&t, true, None), col(t.orange));
         }
     }
 }
