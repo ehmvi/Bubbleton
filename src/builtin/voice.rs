@@ -119,6 +119,11 @@ impl VoiceCleaner {
 }
 
 impl Processor for VoiceCleaner {
+    /// A strip that is learning its room must not park: the capture needs every block.
+    fn is_busy(&self) -> bool {
+        self.learning.load(Ordering::Acquire)
+    }
+
     fn prepare(&self, sr: f64, _: usize) {
         let sr = if sr.is_finite() && (1.0..=1_000_000.).contains(&sr) {
             sr
