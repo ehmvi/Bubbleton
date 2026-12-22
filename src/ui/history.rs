@@ -83,6 +83,7 @@ impl Entry {
 
 impl Snapshot {
     fn take(app: &mut App) -> Self {
+        app.identify_strip_devices();
         app.identify_devices();
         let mut pool = HashMap::new();
         for ch in &mut app.chans {

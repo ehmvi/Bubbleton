@@ -3,7 +3,6 @@
 use super::style::{col, col_a, mono, theme};
 use super::widgets::{self, BoxOut, TEXT_PT};
 use super::{Action, App, Cmd, ops};
-use crate::audio;
 use crate::dsp::gain::{FADER_UNITY, fader_db, fader_pos};
 use crate::model::{DB_OFF, Input, Kind, Out, PALETTE, Strip, Target};
 use eframe::egui;
@@ -411,7 +410,7 @@ fn dev_channels(app: &App, dev: &str, is_input: bool) -> usize {
         });
         return main_channels(running, is_input);
     }
-    audio::all_sources(is_input)
+    app.strip_sources(is_input)
         .into_iter()
         .find(|d| d.name == dev)
         .map_or(0, |d| d.channels)
@@ -952,7 +951,7 @@ fn draw_routing(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, edit: bool)
                 }
                 ui.separator();
                 heading(ui, "DEVICES");
-                for d in audio::all_sources(true) {
+                for d in app.strip_sources(true) {
                     if item(ui, d.name == in_dev, &d.name) {
                         route = Some(Route::In(keep, d.name.clone()));
                     }
@@ -1004,7 +1003,7 @@ fn draw_routing(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, edit: bool)
             }
             ui.separator();
             heading(ui, "DEVICES");
-            for d in audio::all_sources(false) {
+            for d in app.strip_sources(false) {
                 if item(ui, d.name == out_dev, &d.name) {
                     route = Some(Route::Out(ext, d.name.clone()));
                 }

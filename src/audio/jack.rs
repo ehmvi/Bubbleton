@@ -447,12 +447,132 @@ fn spawn_reconnector(
 
 /// Ports of one device in one direction, with the connections that feed them.
 struct Group {
+    serials: Vec<u32>,
     dev: String,
     is_input: bool,
     off: usize,
     ports: Vec<Port<Unowned>>,
     /// (source, destination) full port names.
     links: Vec<(String, String)>,
+}
+
+type Extra = (String, bool, Vec<u32>);
+
+fn register_group(
+    client: &Client,
+    id: u32,
+    dev: &str,
+    is_input: bool,
+    theirs: Vec<String>,
+    serials: Vec<u32>,
+) -> Option<Group> {
+    let mut ports = Vec::new();
+    let mut links = Vec::new();
+    for (k, their) in theirs.iter().enumerate() {
+        let short = format!("x{id}_{}_{}", if is_input { "in" } else { "out" }, k + 1);
+        let reg = if is_input {
+            client
+                .register_port(&short, AudioIn::default())
+                .map(|p| p.clone_unowned())
+        } else {
+            client
+                .register_port(&short, AudioOut::default())
+                .map(|p| p.clone_unowned())
+        };
+        let Ok(p) = reg else { break };
+        let mine = port_name(&p);
+        let link = if is_input {
+            (their.clone(), mine)
+        } else {
+            (mine, their.clone())
+        };
+        if client.connect_ports_by_name(&link.0, &link.1).is_err() && !serials.is_empty() {
+            let _ = client.unregister_port(p);
+            break;
+        }
+        links.push(link);
+        ports.push(p);
+    }
+    if !serials.is_empty() && ports.len() != serials.len() {
+        for p in ports {
+            let _ = client.unregister_port(p);
+        }
+        return None;
+    }
+    if ports.is_empty() {
+        return None;
+    }
+    Some(Group {
+        serials,
+        dev: dev.to_string(),
+        is_input,
+        off: 0,
+        ports,
+        links,
+    })
+}
+
+enum PortJob {
+    Open(u32, Extra),
+    Release(Group),
+}
+
+/// JACK registration and links can wait for the server. Keep that work off
+/// the frame thread and only hand back fully resolved stereo groups.
+struct ProgramPorts {
+    tx: crossbeam_channel::Sender<PortJob>,
+    rx: crossbeam_channel::Receiver<(Extra, Option<Group>)>,
+    pending: Vec<Extra>,
+}
+
+impl ProgramPorts {
+    fn start(live: &Arc<Live>, st: Arc<Status>) -> Self {
+        let live = Arc::downgrade(live);
+        let (tx, jobs) = crossbeam_channel::unbounded();
+        let (result, rx) = crossbeam_channel::unbounded();
+        let _ = std::thread::Builder::new()
+            .name("bubbleton-jack-devices".into())
+            .spawn(move || {
+                for job in jobs {
+                    let Some(l) = live.upgrade() else { break };
+                    if st.stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let c = l.ac.as_client();
+                    match job {
+                        PortJob::Release(g) => {
+                            for port in g.ports {
+                                let _ = c.unregister_port(port);
+                            }
+                        }
+                        PortJob::Open(id, key) => {
+                            let names: Option<Vec<_>> = key.2.iter().map(|&s| foreign_port(c, s, key.1)).collect();
+                            let group =
+                                names.and_then(|theirs| register_group(c, id, &key.0, key.1, theirs, key.2.clone()));
+                            let ready = group.is_some();
+                            if result.send((key, group)).is_err() {
+                                break;
+                            }
+                            // Missing ports retry on the next registration notification.
+                            if ready {
+                                st.changed.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                }
+            });
+        Self {
+            tx,
+            rx,
+            pending: vec![],
+        }
+    }
+}
+
+fn foreign_port(c: &Client, serial: u32, input: bool) -> Option<String> {
+    let p = c.port_by_id(serial)?;
+    let name = p.name().ok()?;
+    (is_foreign(c.name(), &name) && p.flags().ok()?.contains(dir_flag(input))).then_some(name)
 }
 
 pub struct Backend {
@@ -463,6 +583,7 @@ pub struct Backend {
     main_in: Group,
     main_out: Group,
     extra: Vec<Group>,
+    program_ports: Option<ProgramPorts>,
     next_id: u32,
     /// Removed groups whose ports wait for the callback to stop using them, with the
     /// generation from which they are unused.
@@ -579,6 +700,7 @@ impl Backend {
         let live = Arc::new(Live { ac });
 
         let main_in = Group {
+            serials: vec![],
             dev: cfg.wasapi_in.clone(),
             is_input: true,
             off: 0,
@@ -590,6 +712,7 @@ impl Backend {
             ports: ins,
         };
         let main_out = Group {
+            serials: vec![],
             dev: out_dev.clone(),
             is_input: false,
             off: 0,
@@ -646,6 +769,7 @@ impl Backend {
             main_in,
             main_out,
             extra: Vec::new(),
+            program_ports: None,
             next_id: 1,
             graveyard: Vec::new(),
             generation: 0,
@@ -662,8 +786,31 @@ impl Backend {
         &self.info
     }
 
+    /// Match this exact client against PipeWire before using port serials.
+    pub(crate) fn client_name(&self) -> &str {
+        self.client().name()
+    }
+
     fn client(&self) -> &Client {
         self.live.ac.as_client()
+    }
+
+    /// Both directions of our devices are omitted, including their monitors.
+    pub(crate) fn strip_sources(&self, input: bool, view: &super::programs::View) -> Vec<Dev> {
+        let c = self.client();
+        let mut exclude = vec![CLIENT_NAME.to_owned(), c.name().to_owned()];
+        for ((_, dir), serials) in &view.ports {
+            if let Some(name) = serials
+                .iter()
+                .find_map(|s| foreign_port(c, *s, *dir == super::programs::Dir::Play))
+            {
+                exclude.push(client_of(&name).to_owned());
+            }
+        }
+        dev_list(
+            &audio_ports(c, dir_flag(input)),
+            &exclude.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
     }
 
     /// Hands the reconnect thread the full list of connections we want.
@@ -671,7 +818,11 @@ impl Backend {
         let ours = port_name(&self.midi_port);
         let mut v: Vec<(String, String)> = Vec::new();
         for g in [&self.main_in, &self.main_out].into_iter().chain(&self.extra) {
-            v.extend(g.links.iter().cloned());
+            // The serial worker owns these links. Retrying them by an old
+            // description could connect a different device after a rename.
+            if g.serials.is_empty() {
+                v.extend(g.links.iter().cloned());
+            }
         }
         v.extend(self.midi_names.iter().map(|n| (n.clone(), ours.clone())));
         *self.links.lock() = v;
@@ -680,7 +831,7 @@ impl Backend {
     /// Builds the port set for the current groups and hands it to the callback; waits briefly
     /// until the callback uses it, then frees what the callback handed back and unregisters the
     /// ports of removed groups that are no longer in use.
-    fn publish_ports(&mut self) {
+    fn publish_ports(&mut self, wait: bool) {
         self.generation += 1;
         let mut ins: Vec<Option<Port<Unowned>>> = self.main_in.ports.iter().map(|p| Some(p.clone_unowned())).collect();
         let mut outs: Vec<Option<Port<Unowned>>> =
@@ -708,7 +859,8 @@ impl Backend {
         };
         drop(stale);
         let t0 = Instant::now();
-        while self.st.active_gen.load(Ordering::Acquire) < self.generation
+        while wait
+            && self.st.active_gen.load(Ordering::Acquire) < self.generation
             && t0.elapsed() < Duration::from_millis(250)
             && !self.st.restart.load(Ordering::Relaxed)
         {
@@ -727,6 +879,12 @@ impl Backend {
             .partition(|(g, _)| *g <= active);
         self.graveyard = wait;
         for (_, g) in done {
+            if !g.serials.is_empty()
+                && let Some(worker) = &self.program_ports
+            {
+                let _ = worker.tx.send(PortJob::Release(g));
+                continue;
+            }
             for p in g.ports {
                 let _ = self.client().unregister_port(p);
             }
@@ -745,6 +903,15 @@ impl Backend {
         if theirs.is_empty() {
             return None;
         }
+        let off = self.group_offset(is_input, theirs.len())?;
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut g = register_group(self.client(), id, dev, is_input, theirs, vec![])?;
+        g.off = off;
+        Some(g)
+    }
+
+    fn group_offset(&mut self, is_input: bool, n_ports: usize) -> Option<usize> {
         let main_n = if is_input {
             self.main_in.ports.len()
         } else {
@@ -756,7 +923,7 @@ impl Backend {
             .filter(|g| g.is_input == is_input)
             .map(|g| (g.off, g.ports.len()))
             .collect();
-        let off = match next_off(main_n, &kept, theirs.len()) {
+        let off = match next_off(main_n, &kept, n_ports) {
             Some(o) => o,
             None => {
                 // Out of room: close the holes. Strips of moved groups play from/to the wrong
@@ -772,51 +939,22 @@ impl Backend {
                     .filter(|g| g.is_input == is_input)
                     .map(|g| (g.off, g.ports.len()))
                     .collect();
-                next_off(main_n, &kept, theirs.len())?
+                next_off(main_n, &kept, n_ports)?
             }
         };
-        let id = self.next_id;
-        self.next_id += 1;
-        let mut ports = Vec::new();
-        let mut links = Vec::new();
-        for (k, their) in theirs.iter().enumerate() {
-            let short = format!("x{id}_{}_{}", if is_input { "in" } else { "out" }, k + 1);
-            let reg = if is_input {
-                self.client()
-                    .register_port(&short, AudioIn::default())
-                    .map(|p| p.clone_unowned())
-            } else {
-                self.client()
-                    .register_port(&short, AudioOut::default())
-                    .map(|p| p.clone_unowned())
-            };
-            let Ok(p) = reg else { break };
-            let mine = port_name(&p);
-            let link = if is_input {
-                (their.clone(), mine)
-            } else {
-                (mine, their.clone())
-            };
-            let _ = self.client().connect_ports_by_name(&link.0, &link.1);
-            links.push(link);
-            ports.push(p);
-        }
-        if ports.is_empty() {
-            return None;
-        }
-        Some(Group {
-            dev: dev.to_string(),
-            is_input,
-            off,
-            ports,
-            links,
-        })
+        Some(off)
     }
 
     /// Makes the set of extra port groups equal to `wanted` (`(device name, is_input)`, without
     /// the main devices and without ""): registers and connects missing groups, removes the
     /// others, keeps existing ones. A device that does not exist gets no group.
     pub fn set_extra(&mut self, wanted: &[(String, bool)]) {
+        self.set_extra_ports(&wanted.iter().map(|(d, i)| (d.clone(), *i, vec![])).collect::<Vec<_>>());
+    }
+
+    /// Non-empty serials come only from the worker after it matched this JACK
+    /// client on the same server. Never resolve a strip device by description.
+    pub(crate) fn set_extra_ports(&mut self, wanted: &[Extra]) {
         self.collect();
         let is_main = |dev: &str, is_input: bool, b: &Backend| {
             dev.is_empty()
@@ -828,15 +966,46 @@ impl Backend {
                     }
         };
         let (keep, gone): (Vec<Group>, Vec<Group>) = std::mem::take(&mut self.extra).into_iter().partition(|g| {
-            wanted.iter().any(|(d, i)| *d == g.dev && *i == g.is_input) && !is_main(&g.dev, g.is_input, self)
+            wanted
+                .iter()
+                .any(|(d, i, s)| *d == g.dev && *i == g.is_input && *s == g.serials)
+                && !is_main(&g.dev, g.is_input, self)
         });
         self.extra = keep;
         let mut changed = !gone.is_empty();
-        for (dev, is_input) in wanted {
+        let mut wait = gone.iter().any(|g| g.serials.is_empty());
+        // The worker may finish after a rename, deletion, or another device
+        // taking this one's place. Only adopt a still-wanted exact match.
+        while let Some((key, group)) = self.program_ports.as_ref().and_then(|w| w.rx.try_recv().ok()) {
+            if let Some(worker) = &mut self.program_ports {
+                worker.pending.retain(|k| k != &key);
+            }
+            let Some(mut g) = group else { continue };
+            if wanted.contains(&key)
+                && let Some(off) = self.group_offset(g.is_input, g.ports.len())
+            {
+                g.off = off;
+                self.extra.push(g);
+                changed = true;
+            } else if let Some(worker) = &self.program_ports {
+                let _ = worker.tx.send(PortJob::Release(g));
+            }
+        }
+        for (dev, is_input, serials) in wanted {
             if is_main(dev, *is_input, self) || self.extra.iter().any(|g| g.dev == *dev && g.is_input == *is_input) {
                 continue;
             }
-            if let Some(g) = self.make_group(dev, *is_input) {
+            if !serials.is_empty() {
+                let key = (dev.clone(), *is_input, serials.clone());
+                let worker = self
+                    .program_ports
+                    .get_or_insert_with(|| ProgramPorts::start(&self.live, self.st.clone()));
+                if !worker.pending.contains(&key) && worker.tx.send(PortJob::Open(self.next_id, key.clone())).is_ok() {
+                    self.next_id += 1;
+                    worker.pending.push(key);
+                }
+            } else if let Some(g) = self.make_group(dev, *is_input) {
+                wait = true;
                 self.extra.push(g);
                 changed = true;
             }
@@ -846,11 +1015,14 @@ impl Backend {
             let generation = self.generation + 1;
             self.graveyard.extend(gone.into_iter().map(|g| (generation, g)));
             for (_, g) in &self.graveyard {
+                if !g.serials.is_empty() {
+                    continue;
+                }
                 for p in &g.ports {
                     let _ = self.client().disconnect(p);
                 }
             }
-            self.publish_ports();
+            self.publish_ports(wait);
             self.publish_links();
         }
     }
@@ -872,6 +1044,14 @@ impl Backend {
     /// caller should drop this backend and start a new one. Polled every UI frame.
     pub fn restart_wanted(&self) -> bool {
         self.st.restart.load(Ordering::Relaxed)
+    }
+
+    /// Release retired program ports once the callback has picked up its new
+    /// set, without making the UI wait for a cycle.
+    pub(crate) fn collect_program_ports(&mut self) {
+        if !self.graveyard.is_empty() {
+            self.collect();
+        }
     }
 
     /// True once since the last call when another client registered itself or ports (a device

@@ -5,7 +5,10 @@
 //! `audio-devices` sections 2.4 and 2.9, `midi` sections 2.5 and 2.6,
 //! `ui-main` section 2.7 (presets), `strip-ops` section 2.10.
 use super::{App, Channel, DevLoc};
-use crate::audio::Backend;
+use crate::audio::{
+    Backend,
+    programs::{self, Dir, OWN_DEVICE},
+};
 use crate::device::{self, DeviceRef, Live};
 use crate::engine::{Chain, Ports, RackSlot, Slot, StripCfg};
 use crate::midi;
@@ -82,6 +85,7 @@ pub struct State {
     scan: Option<JoinHandle<crate::plugin::scan::Report>>,
     /// Extra audio devices last given to `Backend::set_extra`.
     extra: Option<Vec<(String, bool)>>,
+    pub(super) programs: programs::Programs,
     /// egui context of the current window, for re-styling after a dropped theme.
     ctx: Option<eframe::egui::Context>,
     /// Where `save_session` writes; `None` = `paths::session_file()`. Set by tests.
@@ -268,7 +272,18 @@ fn live_of(c: &Channel) -> Option<&[Live]> {
 /// The engine configuration of one channel.
 fn strip_cfg(c: &Channel, audio: Option<&Backend>) -> StripCfg {
     let s = &c.s;
-    let ports = |dev: &str, input: bool| audio.map_or(Ports::default(), |b| b.ports(dev, input));
+    let ports = |dev: &str, input: bool| {
+        audio.map_or(Ports::default(), |b| {
+            if dev == OWN_DEVICE {
+                b.ports(
+                    &programs::node_name(s.win, if input { Dir::Play } else { Dir::Rec }),
+                    input,
+                )
+            } else {
+                b.ports(dev, input)
+            }
+        })
+    };
     StripCfg {
         id: s.id,
         kind: s.kind,
@@ -304,13 +319,18 @@ fn wanted_extra(strips: &[&Strip], main_in: &str, main_out: &str) -> Vec<(String
     let mut v: Vec<(String, bool)> = Vec::new();
     for s in strips {
         let audio_track = s.kind == model::Kind::Track && !s.is_midi();
-        if audio_track && s.input != Input::None && !s.in_dev.is_empty() && s.in_dev != main_in {
+        if audio_track
+            && s.input != Input::None
+            && !s.in_dev.is_empty()
+            && s.in_dev != OWN_DEVICE
+            && s.in_dev != main_in
+        {
             let k = (s.in_dev.clone(), true);
             if !v.contains(&k) {
                 v.push(k);
             }
         }
-        if matches!(s.out, Out::Ext(_)) && !s.out_dev.is_empty() && s.out_dev != main_out {
+        if matches!(s.out, Out::Ext(_)) && !s.out_dev.is_empty() && s.out_dev != OWN_DEVICE && s.out_dev != main_out {
             let k = (s.out_dev.clone(), false);
             if !v.contains(&k) {
                 v.push(k);
@@ -400,6 +420,8 @@ impl App {
                 self.restart_audio();
             }
         }
+        #[cfg(target_os = "linux")]
+        self.program_tick();
         // A device that appeared later: give the strips that name it their ports.
         if self.audio.as_ref().is_some_and(|a| a.devices_changed()) {
             self.core.extra = None;
@@ -417,6 +439,42 @@ impl App {
         self.core.history.pending |= self.dirty;
         if !self.loading && save_due(self.dirty, plugin_edited(), self.last_save.elapsed()) {
             self.save_session(false);
+        }
+    }
+
+    /// The latest routing information, also available to a headless mixer.
+    pub fn programs(&self) -> &programs::View {
+        &self.core.programs.view
+    }
+
+    /// Sources for a routing popup, excluding this mixer's own devices.
+    pub fn strip_sources(&self, input: bool) -> Vec<crate::audio::Dev> {
+        #[cfg(target_os = "linux")]
+        if let Some(b) = &self.audio {
+            return b.strip_sources(input, self.programs());
+        }
+        crate::audio::all_sources(input)
+    }
+
+    pub(super) fn identify_strip_devices(&mut self) {
+        if self.programs().available && programs::ensure_wins(self.chans.iter_mut().map(|c| &mut c.s)) {
+            self.dirty = true;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn program_tick(&mut self) {
+        self.identify_strip_devices();
+        let Some(b) = &mut self.audio else { return };
+        b.collect_program_ports();
+        let devices = programs::device_names(self.chans.iter().map(|c| &c.s), None)
+            .into_iter()
+            .filter(|d| d.win != 0)
+            .collect();
+        if self.core.programs.update(b.client_name(), devices, &mut self.status) {
+            // A re-created node has the same stable key but different port serials.
+            self.core.extra = None;
+            self.need_rebuild = true;
         }
     }
 
@@ -581,6 +639,7 @@ impl App {
                 self.rebuild_engine();
             }
             Err(e) => {
+                self.core.programs = programs::Programs::default();
                 // Both get better without the user: the server starts, or its devices appear.
                 self.core.no_server = (e == crate::audio::NO_SERVER || e == "No output device").then(Instant::now);
                 self.status = format!("Audio device error: {e}");
@@ -752,6 +811,7 @@ impl App {
     /// file (`sync_plugin_states` skips them), so nothing half-loaded is written, and the
     /// changes made meanwhile (faders, names, strips, preset name) are not lost.
     pub fn shutdown(&mut self) {
+        self.core.programs = programs::Programs::default();
         #[cfg(target_os = "macos")]
         self.sync_plugin_states();
         #[cfg(target_os = "linux")]
@@ -852,6 +912,24 @@ impl App {
         let main_out = b.info().out_name.clone();
         let wanted = wanted_extra(&strips, &self.sess.audio.wasapi_in, &main_out);
         if self.core.extra.as_ref() != Some(&wanted) {
+            #[cfg(target_os = "linux")]
+            {
+                let mut groups: Vec<_> = wanted
+                    .iter()
+                    .map(|(name, input)| (name.clone(), *input, vec![]))
+                    .collect();
+                for s in &strips {
+                    for dir in [Dir::Play, Dir::Rec] {
+                        if dir.active(s)
+                            && let Some(serials) = self.core.programs.view.ports.get(&(s.win, dir))
+                        {
+                            groups.push((programs::node_name(s.win, dir), dir == Dir::Play, serials.clone()));
+                        }
+                    }
+                }
+                b.set_extra_ports(&groups);
+            }
+            #[cfg(not(target_os = "linux"))]
             b.set_extra(&wanted);
             self.core.extra = Some(wanted);
         }
