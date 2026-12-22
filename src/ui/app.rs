@@ -9,7 +9,7 @@ use crate::audio::Backend;
 use crate::device::{self, DeviceRef, Live};
 use crate::engine::{Chain, Ports, RackSlot, Slot, StripCfg};
 use crate::midi;
-use crate::model::{self, Entry, Input, Map, Out, PluginDesc, Preset, Strip, Target};
+use crate::model::{self, Input, Map, Out, PluginDesc, Preset, Strip, Target};
 use crate::persist;
 use std::collections::HashSet;
 use std::path::Path;
@@ -62,7 +62,7 @@ pub struct State {
     /// A load request not started yet.
     pending: Option<LoadWhy>,
     loader: Option<Loader>,
-    scan: Option<JoinHandle<Vec<Entry>>>,
+    scan: Option<JoinHandle<crate::plugin::scan::Report>>,
     /// Extra audio devices last given to `Backend::set_extra`.
     extra: Option<Vec<(String, bool)>>,
     /// egui context of the current window, for re-styling after a dropped theme.
@@ -982,8 +982,8 @@ impl App {
         self.scanning = false;
         // A panicked scan changes nothing (plugins-vst2-scan 2.9).
         if let Ok(list) = h.join() {
-            self.status = format!("Found {} plugins", list.len());
-            self.sess.plugins = list;
+            self.status = list.status();
+            self.sess.plugins = list.entries;
             self.dirty = true;
         }
     }

@@ -9,7 +9,11 @@ fn main() {
 fn run() {
     // A scan's probe child (see `plugin::scan`): handled before anything of the app starts.
     let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|a| a == bubbleton::plugin::scan::PROBE_ARG) {
+    let mode = args.next();
+    if mode.as_ref().is_some_and(|a| a == bubbleton::plugin::scan::SCAN_ARG) {
+        bubbleton::plugin::scan::scan_child_main();
+    }
+    if mode.is_some_and(|a| a == bubbleton::plugin::scan::PROBE_ARG) {
         bubbleton::plugin::scan::probe_child_main(args.next());
     }
     // Keep the lowercase launcher while showing the app name in Linux process monitors.

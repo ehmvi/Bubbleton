@@ -31,7 +31,7 @@ fn tmp_dir(tag: &str) -> PathBuf {
 fn bubbleton() -> ProbeCommand {
     ProbeCommand {
         program: env!("CARGO_BIN_EXE_bubbleton").into(),
-        args: vec![PROBE_ARG.into()],
+        args: vec![scan::SCAN_ARG.into()],
         deadline: PROBE_DEADLINE,
     }
 }
