@@ -276,6 +276,7 @@ impl Entry {
 mod tests {
     use super::*;
     use crate::model::Session;
+    use std::sync::Arc;
 
     #[test]
     fn drag_midi_and_history_limit() {
@@ -302,6 +303,45 @@ mod tests {
         }
         assert_eq!(app.core.history.undo.len(), DEPTH);
         assert_eq!(app.core.history.undo[0].strips[0].name, "9");
+    }
+
+    /// Reading a built-in's state twice gives the same blob, so an idle mixer never records an
+    /// entry, whatever built-ins it runs.
+    #[test]
+    fn idle_built_ins_record_nothing() {
+        let mut app = App::blank(Session::default());
+        let descs: Vec<PluginDesc> = model::BUILTINS
+            .iter()
+            .map(|(path, name)| PluginDesc::builtin(path, name))
+            .collect();
+        app.chans[0].live = device::load_chain(&descs, 48000.0, 128, &mut Vec::new());
+        app.chans[0].s.plugins = descs;
+        assert!(app.chans[0].live.iter().all(|l| matches!(l, Live::Dev(_))));
+        app.begin_edits();
+        for _ in 0..3 {
+            app.touch();
+            app.finish_edits(false);
+        }
+        assert!(app.core.history.undo.is_empty());
+        // An RL-EQ settings change is one entry like any built-in edit; undo puts the settings
+        // back into the same running instance.
+        let Live::Dev(dev) = &app.chans[0].live[0] else {
+            unreachable!()
+        };
+        let dev = dev.clone();
+        let eq = dev.imp.as_any().downcast_ref::<crate::builtin::eq::Eq>().unwrap();
+        let before = eq.settings();
+        let mut louder = before.clone();
+        louder.output += 3.0;
+        assert!(eq.set_settings(louder.clone()));
+        app.touch();
+        app.finish_edits(false);
+        assert_eq!(app.core.history.undo.len(), 1);
+        app.undo_redo(false);
+        assert_eq!(eq.settings(), before);
+        assert!(matches!(&app.chans[0].live[0], Live::Dev(d) if Arc::ptr_eq(d, &dev)));
+        app.undo_redo(true);
+        assert_eq!(eq.settings(), louder);
     }
 
     #[test]
