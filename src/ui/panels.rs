@@ -411,27 +411,12 @@ fn strobe(painter: &egui::Painter, rect: Rect, snap: tuner::Snapshot) {
     let prop = egui::FontId::proportional;
     if snap.has_note {
         let colour = if snap.in_tune { t.orange } else { t.text };
-        painter.text(
-            inner.min,
-            Align2::LEFT_TOP,
-            tuner::note_name(snap.note),
-            mono(24.0),
-            col(colour),
-        );
-        painter.text(
-            inner.min + vec2(0.0, 29.0),
-            Align2::LEFT_TOP,
-            tuner::format_cents(snap.cents),
-            mono(13.0),
-            col(t.text),
-        );
-        painter.text(
-            inner.min + vec2(0.0, 45.0),
-            Align2::LEFT_TOP,
-            tuner::format_hz(snap.hz),
-            mono(9.5),
-            col(t.dim),
-        );
+        let lines = [
+            (tuner::note_name(snap.note), 24.0, col(colour)),
+            (tuner::format_cents(snap.cents), 13.0, col(t.text)),
+            (tuner::format_hz(snap.hz), 9.5, col(t.dim)),
+        ];
+        readout_column(painter, rect, &lines);
     } else {
         painter.text(inner.min, Align2::LEFT_TOP, "--", mono(24.0), col(t.dim));
         painter.text(
@@ -495,6 +480,39 @@ fn strobe(painter: &egui::Painter, rect: Rect, snap: tuner::Snapshot) {
         prop(9.5),
         col(t.dim),
     );
+}
+
+/// Width of the tuner's left column, left of the strobe.
+const READOUT_W: f32 = 78.0;
+
+/// Draws mono lines (text, size, colour) down the tuner's left column, from the top to just
+/// above the A4 box. When they do not fit, every size shrinks by the same factor, so the
+/// reading is never painted over by the box nor cut by the strobe. Returns the text rects.
+fn readout_column(painter: &egui::Painter, rect: Rect, lines: &[(String, f32, egui::Color32)]) -> Vec<Rect> {
+    const GAP: f32 = 1.0;
+    let inner = rect.shrink(6.0);
+    let (_, a4) = a4_geometry(rect);
+    let room = (a4.top() - 2.0 - inner.top()).max(0.0);
+    let galleys = |k: f32| {
+        lines
+            .iter()
+            .map(|(text, size, colour)| painter.layout_no_wrap(text.clone(), mono(size * k), *colour))
+            .collect::<Vec<_>>()
+    };
+    let full = galleys(1.0);
+    let height: f32 = full.iter().map(|g| g.size().y).sum::<f32>() + GAP * (lines.len() as f32 - 1.0);
+    let width = full.iter().map(|g| g.size().x).fold(0.0, f32::max);
+    let k = (room / height).min(READOUT_W / width).min(1.0);
+    let shown = if k < 1.0 { galleys(k) } else { full };
+    let mut y = inner.top();
+    let mut rects = Vec::new();
+    for g in shown {
+        let r = Rect::from_min_size(pos2(inner.left(), y), g.size());
+        y = r.bottom() + GAP * k;
+        rects.push(r);
+        painter.galley(r.min, g, egui::Color32::PLACEHOLDER);
+    }
+    rects
 }
 
 /// Left-centre anchor of the tuner's "A4" label and the 58 x 15 value box at the bottom left
@@ -977,6 +995,57 @@ mod tests {
         step(&mut app, vec![press(forget, true), press(forget, false)]);
         assert!(!gate.profile_tones().0);
         assert!(app.dirty);
+    }
+
+    /// Text rects of one frame, with their texts.
+    fn text_rects(output: &egui::FullOutput) -> Vec<(String, Rect)> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => {
+                    Some((t.galley.text().to_string(), Rect::from_min_size(t.pos, t.galley.size())))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The note, cents and frequency stay clear of the A4 row and of the strobe, whatever the
+    /// size of the body and however long the reading.
+    #[test]
+    fn tuner_reading_never_meets_the_a4_box() {
+        let ctx = egui::Context::default();
+        let snap = tuner::Snapshot {
+            has_note: true,
+            note: 109,
+            cents: -49.9,
+            hz: 8869.8,
+            ..Default::default()
+        };
+        for w in [240.0, crate::ui::devices::W_TUNER - 8.0, 420.0] {
+            for h in (50..=130).step_by(4) {
+                let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(w, h as f32));
+                let inner = rect.shrink(6.0);
+                let (_, a4) = a4_geometry(rect);
+                let a4_row = Rect::from_min_max(pos2(inner.left(), a4.top() - 1.0), a4.right_bottom());
+                let mut out = ctx.run_ui(input(vec![], 0.0), |ui| strobe(ui.painter(), rect, snap));
+                out.textures_delta.clear();
+                let texts = text_rects(&out);
+                for line in ["C#8", "-49.9 c", "8869.8 Hz"] {
+                    let (_, r) = texts.iter().find(|(t, _)| t == line).unwrap();
+                    assert!(
+                        !r.intersects(a4_row),
+                        "{line} at {r:?} meets the A4 row {a4_row:?} ({w}x{h})"
+                    );
+                    assert!(
+                        r.right() <= inner.left() + 84.0,
+                        "{line} runs into the strobe ({w}x{h})"
+                    );
+                    assert!(r.top() >= inner.top(), "{line} above the body ({w}x{h})");
+                }
+            }
+        }
     }
 
     #[test]
