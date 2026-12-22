@@ -15,9 +15,9 @@ pub struct Wav {
 }
 
 /// Id of the chunk in which IR Capture records how far it turned a 24-bit capture down to fit:
-/// four bytes, the gain as a little-endian f32, which the reader multiplies every sample by. The
-/// id is fixed by the captures that already exist, so files stay interchangeable.
-pub const GAIN_CHUNK_ID: [u8; 4] = *b"rsty";
+/// four bytes, the gain as a little-endian f32, which the reader multiplies every sample by.
+/// Readers that do not know the chunk skip it and play the capture at its turned-down level.
+pub const GAIN_CHUNK_ID: [u8; 4] = *b"bbtn";
 
 /// Whether the file ends with a valid gain chunk, the mark of a file IR Capture wrote: at
 /// least 13 bytes, the last 12 of them the chunk id, the size 4 and a gain [`chunk_gain`]
