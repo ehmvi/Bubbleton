@@ -12,6 +12,10 @@ use std::sync::atomic::{
 /// A plugin edited a parameter or its non-parameter state since the last save.
 pub static PLUGIN_EDITED: AtomicBool = AtomicBool::new(false);
 
+/// The latency of a CLAP plugin changed. The UI then syncs the engine, so that delay
+/// compensation also follows a restart the plugin asked for itself.
+pub static LATENCY_CHANGED: AtomicBool = AtomicBool::new(false);
+
 #[derive(Default)]
 pub(super) struct Data {
     pub wake: AtomicBool,

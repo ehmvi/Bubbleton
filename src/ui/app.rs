@@ -496,6 +496,10 @@ impl App {
     /// needs still unloaded, which would play it dry for a frame.
     pub fn flush_engine(&mut self) {
         self.engine.park.store(self.sess.park, Ordering::Relaxed);
+        // The sync notices the new latency and rebuilds the delay compensation.
+        if crate::plugin::clap::LATENCY_CHANGED.swap(false, Ordering::Relaxed) {
+            self.need_sync = true;
+        }
         self.sync_unloaded_devices();
         if self.need_rebuild {
             self.rebuild_engine();
@@ -1897,6 +1901,16 @@ mod tests {
         app.flush_engine();
         assert_eq!(app.sess.maps.len(), 1);
         assert!(!app.need_rebuild && !app.need_sync);
+    }
+
+    #[test]
+    fn a_plugin_latency_change_is_synced() {
+        use crate::plugin::clap::LATENCY_CHANGED;
+        let mut app = default_app();
+        app.flush_engine();
+        LATENCY_CHANGED.store(true, Ordering::Relaxed);
+        app.flush_engine();
+        assert!(!LATENCY_CHANGED.load(Ordering::Relaxed));
     }
 
     #[test]

@@ -29,6 +29,7 @@ What changed in each version of Bubbleton. The format follows
 
 ### Fixed
 
+- Delay compensation follows a CLAP plugin that changes its own latency.
 - Rescan reports a plugin whose path is not valid UTF-8 as such, without trying to open it.
 - A CLAP plugin reached through two folders or a link now loads from both paths.
 - An RL-EQ state saved while Listen was held no longer loads with the band stuck in Listen.

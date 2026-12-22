@@ -285,7 +285,7 @@ mod realtime {
 fn clap_audio_state_and_lifecycle() {
     use bubbleton::device::{self, DevKind, Live};
     use bubbleton::model::PluginDesc;
-    use bubbleton::plugin::clap::PLUGIN_EDITED;
+    use bubbleton::plugin::clap::{LATENCY_CHANGED, PLUGIN_EDITED};
     use std::sync::atomic::Ordering::Relaxed;
     use std::time::Duration;
 
@@ -328,6 +328,7 @@ fn clap_audio_state_and_lifecycle() {
         .process_with_sidechain(&mut l, &mut r, Some((&[1.0; 7], &[2.0; 7])));
     assert_eq!(l, [6.75; 7]);
     assert_eq!(r, [16.5; 7]);
+    LATENCY_CHANGED.store(false, Relaxed);
     // Hold the restart open: the blocks in between pass dry and keep their events.
     let trace = dir.join("Gain.CLAP.events");
     std::fs::write(&trace, "restart").unwrap();
@@ -347,6 +348,8 @@ fn clap_audio_state_and_lifecycle() {
     assert!(dev.imp.is_busy());
     std::fs::remove_file(&trace).unwrap();
     wait_latency(38);
+    // The plugin restarted itself: the mixer must realign delay compensation.
+    assert!(LATENCY_CHANGED.swap(false, Relaxed));
     // The fixture checks all four events in one block and records 'M'.
     dev.imp.midi(&[[0x93, 60, 0], [0xb3, 7, 99]]);
     dev.imp.process(&mut held, &mut r[..4]);

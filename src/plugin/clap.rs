@@ -20,7 +20,7 @@ use std::sync::atomic::{
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-pub use super::clap_host::PLUGIN_EDITED;
+pub use super::clap_host::{LATENCY_CHANGED, PLUGIN_EDITED};
 
 thread_local! {
     // All factory access is on the one plugin thread. Modules stay resident
@@ -515,7 +515,9 @@ impl Shared {
         } else {
             0
         };
-        self.latency.store(samples, Relaxed);
+        if self.latency.swap(samples, Relaxed) != samples {
+            LATENCY_CHANGED.store(true, Release);
+        }
     }
 
     fn service(&self) {
