@@ -537,24 +537,29 @@ fn bottom_text(out: &egui::FullOutput, starts: &str) -> (f32, String) {
 }
 
 #[test]
-fn status_and_hint_are_cut_to_the_window_never_clipped() {
+fn status_is_cut_and_hints_drop_whole_never_clipped() {
     let full = || Settings {
         bands: vec![Band::default(); MAX_BANDS],
         ..Settings::default()
     };
     let msg = "RL-EQ holds 100 bands at most.";
-    for width in [760., 1000.] {
+    let all = super::super::bars::HINTS.join(" ");
+    for width in [760., 800., 880., 1000.] {
         let mut rig = Rig::new(full());
         rig.size = vec2(width, 600.);
         let (_, out) = rig.frame_out(0.016, vec![]);
         let (right, hint) = bottom_text(&out, "Click: add a band.");
         assert!(right <= width - 6., "{width}: hint ends at {right}");
-        assert!(hint.ends_with('…'), "{hint}");
+        // Whole hints only: the first few of them, each with its full stop.
+        assert!(hint.ends_with('.') && all.starts_with(&hint), "{width}: {hint}");
+        if width >= 1000. {
+            assert_eq!(hint, all);
+        }
         rig.click(pos2(300., 200.), Modifiers::COMMAND);
         let (_, out) = rig.frame_out(0.016, vec![]);
         let (right, status) = bottom_text(&out, "RL-EQ holds");
         assert!(right <= width - 6., "{width}: status ends at {right}");
-        if width < 1000. {
+        if width < 880. {
             assert!(
                 status.ends_with('…') && msg.starts_with(status.trim_end_matches('…')),
                 "{status}"

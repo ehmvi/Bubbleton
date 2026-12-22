@@ -9,7 +9,35 @@ use crate::{
 use eframe::egui::{self, Align2, Color32, FontId, Id, Rect, Response, Sense, Ui, pos2, vec2};
 use std::hash::Hash;
 
-const HINT: &str = "Click: add a band. Drag: move. Right-click: more. Wheel: Q (Ctrl: gain, Alt: dynamic range).";
+/// The bottom bar's hints, most useful first: as many whole hints as fit are shown, never
+/// a cut one. All of them fit at 1000 pt; the hover tip holds the long form.
+pub(super) const HINTS: [&str; 4] = ["Click: add a band.", "Drag: move.", "Right-click: more.", "Wheel: Q."];
+const HINT_TIP: &str =
+    "Click: add a band. Drag: move it. Right-click: more. Wheel: Q; with Ctrl: gain; with Alt: dynamic range.";
+
+/// The leading hints that fit `width` at `font`, whole, joined by a space.
+pub(super) fn hints(ui: &Ui, font: FontId, width: f32) -> String {
+    let fits = |s: &str| {
+        ui.painter()
+            .layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+            <= width
+    };
+    let mut shown = String::new();
+    for hint in HINTS {
+        let next = if shown.is_empty() {
+            hint.to_owned()
+        } else {
+            format!("{shown} {hint}")
+        };
+        if !fits(&next) {
+            break;
+        }
+        shown = next;
+    }
+    shown
+}
 
 /// Text size of the band bar, the band box and the bottom bar: one size for all three. A
 /// caption too long for its cell at this size shows its short form instead (see
@@ -394,18 +422,25 @@ impl Editor {
         {
             self.analyzer.freeze = !self.analyzer.freeze;
         }
-        // A status message takes the hint's place. Either is cut to the space left, never
-        // clipped mid-letter by the window edge.
-        let text = self.status.as_ref().map_or(HINT, |(msg, _)| msg.as_str());
+        // A status message takes the hints' place and is cut to the space left, never clipped
+        // mid-letter by the window edge. The hints drop whole, from the last.
         let x = rect.left() + 614.;
-        let text = elide(ui, text, mono(BAR_FONT), rect.right() - 6. - x);
-        ui.painter_at(rect).text(
+        let room = rect.right() - 6. - x;
+        let text = match &self.status {
+            Some((msg, _)) => elide(ui, msg, mono(BAR_FONT), room),
+            None => hints(ui, mono(BAR_FONT), room),
+        };
+        let drawn = ui.painter_at(rect).text(
             pos2(x, rect.center().y),
             Align2::LEFT_CENTER,
             text,
             mono(BAR_FONT),
             col(t.dim),
         );
+        if self.status.is_none() {
+            ui.interact(drawn, ui.scope_id().with("eq-hints"), Sense::hover())
+                .on_hover_text(HINT_TIP);
+        }
     }
 }
 
