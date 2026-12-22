@@ -101,6 +101,13 @@ impl Prepared {
         self.delay.len()
     }
 
+    /// What [`Self::latency_samples`] of a plan built from `settings` will be, without
+    /// building it. `settings` must be sanitised.
+    pub fn latency_for(settings: &Settings, sr: f64) -> usize {
+        let sr = if sr.is_finite() { sr.clamp(1000., 1e6) } else { 48000. };
+        hq::size(settings, sr) + settings.fir_len() / 2
+    }
+
     fn delayed(&mut self, x: Frame) -> Frame {
         if self.delay.is_empty() {
             return x;

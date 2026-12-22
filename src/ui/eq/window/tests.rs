@@ -448,3 +448,55 @@ fn an_undo_that_changes_nothing_keeps_the_next_edit() {
     rig.key(Key::Z, Modifiers::COMMAND);
     assert!(rig.eq.settings().bands.is_empty());
 }
+
+/// A drag of every band of a full EQ in Linear Phase at Maximum resolution. Building its
+/// filters takes about 40 ms; the frame must not wait for that, only show the new curve.
+#[test]
+fn a_linear_phase_drag_frame_does_not_wait_for_the_filters() {
+    use std::time::{Duration, Instant};
+    let bands = (0..MAX_BANDS)
+        .map(|i| Band {
+            f: Filter {
+                shape: Shape::ALL[i % 10],
+                hz: 10. * 3000f64.powf(i as f64 / 99.),
+                gain: (i as f64 % 13.) - 6.,
+                slope: [12., 48., 96.][i % 3],
+                ..Filter::default()
+            },
+            dynamic: i % 3 == 0,
+            range: if i % 3 == 0 { -6. } else { 0. },
+            ..Band::default()
+        })
+        .collect();
+    let mut rig = Rig::new(Settings {
+        bands,
+        mode: crate::dsp::eq::Mode::LinearPhase,
+        resolution: 4,
+        ..Settings::default()
+    });
+    assert!(rig.eq.wait_for_build(Duration::from_secs(30)));
+    rig.editor.selection = (0..MAX_BANDS).collect();
+    let s = rig.eq.settings();
+    let mut p = axes().handle(&s.bands[50], s.scale);
+    rig.frame(0.016, vec![Event::PointerMoved(p)]);
+    rig.button(p, PointerButton::Primary, true);
+    // Past the drag threshold first.
+    for _ in 0..3 {
+        p += vec2(4., 4.);
+        rig.frame(0.016, vec![Event::PointerMoved(p)]);
+    }
+    let frames = 20;
+    let mut slowest = Duration::ZERO;
+    for k in 0..frames {
+        p += vec2(if k % 2 == 0 { 3. } else { -2. }, 1.);
+        let before = rig.eq.settings().bands[50].f;
+        let t = Instant::now();
+        assert!(rig.frame(0.016, vec![Event::PointerMoved(p)]), "every frame is an edit");
+        slowest = slowest.max(t.elapsed());
+        // The graph draws from the settings, which change in the same frame.
+        assert_ne!(rig.eq.settings().bands[50].f, before);
+    }
+    rig.button(p, PointerButton::Primary, false);
+    assert!(slowest < Duration::from_millis(25), "slowest drag frame {slowest:?}");
+    assert!(rig.eq.wait_for_build(Duration::from_secs(30)), "the last edit is built");
+}
