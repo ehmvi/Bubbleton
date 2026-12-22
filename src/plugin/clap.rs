@@ -1,6 +1,7 @@
 //! CLAP 1.2 module discovery, device lifecycle, processing and embedded editors.
 use super::clap_abi::{self as abi, *};
 use super::clap_host::{Data, audio_call};
+use super::vst3::{AUDIO_RUNNING, DRAIN_WAIT, now_ms};
 use super::{editor, host_thread};
 use crate::device::{Loaded, Processor, sidechain_block};
 use crate::model::Entry;
@@ -14,9 +15,10 @@ use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64,
-    Ordering::{Acquire, Relaxed},
+    Ordering::{Acquire, Relaxed, Release},
 };
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 pub use super::clap_host::PLUGIN_EDITED;
 
@@ -209,6 +211,60 @@ impl Ports {
     }
 }
 
+// Only the audio thread touches this queue. A restart can span many blocks.
+// Reserve a release for every key and pedal even after normal space runs out.
+const MIDI_CAP: usize = 1024;
+struct Pending {
+    events: Vec<Event>,
+    released: [u128; 16],
+    controls: [u8; 16],
+}
+
+impl Pending {
+    fn new() -> Self {
+        Self {
+            events: Vec::with_capacity(MIDI_CAP + 16 * (128 + 3)),
+            released: [0; 16],
+            controls: [0; 16],
+        }
+    }
+
+    fn clear(&mut self) {
+        self.events.clear();
+        self.released.fill(0);
+        self.controls.fill(0);
+    }
+
+    fn enqueue(&mut self, data: [u8; 3]) {
+        if self.events.len() >= MIDI_CAP {
+            let [status, key, value] = data;
+            let ch = usize::from(status & 15);
+            match (status >> 4, key, value) {
+                (8, 0..=127, _) | (9, 0..=127, 0) => {
+                    let bit = 1u128 << key;
+                    if self.released[ch] & bit != 0 {
+                        return;
+                    }
+                    self.released[ch] |= bit;
+                }
+                (11, 64, 0..=63) | (11, 120 | 123, _) => {
+                    let bit = match key {
+                        64 => 1,
+                        120 => 2,
+                        _ => 4,
+                    };
+                    if self.controls[ch] & bit != 0 {
+                        return;
+                    }
+                    self.controls[ch] |= bit;
+                }
+                _ => return,
+            }
+        }
+        self.events.push(event(data));
+    }
+}
+
 fn event(data: [u8; 3]) -> Event {
     let [status, key, velocity] = data;
     if matches!(status >> 4, 8 | 9) {
@@ -325,14 +381,22 @@ impl Audio {
         self.active = unsafe { p.activate.is_some_and(|activate| activate(p, rate, 1, block as u32)) };
     }
 
-    fn run(&mut self, p: &Plugin, l: &mut [f32], r: &mut [f32], sc: Option<(&[f32], &[f32])>, events: &mut Vec<Event>) {
-        let Some(process) = p.process else { return };
+    /// False when the plugin could not process this block.
+    fn run(
+        &mut self,
+        p: &Plugin,
+        l: &mut [f32],
+        r: &mut [f32],
+        sc: Option<(&[f32], &[f32])>,
+        events: &mut Vec<Event>,
+    ) -> bool {
+        let Some(process) = p.process else { return false };
         // SAFETY: the audio guard serializes start and process with prepare,
         // flush and stop. All borrowed data outlives each process call.
         if !self.processing {
             self.processing = unsafe { p.start.is_some_and(|start| start(p)) };
             if !self.processing {
-                return;
+                return false;
             }
         }
         let mut off = 0;
@@ -365,6 +429,7 @@ impl Audio {
             }
             off += n;
         }
+        true
     }
 }
 
@@ -402,7 +467,10 @@ struct Shared {
     data: Box<Data>,
     name: String,
     audio: Mutex<Audio>,
-    events: Mutex<Vec<Event>>,
+    pending: Mutex<Pending>,
+    active: AtomicBool,
+    /// `now_ms()` after the last process call, 0 before the first.
+    last_process: AtomicU64,
     latency: AtomicU32,
     sidechain: AtomicBool,
     routed: AtomicBool,
@@ -425,6 +493,7 @@ impl Shared {
     fn prepare(&self, rate: f64, block: usize) {
         let mut a = self.audio.lock();
         a.prepare(self.p(), rate, block);
+        self.active.store(a.active, Relaxed);
         self.refresh_latency(a.active);
         self.sidechain
             .store(a.inputs.counts.get(1).is_some_and(|&n| n > 0), Relaxed);
@@ -463,8 +532,8 @@ impl Shared {
             }
         }
         if self.data.latency_changed.swap(false, Acquire) {
-            let active = self.audio.lock().active;
-            self.refresh_latency(active);
+            // Only this thread activates, so the flag is exact here without the audio guard.
+            self.refresh_latency(self.active.load(Relaxed));
         }
         let size = self.data.resize.swap(0, Relaxed);
         if size != 0 {
@@ -473,16 +542,44 @@ impl Shared {
         if self.data.close.swap(false, Relaxed) {
             self.close_editor();
         }
-        self.flush();
+        self.flush(false);
     }
 
-    fn flush(&self) {
+    fn audio_running(&self) -> bool {
+        let last = self.last_process.load(Acquire);
+        last != 0 && now_ms().saturating_sub(last) <= AUDIO_RUNNING.as_millis() as u64
+    }
+
+    /// Plugin thread. While audio runs, the next process call carries the
+    /// changes: taking the audio guard here would make that block miss its
+    /// plugin. `wait` (before a state snapshot) waits for that block instead.
+    fn flush(&self, wait: bool) {
+        if !self.data.flush.load(Acquire) {
+            return;
+        }
+        if self.active.load(Relaxed) && self.audio_running() {
+            if !wait {
+                return;
+            }
+            let give_up = Instant::now() + DRAIN_WAIT;
+            while self.data.flush.load(Acquire) && self.audio_running() {
+                if Instant::now() >= give_up {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if !self.data.flush.load(Acquire) {
+                // The block that took the request may still run: wait for its end.
+                drop(self.audio.lock());
+                return;
+            }
+        }
+        let audio = self.audio.lock();
         if !self.data.flush.swap(false, Acquire) {
             return;
         }
-        let audio = self.audio.lock();
-        // SAFETY: CLAP excludes concurrent process and flush. Also service
-        // requests when no engine is running, before taking a state snapshot.
+        // SAFETY: CLAP excludes concurrent process and flush. An active
+        // plugin is flushed in the audio role while no audio runs.
         unsafe {
             if let Some(flush) = self.p().extension::<Params>(c"clap.params").and_then(|ext| ext.flush) {
                 let call = || flush(self.plugin, &input_events(&Vec::new()), &OUTPUT);
@@ -496,7 +593,7 @@ impl Shared {
     }
 
     fn save(&self) -> Vec<u8> {
-        self.flush();
+        self.flush(true);
         let mut bytes = vec![];
         let stream = OutputStream {
             ctx: ptr::from_mut(&mut bytes).cast(),
@@ -656,21 +753,34 @@ impl Processor for Clap {
 
     fn process_with_sidechain(&self, l: &mut [f32], r: &mut [f32], sc: Option<(&[f32], &[f32])>) {
         let s = &self.0;
-        let Some(mut events) = s.events.try_lock() else { return };
-        // Bypass during reconfiguration, never wait on the plugin thread.
-        if let Some(mut a) = s.audio.try_lock()
-            && a.active
-        {
+        let Some(mut pending) = s.pending.try_lock() else {
+            return;
+        };
+        // Only a restart or teardown holds the guard now. Bypass that block as
+        // the VST hosts do, keep its events and stay awake to deliver them.
+        let Some(mut a) = s.audio.try_lock() else {
+            s.data.wake.store(true, Relaxed);
+            return;
+        };
+        if a.active {
             let sc = sc.filter(|_| s.routed.load(Relaxed));
-            audio_call(|| a.run(s.p(), l, r, sc, &mut events));
+            let asked = s.data.flush.swap(false, Acquire);
+            let ran = audio_call(|| a.run(s.p(), l, r, sc, &mut pending.events));
+            if ran {
+                s.last_process.store(now_ms(), Release);
+            } else if asked {
+                s.data.flush.store(true, Release);
+            }
         }
-        events.clear();
+        // An inactive plugin or one that cannot start would only get them late.
+        pending.clear();
     }
 
     fn midi(&self, msgs: &[[u8; 3]]) {
-        if let Some(mut events) = self.0.events.try_lock() {
-            events.clear();
-            events.extend(msgs.iter().take(256).copied().map(event));
+        if let Some(mut pending) = self.0.pending.try_lock() {
+            for &msg in msgs {
+                pending.enqueue(msg);
+            }
         }
     }
 
@@ -760,7 +870,9 @@ fn load_here(path: &str, cid: &str) -> Result<Loaded, String> {
         data,
         name: name.clone(),
         audio: Mutex::default(),
-        events: Mutex::new(Vec::with_capacity(256)),
+        pending: Mutex::new(Pending::new()),
+        active: AtomicBool::new(false),
+        last_process: AtomicU64::new(0),
         latency: AtomicU32::new(0),
         sidechain: AtomicBool::new(false),
         routed: AtomicBool::new(false),
@@ -782,4 +894,29 @@ fn load_here(path: &str, cid: &str) -> Result<Loaded, String> {
         cid,
         imp: Box::new(Clap(ManuallyDrop::new(s))),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn full_queue_reserves_every_release() {
+        let mut pending = Pending::new();
+        let capacity = pending.events.capacity();
+        for _ in 0..MIDI_CAP {
+            pending.enqueue([0x90, 60, 127]);
+        }
+        for _ in 0..2 {
+            for ch in 0..16 {
+                for key in 0..128 {
+                    pending.enqueue([if ch % 2 == 0 { 0x80 | ch } else { 0x90 | ch }, key, 0]);
+                }
+                for cc in [64, 120, 123] {
+                    pending.enqueue([0xb0 | ch, cc, 0]);
+                }
+            }
+        }
+        assert_eq!(pending.events.len(), MIDI_CAP + 16 * 131);
+        assert_eq!(pending.events.capacity(), capacity);
+    }
 }

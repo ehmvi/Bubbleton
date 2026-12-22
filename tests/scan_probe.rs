@@ -328,22 +328,56 @@ fn clap_audio_state_and_lifecycle() {
         .process_with_sidechain(&mut l, &mut r, Some((&[1.0; 7], &[2.0; 7])));
     assert_eq!(l, [6.75; 7]);
     assert_eq!(r, [16.5; 7]);
+    // Hold the restart open: the blocks in between pass dry and keep their events.
+    let trace = dir.join("Gain.CLAP.events");
+    std::fs::write(&trace, "restart").unwrap();
     dev.imp.midi(&[[0xb0, 1, 0]]);
     dev.imp.process(&mut l[..4], &mut r[..4]);
+    let until = Instant::now() + Duration::from_secs(5);
+    while std::fs::read_to_string(&trace).unwrap() != "busy" {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut held = [0.125; 4];
+    realtime::without_allocating(|| {
+        dev.imp.midi(&[[0x93, 60, 127], [0x83, 60, 42]]);
+        dev.imp.process(&mut held, &mut r[..4]);
+    });
+    assert_eq!(held, [0.125; 4]);
+    assert!(dev.imp.is_busy());
+    std::fs::remove_file(&trace).unwrap();
     wait_latency(38);
+    // The fixture checks all four events in one block and records 'M'.
+    dev.imp.midi(&[[0x93, 60, 0], [0xb3, 7, 99]]);
+    dev.imp.process(&mut held, &mut r[..4]);
+    assert_eq!(held, [0.375; 4]);
     dev.imp.midi(&[[0xb0, 2, 0]]);
     dev.imp.process(&mut l[..4], &mut r[..4]);
     assert_eq!(l[..4], [0.0; 4]);
     assert_eq!(r[..4], [0.0; 4]);
+    // No audio for a while: the plugin thread flushes (the fixture sets 5).
     PLUGIN_EDITED.store(false, Relaxed);
     dev.imp.midi(&[[0xb0, 3, 0]]);
     dev.imp.process(&mut l[..4], &mut r[..4]);
-    assert_eq!(dev.imp.state(), [4, 0xab]);
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(dev.imp.state(), [5, 0xab]);
     assert!(PLUGIN_EDITED.load(Relaxed));
+    // Audio running: the snapshot waits for the next block to carry the
+    // change (the fixture sets 4), never taking the audio guard to flush.
+    dev.imp.midi(&[[0xb0, 3, 0]]);
+    dev.imp.process(&mut l[..4], &mut r[..4]);
+    let snapshot = std::thread::scope(|scope| {
+        let save = scope.spawn(|| dev.imp.state());
+        while !save.is_finished() {
+            dev.imp.process(&mut l[..4], &mut r[..4]);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        save.join().unwrap()
+    });
+    assert_eq!(snapshot, [4, 0xab]);
     device::sync_states(std::slice::from_mut(&mut desc), &[Live::Dev(dev)]);
     assert_eq!(desc.state, "04ab");
-    let trace = dir.join("Gain.CLAP.events");
-    assert_eq!(std::fs::read_to_string(&trace).unwrap(), "IASMTDASTDX\n");
+    assert_eq!(std::fs::read_to_string(&trace).unwrap(), "IASMTDASMTDX\n");
 
     // Same resident module, unknown id falls back to the mono descriptor.
     desc.cid = "missing".into();
@@ -363,6 +397,6 @@ fn clap_audio_state_and_lifecycle() {
     mono.imp.prepare(48000.0, 0);
     assert_eq!(mono.imp.latency_samples(), 0);
     drop(mono);
-    assert_eq!(std::fs::read_to_string(trace).unwrap(), "IASMTDASTDX\nIASTDADX\n");
+    assert_eq!(std::fs::read_to_string(trace).unwrap(), "IASMTDASMTDX\nIASTDADX\n");
     std::fs::remove_dir_all(dir).unwrap();
 }

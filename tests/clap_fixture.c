@@ -81,7 +81,7 @@ static char log_path[4096], order[64];
 static const Host *host;
 static unsigned gain, activations, limit;
 static int64_t time_seen;
-static bool active, mono, called, ticked, readable, flushed;
+static bool pending, active, mono, called, ticked, readable, flushed;
 static int pipefd[2];
 static const struct Threads {
     bool (*main)(const Host *), (*audio)(const Host *);
@@ -129,6 +129,12 @@ static bool activate(const Plugin *p, double rate, uint32_t min, uint32_t max) {
     record('A');
     limit = max;
     activations++;
+    // The test can hold a restart open while the audio thread delivers MIDI.
+    if (!mono && activations == 2 && !access(log_path,F_OK)) {
+        FILE *f = fopen(log_path, "w");
+        if (f) { fputs("busy", f); fclose(f); }
+        for (int i = 0; i < 5000 && !access(log_path,F_OK); i++) usleep(1000);
+    }
     active = threads->main(host) && rate == 48000 && min == 1 && max == 4;
     return active;
 }
@@ -189,12 +195,17 @@ static bool value(const Plugin *p, uint32_t id, double *out) { *out = gain; retu
 static void flush(const Plugin *p, const Input *in, const Output *out) {
     Header gesture = {sizeof(Header)+4,0,0,7,0};
     flushed = threads->audio(host) && in->size(in) == 0 && out->push(out,&gesture);
-    if (flushed) gain = 4;
+    if (flushed) { gain = 5; pending = false; }
 }
 static int32_t process(const Plugin *p, const Process *b) {
     if (!threads->audio(host) || b->transport || b->inputs != 2 || b->outputs != 1
         || b->frames > limit || b->time != time_seen) return 0;
     time_seen += b->frames;
+    if (pending) {
+        Header gesture = {sizeof(Header)+4,0,0,7,0};
+        if (b->changes->push(b->changes,&gesture)) gain = 4;
+        pending = false;
+    }
     const Input *ev = b->events;
     uint32_t n = ev->size(ev);
     if (ev->get(ev,n)) return 0;
@@ -216,6 +227,7 @@ static int32_t process(const Plugin *p, const Process *b) {
           case 3: {
               const struct { void *rescan, *clear; void (*request)(const Host *); } *params =
                   host->extension(host,"clap.params");
+              pending = true;
               params->request(host);
               break;
           }
