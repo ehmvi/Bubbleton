@@ -200,6 +200,8 @@ What changed in each version of Bubbleton. The format follows
   device chain no longer makes its tiles shorter: the scroll bar runs under them.
 - Imported .ask themes keep black labels on lit buttons at 4.5:1, and the RL-2A's unlit
   segments, VU blocks and meter colours at 1.5:1 or more on its field.
+- The Adaptive Gate shortens its "Mute the strings first" hint where the tile is too narrow
+  for it, instead of cutting it at the edge.
 
 ## [0.1.0] - 2026-12-19
 

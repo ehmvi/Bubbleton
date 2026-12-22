@@ -13,7 +13,7 @@ use crate::builtin::{
 use crate::device::{DevKind, DeviceRef, Param};
 use crate::dsp::tuner;
 use eframe::egui;
-use egui::{Align2, Id, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Weak};
@@ -296,6 +296,24 @@ fn voice_learn(app: &mut App, ui: &mut egui::Ui, id: Id, row: Rect, voice: &Voic
     }
 }
 
+/// The first of `texts` (longest first) that fits `width` at `font`, else the last: a status
+/// or hint takes a shorter wording rather than being cut at the edge of its tile.
+fn fitting<'a>(painter: &egui::Painter, texts: &[&'a str], font: egui::FontId, width: f32) -> &'a str {
+    let fits = |t: &str| {
+        painter
+            .layout_no_wrap(t.to_owned(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+            <= width
+    };
+    texts
+        .iter()
+        .copied()
+        .find(|t| fits(t))
+        .or(texts.last().copied())
+        .unwrap_or_default()
+}
+
 fn gate_panel(app: &mut App, ui: &mut egui::Ui, f: Rect, gate: &AdaptiveGate, loc: DevLoc, sidechain: Option<u32>) {
     let t = theme();
     let (x0, x1, y0) = (f.left(), f.right(), f.top());
@@ -314,7 +332,8 @@ fn gate_panel(app: &mut App, ui: &mut egui::Ui, f: Rect, gate: &AdaptiveGate, lo
     } else if learned {
         (format!("{} tones removed", freqs.len()), t.dim)
     } else {
-        ("Mute the strings first".into(), t.dim)
+        let hint = ["Mute the strings first", "Mute strings first"];
+        (fitting(ui.painter(), &hint, mono(FONT), status.width()).into(), t.dim)
     };
     ui.painter_at(status)
         .text(status.left_center(), Align2::LEFT_CENTER, text, mono(FONT), col(colour));
@@ -970,7 +989,7 @@ mod tests {
         for label in [
             "Noise Reduction",
             "Learn Noise",
-            "Mute the strings first",
+            "Mute strings first",
             "Listens to",
             "Track input",
             "Trigger",
@@ -1369,5 +1388,48 @@ mod tests {
         tx.send(Some(PathBuf::from("/nonexistent/room.wav"))).unwrap();
         assert!(!take_dialog_answer(&mut app));
         assert!(app.panel_ui.dialog.is_none());
+    }
+
+    /// Texts drawn past the rect that clips them, which the eye sees cut.
+    fn clipped(output: &egui::FullOutput) -> Vec<String> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => {
+                    let drawn = t.galley.rect.translate(t.pos.to_vec2()).shrink(0.5);
+                    (!s.clip_rect.contains_rect(drawn)).then(|| t.galley.text().to_owned())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The gate's status is never cut at its tile's edge, from the narrowest gate tile up.
+    #[test]
+    fn gate_status_is_never_cut() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        let desc = PluginDesc::builtin(crate::model::BUILTIN_GATE, "Adaptive Gate");
+        let dev = crate::device::load(&desc, 8000.0, 160).unwrap();
+        let loc = DevLoc {
+            strip: 0,
+            dev: 1,
+            chain: None,
+        };
+        for w in [crate::ui::devices::W_GATE - 8.0, 260.0, 320.0] {
+            let f = Rect::from_min_size(pos2(20.0, 20.0), vec2(w, 83.0));
+            let mut out = ctx.run_ui(input(vec![], 0.0), |ui| show(&mut app, ui, f, &dev, loc, Some(0)));
+            out.textures_delta.clear();
+            let hint = labels(&out)
+                .into_iter()
+                .find(|l| l.starts_with("Mute"))
+                .map(str::to_owned)
+                .expect("hint drawn");
+            assert!(clipped(&out).is_empty(), "{w}: {:?}", clipped(&out));
+            if w >= 320.0 {
+                assert_eq!(hint, "Mute the strings first");
+            }
+        }
     }
 }
