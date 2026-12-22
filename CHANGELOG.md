@@ -29,6 +29,8 @@ What changed in each version of Bubbleton. The format follows
 
 ### Fixed
 
+- Learn Noise in Voice Cleaner and Adaptive Gate no longer drops pieces of its recording
+  while the mixer window redraws.
 - RL-EQ settings from a newer version load with Stereo or Zero Latency in place of a channel
   or phase mode it does not know, instead of losing every band.
 - The RL-2A window is titled with its strip's name instead of a number.
