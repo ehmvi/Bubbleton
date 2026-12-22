@@ -34,7 +34,8 @@ has to keep.
 
 Threads: main/UI thread (egui, `ui::App`), audio callback (engine), MIDI mapping thread,
 Linux plugin and tray threads, instance-socket thread, short-lived workers (plugin loader for
-start-up, presets and undo; scan; RL-EQ plan builds; on Linux the reader of removed
+every external plugin: start-up, presets, undo, switching on, inserting, pasting, duplicating
+and racks, built-ins still load at once; scan; RL-EQ plan builds; on Linux the reader of removed
 plugins' states for undo).
 
 Shared state between threads:
