@@ -29,6 +29,7 @@ What changed in each version of Bubbleton. The format follows
 
 ### Fixed
 
+- Voice Cleaner keeps its forget button while it relearns the room.
 - Voice Cleaner's Learn row tooltip states how many bands it actually learned.
 - Delay compensation follows a CLAP plugin that changes its own latency.
 - Rescan reports a plugin whose path is not valid UTF-8 as such, without trying to open it.
