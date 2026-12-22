@@ -195,6 +195,9 @@ What changed in each version of Bubbleton. The format follows
   4.5:1 or more on the selection fill; orange built-in and rack names no longer vanish on it.
 - The Performance Monitor's columns are clearly apart, its load and latency numbers are
   right-aligned, and its row stripes run to the window's edge.
+- RL-2A tiles: digits too short for whole seven-segment strokes (under 18 pt) use the ordinary
+  font, digits read at 4.5:1 on the field, and unlit segments stay between 1.5:1 and 3:1. A long
+  device chain no longer makes its tiles shorter: the scroll bar runs under them.
 
 ## [0.1.0] - 2026-12-19
 
