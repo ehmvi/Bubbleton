@@ -22,40 +22,50 @@ const MIDI_TIP: &str = "MIDI Map Mode (Ctrl+M): click a control, then press a bu
 /// How long the MIDI dot stays lit after a message.
 const MIDI_LIT: Duration = Duration::from_millis(200);
 
-/// One menu entry: label (padded with its shortcut, byte for byte as the original) or a
+/// One menu entry: label (its name, then a tab and its shortcut, see [`menu_item`]) or a
 /// separator (`None`), and its action.
 type Entry = Option<(&'static str, Action, i32)>;
 
+/// A menu button for `label`: the name, and the shortcut after a tab right-aligned to the
+/// menu's edge. Every menu with shortcuts uses it, so they all line up the same way (the
+/// original padded each label with spaces, which lined up differently from menu to menu).
+pub(super) fn menu_item(label: &str) -> egui::Button<'_> {
+    match label.split_once('\t') {
+        Some((name, keys)) => egui::Button::new(name).shortcut_text(keys),
+        None => egui::Button::new(label),
+    }
+}
+
 pub const CREATE_MENU: [Entry; 3] = [
-    Some(("Insert Audio Track          Ctrl+T", Action::InsertAudio, 0)),
-    Some(("Insert MIDI Track    Ctrl+Shift+T", Action::InsertMidi, 0)),
-    Some(("Insert Return Track    Ctrl+Alt+T", Action::InsertReturn, 0)),
+    Some(("Insert Audio Track\tCtrl+T", Action::InsertAudio, 0)),
+    Some(("Insert MIDI Track\tCtrl+Shift+T", Action::InsertMidi, 0)),
+    Some(("Insert Return Track\tCtrl+Alt+T", Action::InsertReturn, 0)),
 ];
 
 pub const EDIT_MENU: [Entry; 19] = [
-    Some(("Undo                            Ctrl+Z", Action::Undo, 0)),
-    Some(("Redo                            Ctrl+Y", Action::Redo, 0)),
+    Some(("Undo\tCtrl+Z", Action::Undo, 0)),
+    Some(("Redo\tCtrl+Y", Action::Redo, 0)),
     None,
-    Some(("Copy                            Ctrl+C", Action::Copy, 0)),
-    Some(("Paste                           Ctrl+V", Action::Paste, 0)),
-    Some(("Duplicate                       Ctrl+D", Action::Duplicate, 0)),
-    Some(("Delete                          Del", Action::Delete, 0)),
-    Some(("Move Left                         ←", Action::Move, -1)),
-    Some(("Move Right                        →", Action::Move, 1)),
-    Some(("Rename                          Ctrl+R", Action::Rename, 0)),
-    Some(("Select All Tracks               Ctrl+A", Action::SelectAll, 0)),
+    Some(("Copy\tCtrl+C", Action::Copy, 0)),
+    Some(("Paste\tCtrl+V", Action::Paste, 0)),
+    Some(("Duplicate\tCtrl+D", Action::Duplicate, 0)),
+    Some(("Delete\tDel", Action::Delete, 0)),
+    Some(("Move Left\t←", Action::Move, -1)),
+    Some(("Move Right\t→", Action::Move, 1)),
+    Some(("Rename\tCtrl+R", Action::Rename, 0)),
+    Some(("Select All Tracks\tCtrl+A", Action::SelectAll, 0)),
     None,
-    Some(("Group                           Ctrl+G", Action::Group, 0)),
-    Some(("Ungroup                   Ctrl+Shift+G", Action::Ungroup, 0)),
-    Some(("Fold/Unfold Group               U", Action::Fold, 0)),
+    Some(("Group\tCtrl+G", Action::Group, 0)),
+    Some(("Ungroup\tCtrl+Shift+G", Action::Ungroup, 0)),
+    Some(("Fold/Unfold Group\tU", Action::Fold, 0)),
     None,
-    Some(("Solo Selected                   S", Action::SoloSelected, 0)),
-    Some(("(De)activate Selected           0", Action::ActiveSelected, 0)),
-    Some(("MIDI Map Mode                   Ctrl+M", Action::MapMode, 0)),
+    Some(("Solo Selected\tS", Action::SoloSelected, 0)),
+    Some(("(De)activate Selected\t0", Action::ActiveSelected, 0)),
+    Some(("MIDI Map Mode\tCtrl+M", Action::MapMode, 0)),
 ];
 
-pub const SAVE_PRESET: &str = "Save Preset                   Ctrl+S";
-pub const SAVE_PRESET_AS: &str = "Save Preset As...       Ctrl+Shift+S";
+pub const SAVE_PRESET: &str = "Save Preset\tCtrl+S";
+pub const SAVE_PRESET_AS: &str = "Save Preset As...\tCtrl+Shift+S";
 pub const LOAD_PRESET: &str = "Load Preset";
 pub const NO_PRESETS: &str = "No presets saved yet";
 pub const OPEN_PRESETS: &str = "Open Presets Folder";
@@ -72,10 +82,10 @@ pub const FOLDER_ITEMS: [(&str, FolderFn); 3] = [
 pub const FILE_HIDE: &str = if cfg!(target_os = "macos") {
     "Minimize"
 } else {
-    "Hide to Tray                   X"
+    "Hide to Tray\tX"
 };
 pub const QUIT: &str = "Quit Bubbleton";
-pub const PREFERENCES: &str = "Preferences...      Ctrl+,";
+pub const PREFERENCES: &str = "Preferences...\tCtrl+,";
 pub const OPTIONS_HIDE: &str = if cfg!(target_os = "macos") {
     "Minimize"
 } else {
@@ -139,7 +149,7 @@ fn entries(app: &mut App, ui: &mut egui::Ui, list: &[Entry]) {
                     Action::Redo => app.can_step(true),
                     _ => true,
                 };
-                if ui.add_enabled(enabled, egui::Button::new(*label)).clicked() {
+                if ui.add_enabled(enabled, menu_item(label)).clicked() {
                     queue(app, ui, *a, *p);
                 }
             }
@@ -151,10 +161,10 @@ fn entries(app: &mut App, ui: &mut egui::Ui, list: &[Entry]) {
 }
 
 fn file_menu(app: &mut App, ui: &mut egui::Ui) {
-    if ui.button(SAVE_PRESET).clicked() {
+    if ui.add(menu_item(SAVE_PRESET)).clicked() {
         queue(app, ui, Action::SavePreset, 0);
     }
-    if ui.button(SAVE_PRESET_AS).clicked() {
+    if ui.add(menu_item(SAVE_PRESET_AS)).clicked() {
         queue(app, ui, Action::SavePresetAs, 0);
     }
     ui.menu_button(LOAD_PRESET, |ui| {
@@ -179,7 +189,7 @@ fn file_menu(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     ui.separator();
-    if ui.button(FILE_HIDE).clicked() {
+    if ui.add(menu_item(FILE_HIDE)).clicked() {
         hide(ui);
     }
     if ui.button(QUIT).clicked() {
@@ -189,10 +199,10 @@ fn file_menu(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn options_menu(app: &mut App, ui: &mut egui::Ui) {
-    if ui.button(PREFERENCES).clicked() {
+    if ui.add(menu_item(PREFERENCES)).clicked() {
         queue(app, ui, Action::Preferences, 0);
     }
-    if ui.button(OPTIONS_HIDE).clicked() {
+    if ui.add(menu_item(OPTIONS_HIDE)).clicked() {
         hide(ui);
     }
 }
@@ -287,12 +297,11 @@ mod tests {
         let labels: Vec<&str> = EDIT_MENU.iter().flatten().map(|e| e.0).collect();
         assert_eq!(labels.len(), 16);
         assert_eq!(EDIT_MENU.iter().filter(|e| e.is_none()).count(), 3);
-        assert_eq!(labels[6], "Move Left                         ←");
+        assert_eq!(labels[6], "Move Left\t←");
         assert_eq!(EDIT_MENU[7].map(|e| e.2), Some(-1));
         assert_eq!(EDIT_MENU[8].map(|e| e.2), Some(1));
-        assert_eq!(SAVE_PRESET.len(), 36);
-        assert_eq!(SAVE_PRESET_AS.len(), 36);
-        assert_eq!(CREATE_MENU[1].map(|e| e.0), Some("Insert MIDI Track    Ctrl+Shift+T"));
+        assert_eq!(SAVE_PRESET, "Save Preset\tCtrl+S");
+        assert_eq!(CREATE_MENU[1].map(|e| e.0), Some("Insert MIDI Track\tCtrl+Shift+T"));
         let folders = FOLDER_ITEMS.map(|(label, dir)| (label, dir()));
         assert_eq!(
             folders.each_ref().map(|f| f.0),

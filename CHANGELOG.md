@@ -189,6 +189,8 @@ What changed in each version of Bubbleton. The format follows
   sit on the graph background in every theme.
 - Undo and Redo look disabled and do nothing when there is nothing to undo or redo, in the Edit
   menu and in the RL-EQ top bar.
+- Menu shortcuts are right-aligned the same way in every menu (File, Create, Edit, Options and
+  a strip's right-click menu) instead of being padded with spaces.
 
 ## [0.1.0] - 2026-12-19
 

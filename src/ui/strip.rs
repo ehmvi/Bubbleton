@@ -1,6 +1,7 @@
 //! One mixer strip of any kind, and the MIDI Map Mode overlay.
 //! Spec: `ui-strip`, `midi` section 2.6.
 use super::style::{col, col_a, mono, theme};
+use super::topbar::menu_item;
 use super::widgets::{self, BoxOut, TEXT_PT};
 use super::{Action, App, Cmd, ops};
 use crate::audio;
@@ -808,29 +809,29 @@ fn context_menu(app: &mut App, resp: &egui::Response, i: usize, kind: Kind) {
     let mut rename = false;
     egui::Popup::context_menu(resp).show(|ui| {
         let tracklike = matches!(kind, Kind::Track | Kind::Group);
-        if ui.button("Rename                Ctrl+R").clicked() {
+        if ui.add(menu_item("Rename\tCtrl+R")).clicked() {
             rename = true;
         }
         if tracklike {
-            if ui.button("Copy                  Ctrl+C").clicked() {
+            if ui.add(menu_item("Copy\tCtrl+C")).clicked() {
                 pick = Some(Cmd::Action(Action::Copy, 0));
                 ui.close();
             }
-            if ui.button("Paste                 Ctrl+V").clicked() {
+            if ui.add(menu_item("Paste\tCtrl+V")).clicked() {
                 pick = Some(Cmd::Action(Action::Paste, 0));
                 ui.close();
             }
-            if ui.button("Duplicate             Ctrl+D").clicked() {
+            if ui.add(menu_item("Duplicate\tCtrl+D")).clicked() {
                 pick = Some(Cmd::Action(Action::Duplicate, 0));
             }
-            if ui.button("Group Tracks          Ctrl+G").clicked() {
+            if ui.add(menu_item("Group Tracks\tCtrl+G")).clicked() {
                 pick = Some(Cmd::Action(Action::Group, 0));
             }
-            if kind == Kind::Group && ui.button("Ungroup Tracks  Ctrl+Shift+G").clicked() {
+            if kind == Kind::Group && ui.add(menu_item("Ungroup Tracks\tCtrl+Shift+G")).clicked() {
                 pick = Some(Cmd::UngroupStrip(i));
             }
         }
-        if kind != Kind::Master && ui.button("Delete                Del").clicked() {
+        if kind != Kind::Master && ui.add(menu_item("Delete\tDel")).clicked() {
             pick = Some(Cmd::DeleteStrip(i));
         }
         ui.separator();
@@ -839,13 +840,13 @@ fn context_menu(app: &mut App, resp: &egui::Response, i: usize, kind: Kind) {
             ui.close();
         }
         ui.separator();
-        if ui.button("Insert Audio Track    Ctrl+T").clicked() {
+        if ui.add(menu_item("Insert Audio Track\tCtrl+T")).clicked() {
             pick = Some(Cmd::Action(Action::InsertAudio, 0));
         }
-        if ui.button("Insert MIDI Track     Ctrl+Shift+T").clicked() {
+        if ui.add(menu_item("Insert MIDI Track\tCtrl+Shift+T")).clicked() {
             pick = Some(Cmd::Action(Action::InsertMidi, 0));
         }
-        if ui.button("Insert Return Track   Ctrl+Alt+T").clicked() {
+        if ui.add(menu_item("Insert Return Track\tCtrl+Alt+T")).clicked() {
             pick = Some(Cmd::Action(Action::InsertReturn, 0));
         }
     });
