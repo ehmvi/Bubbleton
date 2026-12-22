@@ -153,6 +153,12 @@ pub(super) fn watch_fd(fd: RawFd, events: i16, cb: Box<dyn FnMut(RawFd, i16)>) -
     })
 }
 
+/// Plugin thread only. Whether an fd watch is still registered: the loop drops the watch of
+/// a descriptor that was closed while watched.
+pub(super) fn watching(token: Token) -> bool {
+    LOOP.with(|l| l.borrow().fds.iter().any(|w| w.token == token))
+}
+
 /// Longest timer period. Periods come from plugins (VST3 `IRunLoop::registerTimer`); capping
 /// them keeps every deadline, `now + period`, far from the end of `Instant`'s range.
 const MAX_TIMER_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);

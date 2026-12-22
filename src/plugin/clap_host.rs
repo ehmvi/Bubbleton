@@ -234,8 +234,16 @@ mod linux {
         let watches = &unsafe { data(h) }.watches;
         let p = watches.plugin.load(Relaxed);
         let mut fds = watches.fds.lock();
-        if p.is_null() || fds.contains_key(&fd) {
+        if p.is_null() {
             return false;
+        }
+        // A descriptor closed while watched lost its loop watch, and the
+        // plugin may now register the reused number again.
+        if let Some(&token) = fds.get(&fd) {
+            if host_thread::watching(token) {
+                return false;
+            }
+            fds.remove(&fd);
         }
         let mut events = 0;
         if flags & 1 != 0 {
@@ -281,6 +289,39 @@ mod linux {
         };
         host_thread::remove(token);
         true
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::Arc;
+
+        #[test]
+        fn a_descriptor_dropped_by_the_loop_can_be_registered_again() {
+            let data = Arc::new(Data::default());
+            // Never called: nothing is written to the pipe.
+            data.watches.plugin.store(ptr::NonNull::dangling().as_ptr(), Relaxed);
+            let d = Arc::clone(&data);
+            let (first, twice, again) = host_thread::call(move || {
+                let host = d.host();
+                let h = ptr::from_ref(&host);
+                let mut fds = [0; 2];
+                // SAFETY: a valid out array, then CLAP calls with a live host.
+                unsafe {
+                    assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+                    let first = add_fd(h, fds[0], 1);
+                    let twice = add_fd(h, fds[0], 1);
+                    // What the loop does for a descriptor closed while watched.
+                    let token = d.watches.fds.lock()[&fds[0]];
+                    host_thread::remove(token);
+                    let again = add_fd(h, fds[0], 1) && remove_fd(h, fds[0]);
+                    libc::close(fds[0]);
+                    libc::close(fds[1]);
+                    (first, twice, again)
+                }
+            });
+            assert!(first && !twice && again);
+        }
     }
 }
 
