@@ -10,7 +10,7 @@
       cargoToml = lib.importTOML ./Cargo.toml;
       # Dynamically loaded by JACK, glutin and winit. PipeWire must supply libjack.so.0.
       runtimeLibs = pkgs: with pkgs; [
-        pipewire.jack libGL wayland libxkbcommon
+        pipewire.jack pipewire libGL wayland libxkbcommon
         libX11 libxcb libXcursor libXi libXrandr
       ];
     in {
@@ -64,6 +64,9 @@
           nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.rust-analyzer pkgs.clippy pkgs.rustfmt ];
         } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           LD_LIBRARY_PATH = lib.makeLibraryPath (runtimeLibs pkgs);
+          # Only the private server tests need pactl and a separate dummy JACK daemon.
+          JACK_TEST_ROOT = "${pkgs.jack2}";
+          PACTL = "${pkgs.pulseaudio}/bin/pactl";
         });
       });
     };
