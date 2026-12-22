@@ -2511,3 +2511,63 @@ fn range_edits_with_stale_or_empty_locations_do_nothing() {
     assert!(a.chans.iter().all(|ch| ch.s.plugins.is_empty()));
     assert!(a.status.is_empty());
 }
+
+/// A hosted plugin stand-in whose whole state is one byte.
+struct OneByte(std::sync::atomic::AtomicU8);
+
+impl device::Processor for OneByte {
+    fn prepare(&self, _: f64, _: usize) {}
+    fn process(&self, _: &mut [f32], _: &mut [f32]) {}
+    fn state(&self) -> Vec<u8> {
+        vec![self.0.load(Ordering::Relaxed)]
+    }
+    fn set_state(&self, _: &[u8]) {}
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[test]
+fn clipboard_and_undo_carry_vst2_vst3_and_clap_state_alike() {
+    for (kind, path) in [
+        (DevKind::Vst2, "/missing/fx.so"),
+        (DevKind::Vst3, "/missing/fx.vst3"),
+        (DevKind::Clap, "/missing/fx.clap"),
+    ] {
+        let mut app = abc();
+        app.begin_edits();
+        let dev = Arc::new(device::Device {
+            path: path.into(),
+            cid: String::new(),
+            name: "Fx".into(),
+            enabled: std::sync::atomic::AtomicBool::new(true),
+            kind,
+            busy_ns: Default::default(),
+            imp: Box::new(OneByte(std::sync::atomic::AtomicU8::new(7))),
+        });
+        let byte = |d: &DeviceRef, v: u8| {
+            d.imp
+                .as_any()
+                .downcast_ref::<OneByte>()
+                .unwrap()
+                .0
+                .store(v, Ordering::Relaxed)
+        };
+        app.chans[0].s.plugins.push(PluginDesc::builtin(path, "Fx"));
+        app.chans[0].live.push(Live::Dev(dev.clone()));
+        app.touch_structure();
+        app.checkpoint();
+        exec(&mut app, Cmd::CopyDev(top(0, 0)));
+        assert_eq!(app.status, "Copied Fx");
+        byte(&dev, 8);
+        exec(&mut app, Cmd::Select(1));
+        act(&mut app, Action::Paste);
+        assert_eq!(app.chans[1].s.plugins[0].state, "07", "{kind:?}: the state at Copy");
+        byte(&dev, 9);
+        app.checkpoint();
+        exec(&mut app, Cmd::DeleteDev(top(0, 0)));
+        app.checkpoint();
+        act(&mut app, Action::Undo);
+        assert_eq!(app.chans[0].s.plugins[0].state, "09", "{kind:?}: the state at Delete");
+    }
+}

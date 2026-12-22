@@ -141,7 +141,11 @@ pub fn frame(app: &mut App, ui: &mut egui::Ui) {
         ui.ctx().copy_text(label);
     }
     app.flush_engine();
-    app.finish_edits(ui.input(|i| i.pointer.any_down() || i.pointer.any_released()));
+    // One gesture is one undo entry: nothing is committed while a button is held, in this
+    // window or in an editor window, nor in the frame of its release.
+    let main = ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
+    let editors = super::device_windows::take_pointer_busy();
+    app.finish_edits(main || editors);
     super::style::draw_scanlines(ui.ctx());
 }
 
