@@ -39,6 +39,20 @@ pub fn node_name(win: u64, dir: Dir) -> String {
 }
 
 impl Dir {
+    /// Select a strip's stereo device, also used by new tracks and returns.
+    pub fn select(self, s: &mut Strip) {
+        match self {
+            Self::Play => {
+                s.input = Input::Stereo(0);
+                s.in_dev = OWN_DEVICE.into();
+            }
+            Self::Rec => {
+                s.out = Out::Ext(Input::Stereo(0));
+                s.out_dev = OWN_DEVICE.into();
+            }
+        }
+    }
+
     /// Whether this strip can currently use a device in this direction.
     pub fn active(self, s: &Strip) -> bool {
         match self {
@@ -183,5 +197,26 @@ impl Programs {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = (row, win, strip);
+    }
+}
+
+impl View {
+    /// Label of a non-empty device field in a routing combo.
+    pub fn collapsed(&self, s: &Strip, dir: Dir) -> String {
+        let dev = match dir {
+            Dir::Play => &s.in_dev,
+            Dir::Rec => &s.out_dev,
+        };
+        if dev != OWN_DEVICE {
+            return dev.clone();
+        }
+        let names = self
+            .rows
+            .iter()
+            .filter(|r| r.dir == dir && r.on.contains(&s.win))
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if names.is_empty() { "Programs".into() } else { names }
     }
 }
