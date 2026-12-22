@@ -1963,7 +1963,7 @@ fn m7_ir_capture() {
             db(lv.rms[1])
         );
         let t0 = Instant::now();
-        while ircapture::status() == "Capturing..." && t0.elapsed() < Duration::from_secs(4) {
+        while ircapture::status().starts_with("Capturing") && t0.elapsed() < Duration::from_secs(4) {
             app.tick();
             std::thread::sleep(Duration::from_millis(20));
         }

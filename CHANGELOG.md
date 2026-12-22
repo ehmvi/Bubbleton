@@ -29,6 +29,12 @@ What changed in each version of Bubbleton. The format follows
 ### Changed
 
 - The mixer draws at most about 60 frames per second and wakes less often in the tray.
+- IR Capture measures with a steady noise at -20 dB instead of a single click, which gives
+  cleaner impulse responses. A capture takes three times its Length, at least about 1 s,
+  and the status shows how long. The strip stays silent meanwhile.
+- A 24-bit capture louder than full scale is turned down to fit instead of clipping. The
+  IR Loader turns it back up. "Load IR..." switches Normalize off for a capture and back on
+  for the next ordinary file.
 
 ### Fixed
 

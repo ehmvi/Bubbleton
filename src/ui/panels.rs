@@ -799,7 +799,7 @@ fn take_dialog_answer(app: &mut App) -> bool {
     if let (Some(path), Some(dev)) = (path, dev)
         && let Some(ldr) = dev.imp.as_any().downcast_ref::<IrLoader>()
     {
-        ldr.load_ir(&path);
+        ldr.load_picked(&path);
         app.dirty = true;
     }
     false
@@ -1166,7 +1166,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         let mut app = App::blank(Session::default());
-        let devs = vec![crate::device::load(&PluginDesc::builtin(BUILTIN_TUNER, ""), 48000.0, 256).unwrap()];
+        let devs = [crate::device::load(&PluginDesc::builtin(BUILTIN_TUNER, ""), 48000.0, 256).unwrap()];
         let a4 = &devs[0].imp.params()[0];
         let mut t = 0.0;
         let mut step = |app: &mut App, ev: Vec<egui::Event>| {

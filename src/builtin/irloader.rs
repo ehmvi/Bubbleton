@@ -42,6 +42,8 @@ struct Ui {
     path: String,
     error: String,
     ir: Option<Decoded>,
+    /// The file ends with IR Capture's gain chunk.
+    capture: bool,
     /// Engine rate of the last prepare, 0 before the first one.
     sr: f64,
 }
@@ -76,6 +78,7 @@ impl IrLoader {
                 error: String::new(),
                 ir: None,
                 sr: 0.0,
+                capture: false,
             }),
             cur: Mutex::new(None),
             pending: Mutex::new(None),
@@ -88,6 +91,7 @@ impl IrLoader {
     pub fn load_ir(&self, path: &Path) {
         let mut ui = self.ui.lock();
         ui.path = path.to_string_lossy().into_owned();
+        ui.capture = wav::is_capture(path);
         match wav::read_max(path, max_read) {
             Err(e) => {
                 // The audio keeps the previous convolver until the next prepare (spec 2.7).
@@ -109,6 +113,20 @@ impl IrLoader {
                     self.post(Box::new(p));
                 }
             }
+        }
+    }
+
+    /// UI thread: the file chosen with "Load IR...". A capture has its level measured, so
+    /// Normalize goes off for it, and back on when a file that is not a capture follows one.
+    /// Restoring a session loads through [`IrLoader::load_ir`] and keeps the saved switch.
+    pub fn load_picked(&self, path: &Path) {
+        let was = self.ui.lock().capture;
+        self.load_ir(path);
+        let is = self.ui.lock().capture;
+        if is {
+            self.params[NORMALIZE].set(0.0);
+        } else if was {
+            self.params[NORMALIZE].set(1.0);
         }
     }
 
@@ -517,6 +535,59 @@ mod tests {
         let (l, r) = impulse_response(&d, 4);
         let _ = std::fs::remove_file(&p);
         assert!((l[0] - 1.0).abs() < 1e-5 && (r[0] - 1.0).abs() < 1e-5, "{l:?}");
+    }
+
+    /// A capture's gain chunk restores its level; "Load IR..." switches Normalize off for a
+    /// capture and back on for the next normal file; restoring a state keeps the saved switch.
+    #[test]
+    fn captures_apply_their_gain_and_switch_normalize() {
+        let cap = tmp("capture");
+        let plain = tmp("plain");
+        let mid = tmp("mid-chunk");
+        wav::write_capture(&cap, 48000, &[&[3.0, 0.0]], wav::Format::Pcm24, 4.0).unwrap();
+        wav::write(&plain, 48000, &[&[0.5, 0.0]], wav::Format::Float32).unwrap();
+        // The chunk is not the last one: its gain applies, but it does not count as a capture.
+        let mut b = wav::encode_capture(48000, &[&[0.5, 0.0]], wav::Format::Float32, 2.0).unwrap();
+        b.extend_from_slice(b"LIST\x04\0\0\0abcd");
+        std::fs::write(&mid, b).unwrap();
+
+        let d = IrLoader::new();
+        d.prepare(48000.0, 256);
+        d.params[NORMALIZE].set(1.0);
+        d.load_picked(&cap);
+        assert_eq!(d.params[NORMALIZE].get(), 0.0);
+        let (l, _) = impulse_response(&d, 4);
+        assert!((l[0] - 3.0).abs() < 1e-5, "{l:?}");
+        d.load_picked(&plain);
+        assert_eq!(d.params[NORMALIZE].get(), 1.0);
+        // Neither a capture before nor now: the switch stays where the user put it.
+        d.params[NORMALIZE].set(0.0);
+        d.load_picked(&mid);
+        assert_eq!(d.params[NORMALIZE].get(), 0.0);
+        let (l, _) = impulse_response(&d, 4);
+        // Stored at 0.25 and turned back up by 2.
+        assert!((l[0] - 0.5).abs() < 1e-6, "{l:?}");
+        d.params[NORMALIZE].set(1.0);
+        d.load_picked(&plain);
+        assert_eq!(d.params[NORMALIZE].get(), 1.0);
+
+        // A saved capture with Normalize on stays on when the session is restored.
+        let saved = {
+            let e = IrLoader::new();
+            e.load_ir(&cap);
+            e.params[NORMALIZE].set(1.0);
+            e.state()
+        };
+        let f = IrLoader::new();
+        f.set_state(&saved);
+        assert_eq!(f.params[NORMALIZE].get(), 1.0);
+        // A missing file is no capture: after a capture it switches Normalize back on.
+        f.params[NORMALIZE].set(0.0);
+        f.load_picked(Path::new("/nonexistent/x.wav"));
+        assert_eq!(f.params[NORMALIZE].get(), 1.0);
+        for p in [cap, plain, mid] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     #[test]
