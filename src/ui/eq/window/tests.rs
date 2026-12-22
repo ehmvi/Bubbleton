@@ -522,3 +522,45 @@ fn escape_in_a_field_only_cancels_the_typing() {
     rig.key(Key::Escape, Modifiers::NONE);
     assert!(rig.editor.selection.is_empty());
 }
+
+/// The right edge of the bottom bar's status or hint text, and the text drawn.
+fn bottom_text(out: &egui::FullOutput, starts: &str) -> (f32, String) {
+    out.shapes
+        .iter()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.job.text.starts_with(starts) => {
+                Some((t.pos.x + t.galley.rect.right(), t.galley.job.text.clone()))
+            }
+            _ => None,
+        })
+        .expect("text drawn")
+}
+
+#[test]
+fn status_and_hint_are_cut_to_the_window_never_clipped() {
+    let full = || Settings {
+        bands: vec![Band::default(); MAX_BANDS],
+        ..Settings::default()
+    };
+    let msg = "RL-EQ holds 100 bands at most.";
+    for width in [760., 1000.] {
+        let mut rig = Rig::new(full());
+        rig.size = vec2(width, 600.);
+        let (_, out) = rig.frame_out(0.016, vec![]);
+        let (right, hint) = bottom_text(&out, "Click: add a band.");
+        assert!(right <= width - 6., "{width}: hint ends at {right}");
+        assert!(hint.ends_with('…'), "{hint}");
+        rig.click(pos2(300., 200.), Modifiers::COMMAND);
+        let (_, out) = rig.frame_out(0.016, vec![]);
+        let (right, status) = bottom_text(&out, "RL-EQ holds");
+        assert!(right <= width - 6., "{width}: status ends at {right}");
+        if width < 1000. {
+            assert!(
+                status.ends_with('…') && msg.starts_with(status.trim_end_matches('…')),
+                "{status}"
+            );
+        } else {
+            assert_eq!(status, msg);
+        }
+    }
+}

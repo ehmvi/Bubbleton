@@ -119,6 +119,8 @@ What changed in each version of Bubbleton. The format follows
 - Dragging bands of an RL-EQ in Linear Phase no longer slows the windows down: the filters
   are built in the background while the curve follows the mouse at once.
 - Escape in an RL-EQ text box only cancels the typing; the selected bands stay selected.
+- The RL-EQ window's hint and status messages end with "…" when the window is too narrow,
+  instead of being cut off mid-word at the edge.
 
 - Send letters now sit beside the knobs in the expanded mixer so the arcs stay clear of the labels.
 - A NaN or infinite sample from a plugin no longer becomes full-scale DC in the Limiter, and

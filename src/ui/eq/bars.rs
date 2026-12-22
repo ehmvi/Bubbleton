@@ -6,7 +6,7 @@ use crate::{
     model::EqAnalyzer,
     ui::style::{col, mono, theme},
 };
-use eframe::egui::{self, Align2, Color32, Id, Rect, Response, Sense, Ui, pos2, vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Id, Rect, Response, Sense, Ui, pos2, vec2};
 use std::hash::Hash;
 
 const HINT: &str = "Click: add a band. Drag: move. Right-click: more. Wheel: Q (Ctrl: gain, Alt: dynamic range).";
@@ -15,6 +15,30 @@ fn label(ui: &Ui, r: Rect, text: &str, color: Color32, max: f32) {
     let size = max.min((r.width() - 2.) / (text.chars().count() as f32 * 0.61));
     ui.painter_at(r)
         .text(r.center(), Align2::CENTER_CENTER, text, mono(size), color);
+}
+
+/// `text` as it fits in `width` points in `font`: whole, or cut and ended with "…".
+pub(super) fn elide(ui: &Ui, text: &str, font: FontId, width: f32) -> String {
+    let fits = |s: String| ui.painter().layout_no_wrap(s, font.clone(), Color32::WHITE).size().x <= width;
+    if fits(text.to_owned()) {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let cut = |n: usize| chars[..n].iter().collect::<String>().trim_end().to_owned() + "…";
+    // The longest prefix that fits with the ellipsis.
+    let (mut lo, mut hi) = (0, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if fits(cut(mid)) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 && !fits("…".into()) {
+        return String::new();
+    }
+    cut(lo)
 }
 
 /// A painted button: `off` when idle, the given colour when active. Ids come
@@ -211,9 +235,13 @@ impl Editor {
         {
             self.analyzer.freeze = !self.analyzer.freeze;
         }
+        // A status message takes the hint's place. Either is cut to the space left, never
+        // clipped mid-letter by the window edge.
         let text = self.status.as_ref().map_or(HINT, |(msg, _)| msg.as_str());
+        let x = rect.left() + 614.;
+        let text = elide(ui, text, mono(10.5), rect.right() - 6. - x);
         ui.painter_at(rect).text(
-            pos2(rect.left() + 614., rect.center().y),
+            pos2(x, rect.center().y),
             Align2::LEFT_CENTER,
             text,
             mono(10.5),
