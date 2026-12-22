@@ -8,7 +8,7 @@ pub const SLOPES: [f64; 13] = [6., 12., 18., 24., 30., 36., 42., 48., 60., 72., 
 /// Filter family. A future shape falls back to a Bell without losing other bands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Shape {
-    LowShelf,
+    LowShelf = 1,
     LowCut,
     HighShelf,
     HighCut,
@@ -19,7 +19,7 @@ pub enum Shape {
     AllPass,
     #[default]
     #[serde(other)]
-    Bell,
+    Bell = 0,
 }
 
 impl Shape {

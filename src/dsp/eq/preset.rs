@@ -73,7 +73,7 @@ fn binary(data: &[u8]) -> Result<Settings, String> {
         auto_gain: values[319] >= 0.5,
         ..Settings::default()
     };
-    for v in values[..312].chunks_exact(13).filter(|v| v[0] >= 0.5) {
+    for v in values[..312].as_chunks::<13>().0.iter().filter(|v| v[0] >= 0.5) {
         s.bands.push(Band {
             on: v[1] >= 0.5,
             place: place(v[10]),

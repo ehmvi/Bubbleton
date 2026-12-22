@@ -330,6 +330,24 @@ mod tests {
     }
 
     #[test]
+    fn treble_bell_matches_closed_form_at_nyquist() {
+        for sr in [44100., 48000.] {
+            let f = Filter {
+                hz: 18000.,
+                gain: 9.,
+                q: 1.5,
+                ..Filter::default()
+            };
+            let a = amp(f.gain);
+            let x = 0.5 * sr / f.hz;
+            let u = (1. - x * x).powi(2);
+            let v = 2. * (x / f.q).powi(2);
+            let expected = ((u + v * a) / (u + v / a)).sqrt();
+            assert!((digital(f, sr, sr * 0.5) - expected).abs() < 1e-10);
+        }
+    }
+
+    #[test]
     fn passband_and_stopband() {
         for shape in [Shape::LowCut, Shape::HighCut] {
             let f = Filter {
