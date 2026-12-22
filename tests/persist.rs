@@ -127,7 +127,7 @@ fn legacy_and_current_session_fields_round_trip() {
     assert!(!plugin.folded);
     let file = d.join("session.json");
     persist::save_session_to(&file, &old).unwrap();
-    assert!(read(&file).ends_with(r#""seen_version":"0.1.0","expanded":false,"theme":"","park":true}"#));
+    assert!(read(&file).ends_with(r#""seen_version":"0.1.0","expanded":false,"theme":"","eq_analyzer":{"range":90.0,"res":2,"speed":2,"tilt":4.5},"park":true}"#));
 
     legacy["seen_version"] = "0.2.0".into();
     legacy["expanded"] = true.into();
@@ -151,7 +151,7 @@ fn legacy_and_current_session_fields_round_trip() {
     assert!(!plugins[2].folded);
     persist::save_session_to(&file, &session).unwrap();
     let text = read(&file);
-    assert!(text.ends_with(r#""seen_version":"0.2.0","expanded":true,"theme":"Warm Dark","park":false}"#));
+    assert!(text.ends_with(r#""seen_version":"0.2.0","expanded":true,"theme":"Warm Dark","eq_analyzer":{"range":90.0,"res":2,"speed":2,"tilt":4.5},"park":false}"#));
     assert!(text.contains(r#""state":"02","sidechain":3,"folded":true"#));
     assert!(text.contains(r#""name":"Strobe Tuner","enabled":false,"state":""}"#));
     assert_eq!(persist::load_session_from(&file), (session, true));
@@ -741,4 +741,17 @@ fn clap_folders_are_added_once_to_older_sessions() {
     std::fs::write(&file, r#"{"seen_version":"0.4.6","plugin_dirs":[]}"#).unwrap();
     assert!(persist::load_session_from(&file).0.plugin_dirs.is_empty());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn eq_analyzer_defaults_sequences_and_session_round_trip() {
+    let mut session: bubbleton::model::Session = serde_json::from_str(r#"{"eq_analyzer":{"tilt":3}}"#).unwrap();
+    assert_eq!(
+        serde_json::to_string(&session.eq_analyzer).unwrap(),
+        r#"{"range":90.0,"res":2,"speed":2,"tilt":3.0}"#
+    );
+    session.eq_analyzer = serde_json::from_str("[60,1,3,6]").unwrap();
+    let saved = serde_json::to_vec(&session).unwrap();
+    let loaded: bubbleton::model::Session = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(loaded.eq_analyzer, session.eq_analyzer);
 }
