@@ -235,17 +235,36 @@ pub(super) fn top_layout(width: f32, s: &Settings, range: i32, latency_ms: f64) 
     x += 6.;
     specs.push((Top::Hq, x, 84., vec!["Spectral HQ", "Spec. HQ", "HQ"]));
     specs.push((Top::Range, x + 88., 50., vec![&range_long, &range_short]));
+    let rect = |x: f32, w: f32| Rect::from_min_size(pos2(start + x * k, 6.), vec2(w * k, 18.));
+    // How far each button shortens: the first of its captions that fits at 10 pt.
+    let mut levels: Vec<usize> = specs
+        .iter()
+        .map(|(_, x, w, captions)| {
+            let w = rect(*x, *w).width();
+            captions
+                .iter()
+                .position(|c| caption_width(c.chars().count(), lo) <= w)
+                .unwrap_or(captions.len() - 1)
+        })
+        .collect();
+    // The three phase modes are one choice and shorten together, as far as the longest needs.
+    let phase = |which: Top| matches!(which, Top::Zero | Top::Natural | Top::Linear);
+    let together = specs
+        .iter()
+        .zip(&levels)
+        .filter(|((which, ..), _)| phase(*which))
+        .map(|(_, level)| *level)
+        .max()
+        .unwrap_or(0);
+    for ((which, ..), level) in specs.iter().zip(&mut levels) {
+        if phase(*which) {
+            *level = together;
+        }
+    }
     let buttons: Vec<(Top, Rect, String)> = specs
         .into_iter()
-        .map(|(which, x, w, captions)| {
-            let r = Rect::from_min_size(pos2(start + x * k, 6.), vec2(w * k, 18.));
-            let caption = captions
-                .iter()
-                .find(|c| caption_width(c.chars().count(), lo) <= r.width())
-                .or(captions.last())
-                .map_or_else(String::new, |c| (*c).to_owned());
-            (which, r, caption)
-        })
+        .zip(levels)
+        .map(|((which, x, w, captions), level)| (which, rect(x, w), captions[level].to_owned()))
         .collect();
     let font = buttons
         .iter()
@@ -423,6 +442,26 @@ mod tests {
         assert!(right + 4. <= width - 6. - readout, "readout overlaps: {l:?}");
     }
 
+    #[test]
+    fn the_three_phase_modes_shorten_together() {
+        let forms = [
+            ["Zero Latency", "Zero Lat.", "Zero"],
+            ["Natural Phase", "Natural", "Nat."],
+            ["Linear Phase", "Linear", "Lin."],
+        ];
+        for (mode, resolution) in [(Mode::ZeroLatency, 0), (Mode::NaturalPhase, 0), (Mode::LinearPhase, 3)] {
+            for width in (760..=1200).step_by(4) {
+                let l = top_layout(width as f32, &settings(mode, resolution), 12, 85.3);
+                let levels: Vec<usize> = l
+                    .buttons
+                    .iter()
+                    .filter_map(|(_, _, c)| forms.iter().find_map(|f| f.iter().position(|x| x == c)))
+                    .collect();
+                assert_eq!(levels.len(), 3, "{mode:?} at {width}: {l:?}");
+                assert!(levels.iter().all(|&i| i == levels[0]), "{mode:?} at {width}: {l:?}");
+            }
+        }
+    }
     #[test]
     fn top_bar_at_the_minimum_width_in_every_mode() {
         for (mode, resolution) in [

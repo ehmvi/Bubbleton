@@ -179,6 +179,7 @@ What changed in each version of Bubbleton. The format follows
   above it.
 - The A4 box fills the share of its value like the other value bars, so it is clearly editable.
 - The RL-EQ band bar, band box and bottom bar use one text size; a caption too long for its cell shortens its name ("Thr", "Rel") instead of shrinking.
+- The RL-EQ phase-mode buttons shorten their names together ("Zero Lat.", "Natural", "Linear"), never one alone.
 
 ## [0.1.0] - 2026-12-19
 
