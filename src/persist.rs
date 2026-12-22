@@ -37,6 +37,12 @@ pub fn load_session_from(path: &Path) -> (Session, bool) {
         }
     };
     from_windows(&mut s);
+    if !s.clap_dirs_added {
+        if model::version_newer("0.4.6", &s.seen_version) {
+            model::add_clap_dirs(&mut s.plugin_dirs);
+        }
+        s.clap_dirs_added = true;
+    }
     // Choice: a session whose strip order is broken (the preset check fails) gets the default
     // strips, so the mixer always has its Master last; everything else in the file but the
     // maps is kept.

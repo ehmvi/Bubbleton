@@ -159,7 +159,7 @@ pub(super) fn dropped_file(app: &mut App, ctx: &egui::Context, path: &std::path:
             state.extend_from_slice(path.to_string_lossy().as_bytes());
             desc.state = model::hex_encode(&state);
             desc
-        } else if p.ends_with(".vst3") || p.ends_with(".so") || p.ends_with(".vst") {
+        } else if p.ends_with(".clap") || p.ends_with(".vst3") || p.ends_with(".so") || p.ends_with(".vst") {
             PluginDesc::builtin(&path.to_string_lossy(), "")
         } else {
             return;

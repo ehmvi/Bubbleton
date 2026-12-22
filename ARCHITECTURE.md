@@ -21,6 +21,7 @@ has to keep.
 | `plugin::editor` | X11 or AppKit windows for plugin editors |
 | `plugin::vst2`, `vst2_abi` | VST2 hosting |
 | `plugin::vst3`, `vst3_host` | VST3 hosting |
+| `plugin::clap`, `clap_abi`, `clap_host` | CLAP 1.2 devices, C interface and host callbacks |
 | `plugin::scan` | plugin scan and cache |
 | `shell::*` | single instance, `--tray`, tray icon, show/hide loop, autostart, icon |
 | `ui::*` | everything drawn, and the application state `ui::App` |
@@ -57,8 +58,9 @@ Shared state between threads:
   callbacks. The reader interpolates samples when rates differ and corrects for
   clock drift. The engine receives planar channels. Core MIDI callbacks enqueue
   short messages for the output callback to deliver to tracks and mappings.
-- VST2 and VST3 bundles are resolved through Core Foundation. VST3 receives a
-  CFBundle at entry and an NSView for its editor. AppKit owns plugin windows.
+- VST2, VST3 and CLAP bundles are resolved through Core Foundation. VST3 receives a
+  CFBundle at entry. CLAP receives the bundle path and embeds its Cocoa editor
+  in an NSView. AppKit owns plugin windows.
   The main dispatch queue services calls from the loader. Never join a loader
   that is still running from the UI thread. At shutdown the UI collects plugin
   state and releases devices directly, so a hung plugin can delay quitting.
@@ -83,12 +85,18 @@ Shared state between threads:
    "stale queue" bug cannot happen). `midi_in` holds JACK MIDI port names.
 4. **MIDI track switch-off**: the release list (sustain off + note-offs) is always sent once
    when a MIDI track goes from active to inactive, even if its fader is already silent.
-5. **Linux plugins** include VST3 bundles (`Contents/x86_64-linux/*.so`) and Linux VST2 `.so` files.
+5. **Linux plugins** include CLAP shared objects (`.clap`), VST3 bundles
+   (`Contents/x86_64-linux/*.so`) and VST2 `.so` files.
    The scan lists a `.so` as VST2 only if it exports a VST2 entry symbol (checked without
    loading it). A VST3 class id stored by the Windows program is matched after swapping its
-   COM byte order. Default plugin folders: see `model::default_plugin_dirs`.
+   COM byte order. CLAP uses the descriptor id as `cid`. The plugin thread retains the
+   CLAP factory per path for the process lifetime, even when all instances are off.
+   Standard folders and Linux `CLAP_PATH` entries are added once to pre-0.4.6 sessions.
+   The `clap_dirs_added` flag prevents adding them again after a user removes them.
 6. **Linux plugin editors** are separate X11 windows (XWayland on Wayland), driven by the plugin
-   thread. VST3 gets an `IRunLoop`.
+   thread. VST3 gets an `IRunLoop`. CLAP gets the X11 parent, timer and file descriptor
+   support. The plugin thread services CLAP callbacks, restarts and parameter flushes
+   even with the editor closed.
 7. **Hide to tray** closes the window; "Show" creates it again (`eframe::run_native` is
    re-entered). The app state lives outside eframe and keeps ticking while hidden. The window
    close button and "Hide to Tray" both hide; only "Quit Bubbleton" quits. Minimising is left
@@ -121,7 +129,9 @@ Shared state between threads:
       the defaults;
     - `Engine::install` keeps ramps, held notes and loudness history of strips whose id and
       kind did not change (the original restarts them);
-    - VST3 bundles are probed in a child process during a scan (`bubbleton --probe-vst3`);
+    - VST3 and CLAP share a probe child (`bubbleton --scan-modules`). It is replaced after
+      40 modules, a crash or a 60-second timeout per module. Only successful results are
+      cached. The one-shot `--probe-vst3` command remains available for diagnostics;
     - queued VST3 edits are flushed before a state is read when no audio runs;
     - IR files: 20 s read limit, rates outside 1 kHz to 1 MHz refused, non-finite samples
       read as 0; non-finite samples never reach an output;
@@ -171,8 +181,10 @@ For a manual Nix shell, use `nix develop path:.` to bypass Git object format det
 Nix copies the entire directory into the store, so keep build output outside the checkout
 with `export CARGO_TARGET_DIR=~/.cache/bubbleton-target`.
 
-`cargo test` needs no display and no audio server. The macOS integration test builds a small VST3
-factory using the platform C compiler and runs it through the real probe child.
+`cargo test` needs no display and no audio server. The scan tests build native CLAP
+fixtures with the platform C compiler and run the actual probe child. macOS also tests
+a VST3 factory bundle. Tests calling the plugin thread directly run on Linux because
+the AppKit main queue cannot service calls from a libtest worker.
 On a Mac desktop, `cargo run --example shell_probe` checks the window lifecycle
 with a dummy mixer. Three groups of Linux tests are optional:
 

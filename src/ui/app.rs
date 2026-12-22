@@ -9,7 +9,7 @@ use crate::audio::Backend;
 use crate::device::{self, DeviceRef, Live};
 use crate::engine::{Chain, Ports, RackSlot, Slot, StripCfg};
 use crate::midi;
-use crate::model::{self, Entry, Input, Map, Out, PluginDesc, Preset, Strip, Target};
+use crate::model::{self, Input, Map, Out, PluginDesc, Preset, Strip, Target};
 use crate::persist;
 use std::collections::HashSet;
 use std::path::Path;
@@ -62,7 +62,7 @@ pub struct State {
     /// A load request not started yet.
     pending: Option<LoadWhy>,
     loader: Option<Loader>,
-    scan: Option<JoinHandle<Vec<Entry>>>,
+    scan: Option<JoinHandle<crate::plugin::scan::Report>>,
     /// Extra audio devices last given to `Backend::set_extra`.
     extra: Option<Vec<(String, bool)>>,
     /// egui context of the current window, for re-styling after a dropped theme.
@@ -81,7 +81,12 @@ pub struct State {
 /// Copies the state of the built-in devices of a chain (racks included) into their
 /// descriptions; plugins are left alone.
 fn sync_builtin_states(descs: &mut [PluginDesc], live: &[Live]) {
-    let builtin = |d: &DeviceRef| !matches!(d.kind, device::DevKind::Vst2 | device::DevKind::Vst3);
+    let builtin = |d: &DeviceRef| {
+        !matches!(
+            d.kind,
+            device::DevKind::Vst2 | device::DevKind::Vst3 | device::DevKind::Clap
+        )
+    };
     for (desc, l) in descs.iter_mut().zip(live) {
         match l {
             Live::Dev(d) if builtin(d) => desc.state = model::hex_encode(&d.imp.state()),
@@ -114,11 +119,13 @@ fn save_due(dirty: bool, edited: bool, elapsed: Duration) -> bool {
 fn plugin_edited() -> bool {
     crate::plugin::vst2::PLUGIN_EDITED.load(Ordering::Relaxed)
         || crate::plugin::vst3::PLUGIN_EDITED.load(Ordering::Relaxed)
+        || crate::plugin::clap::PLUGIN_EDITED.load(Ordering::Relaxed)
 }
 
 fn clear_plugin_edited() {
     crate::plugin::vst2::PLUGIN_EDITED.store(false, Ordering::Relaxed);
     crate::plugin::vst3::PLUGIN_EDITED.store(false, Ordering::Relaxed);
+    crate::plugin::clap::PLUGIN_EDITED.store(false, Ordering::Relaxed);
 }
 
 /// Only an active rack slot with no instance represents a load failure.
@@ -976,8 +983,8 @@ impl App {
         self.scanning = false;
         // A panicked scan changes nothing (plugins-vst2-scan 2.9).
         if let Ok(list) = h.join() {
-            self.status = format!("Found {} plugins", list.len());
-            self.sess.plugins = list;
+            self.status = list.status();
+            self.sess.plugins = list.entries;
             self.dirty = true;
         }
     }

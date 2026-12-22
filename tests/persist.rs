@@ -718,3 +718,27 @@ fn maps_are_dropped_with_replaced_strips() {
     assert_eq!(l.strips[0].name, "1 Audio");
     assert!(l.maps.is_empty(), "{:?}", l.maps);
 }
+
+#[test]
+fn clap_folders_are_added_once_to_older_sessions() {
+    let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(target_os = "linux")]
+    let system = "/usr/lib/clap";
+    #[cfg(target_os = "macos")]
+    let system = "/Library/Audio/Plug-Ins/CLAP";
+    assert!(model::default_plugin_dirs().iter().any(|d| d == system));
+    let legacy = serde_json::json!({"seen_version":"0.4.5","plugin_dirs":["/user",system]});
+    let (mut session, _, dir) = load_value("clap", &legacy);
+    assert_eq!(session.plugin_dirs[0], "/user");
+    assert_eq!(session.plugin_dirs.iter().filter(|p| *p == system).count(), 1);
+    #[cfg(target_os = "linux")]
+    assert!(session.plugin_dirs.iter().any(|d| d == "/usr/local/lib/clap"));
+    let file = dir.join("session.json");
+    session.plugin_dirs.clear();
+    session.seen_version = model::VERSION.into();
+    persist::save_session_to(&file, &session).unwrap();
+    assert!(persist::load_session_from(&file).0.plugin_dirs.is_empty());
+    std::fs::write(&file, r#"{"seen_version":"0.4.6","plugin_dirs":[]}"#).unwrap();
+    assert!(persist::load_session_from(&file).0.plugin_dirs.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}

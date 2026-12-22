@@ -86,7 +86,13 @@ fn rows(chain_target: bool, plugins: &[Entry], racks: &[(String, PathBuf)], quer
     }
     for (i, e) in plugins.iter().enumerate() {
         if keep(&e.name) {
-            let fmt = if e.vst3 { "VST3" } else { "VST2" };
+            let fmt = if e.vst3 {
+                "VST3"
+            } else if crate::device::is_clap_path(&e.path) {
+                "CLAP"
+            } else {
+                "VST2"
+            };
             v.push(Row {
                 text: format!("{}   {fmt}", e.name),
                 orange: false,

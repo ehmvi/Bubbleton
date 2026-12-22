@@ -3,6 +3,9 @@
 //! only calls the plugins' process functions.
 #[cfg(target_os = "macos")]
 mod bundle;
+pub mod clap;
+mod clap_abi;
+mod clap_host;
 #[cfg_attr(target_os = "macos", path = "editor_macos.rs")]
 pub mod editor;
 #[cfg_attr(target_os = "macos", path = "host_thread_macos.rs")]
