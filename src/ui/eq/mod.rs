@@ -3,6 +3,7 @@ mod bars;
 mod graph;
 mod interaction;
 mod menu;
+mod numeric;
 mod tile;
 mod window;
 pub(super) use window::{Editor, windows};
