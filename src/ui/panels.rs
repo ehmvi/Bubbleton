@@ -78,7 +78,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, dev: &DeviceRef,
     let rows = if dev.kind == DevKind::Tuner { &[][..] } else { params };
     for (i, p) in rows.iter().enumerate() {
         let Some(row) = row_rect(rect, i) else { break };
-        painter.text(
+        let label = painter.text(
             pos2(rect.left() + 4.0, row.center().y),
             Align2::LEFT_CENTER,
             p.name,
@@ -88,6 +88,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, dev: &DeviceRef,
         let c = ctrl_rect(rect, row);
         let id = base.with(("fx", i));
         if is_toggle(p.unit) {
+            // A toggle grows to the left, up to its label, to fit the wider of its two values
+            // ("32-bit float"), so it neither clips them nor changes width when clicked.
+            let need = [0.0, 1.0]
+                .map(|v| {
+                    let text = builtin::value_text(p.unit, v);
+                    painter
+                        .layout_no_wrap(text, mono(widgets::TEXT_PT), Color32::WHITE)
+                        .size()
+                        .x
+                        + 6.0
+                })
+                .into_iter()
+                .fold(c.width(), f32::max);
+            let left = (c.right() - need).max(label.right() + 4.0).min(c.left());
+            let c = Rect::from_min_max(pos2(left, c.top()), c.max);
             let v = p.get();
             if widgets::button(ui, c, &builtin::value_text(p.unit, v), v >= 0.5).clicked() {
                 p.set(if v >= 0.5 { 0.0 } else { 1.0 });
@@ -1429,6 +1444,48 @@ mod tests {
             assert!(clipped(&out).is_empty(), "{w}: {:?}", clipped(&out));
             if w >= 320.0 {
                 assert_eq!(hint, "Mute the strings first");
+            }
+        }
+    }
+
+    /// A toggle shows its whole value, "32-bit float" included, in the narrowest tile.
+    #[test]
+    fn toggle_values_are_never_cut() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        let loc = DevLoc {
+            strip: 0,
+            dev: 1,
+            chain: None,
+        };
+        for (path, name) in [
+            (crate::model::BUILTIN_IRCAPTURE, "IR Capture"),
+            (crate::model::BUILTIN_IRLOADER, "IR Loader"),
+        ] {
+            let dev = crate::device::load(&PluginDesc::builtin(path, name), 48000.0, 256).unwrap();
+            for v in [0.0, 1.0] {
+                for p in dev.imp.params().iter().filter(|p| is_toggle(p.unit)) {
+                    p.set(v);
+                }
+                let f = Rect::from_min_size(pos2(20.0, 20.0), vec2(crate::ui::devices::W_SMALL - 8.0, 83.0));
+                let mut out = ctx.run_ui(input(vec![], 0.0), |ui| show(&mut app, ui, f, &dev, loc, None));
+                out.textures_delta.clear();
+                let values = ["32-bit float", "24-bit", "On", "Off"];
+                let cut: Vec<String> = clipped(&out)
+                    .into_iter()
+                    .filter(|t| values.contains(&t.as_str()))
+                    .collect();
+                assert!(cut.is_empty(), "{name} at {v}: {cut:?}");
+                // The value and its row's label stay apart.
+                let texts = text_rects(&out);
+                for (value, r) in texts.iter().filter(|(t, _)| values.contains(&t.as_str())) {
+                    let label = texts
+                        .iter()
+                        .find(|(_, l)| (l.center().y - r.center().y).abs() < 2.0 && l.left() < r.left());
+                    if let Some((label, l)) = label {
+                        assert!(l.right() < r.left(), "{label} meets {value}");
+                    }
+                }
             }
         }
     }

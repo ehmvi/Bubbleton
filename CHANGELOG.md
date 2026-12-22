@@ -202,6 +202,8 @@ What changed in each version of Bubbleton. The format follows
   segments, VU blocks and meter colours at 1.5:1 or more on its field.
 - The Adaptive Gate shortens its "Mute the strings first" hint where the tile is too narrow
   for it, instead of cutting it at the edge.
+- Toggles in device tiles grow to fit their value: IR Capture's "32-bit float" is no longer
+  cut on both sides.
 
 ## [0.1.0] - 2026-12-19
 
