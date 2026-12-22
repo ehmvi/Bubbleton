@@ -28,6 +28,7 @@ pub(super) const PEAK: [f32; 37] = [
 
 // Tube response sampled every 0.1 from -6 to +3.
 #[rustfmt::skip]
+#[expect(clippy::approx_constant, reason = "1.4426 is a measured tube response sample")]
 pub(super) const TUBE: [f32; 91] = [
     -1.8433, -1.8433, -1.8433, -1.8433, -1.8433, -1.8434, -1.8436, -1.844, -1.8443, -1.8445, -1.8449, -1.845, -1.8458,
     -1.8455, -1.8414, -1.8368, -1.8305, -1.8246, -1.8199, -1.8145, -1.807, -1.7991, -1.7924, -1.7866, -1.7798,

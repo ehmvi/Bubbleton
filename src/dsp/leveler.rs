@@ -28,7 +28,7 @@ fn taper(percent: f32, table: &[f32; 37], bottom: f32) -> f32 {
 impl Settings {
     fn targets(self) -> [f32; 3] {
         [
-            taper(self.peak, &PEAK, 0.08759917) * 0.97915173,
+            taper(self.peak, &PEAK, 0.08759917) * 0.979_151_7,
             taper(self.gain, &GAIN, 0.07968013),
             self.mix * 0.01,
         ]
