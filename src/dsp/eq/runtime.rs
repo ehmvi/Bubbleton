@@ -2,6 +2,8 @@ use super::{
     Filter, MAX_BANDS, Place, Settings,
     dynamics::{Control, Envelope, Key, pick},
     filter::{Biquad, Sections, amp},
+    hq::{self, Hq},
+    spectral::Cell,
 };
 use std::f64::consts::{FRAC_PI_4, SQRT_2};
 use std::mem::swap;
@@ -82,16 +84,49 @@ pub struct Prepared {
     alpha: f64,
     controls: Vec<Control>,
     listen: Option<usize>,
+    cells: Vec<Vec<Cell>>,
+    hq: Option<Hq>,
+    delay: Vec<Frame>,
+    pos: usize,
 }
 
 impl Prepared {
+    /// Delay for host compensation and dry monitoring.
+    pub fn latency_samples(&self) -> usize {
+        self.delay.len()
+    }
+
+    fn delayed(&mut self, x: Frame) -> Frame {
+        if self.delay.is_empty() {
+            return x;
+        }
+        let y = std::mem::replace(&mut self.delay[self.pos], x);
+        self.pos = (self.pos + 1) % self.delay.len();
+        y
+    }
+
     /// Build a complete parameter change for one sample rate.
     pub fn new(mut settings: Settings, sr: f64) -> Self {
         settings.sanitize();
         let sr = if sr.is_finite() { sr.clamp(1000., 1e6) } else { 48000. };
         let alpha = 1. - (-(CHUNK as f64) / (sr * 0.012)).exp();
+        let n = hq::size(&settings, sr);
         Self {
             output: output(&settings),
+            cells: settings
+                .bands
+                .iter()
+                .map(|b| {
+                    if n == 0 && b.is_dynamic() && b.spectral {
+                        Cell::build(b, sr)
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect(),
+            hq: (n > 0).then(|| Hq::new(&settings, sr, n)),
+            delay: vec![[0.; 2]; n],
+            pos: 0,
             controls: settings.bands.iter().map(|b| Control::new(b, sr)).collect(),
             listen: settings.bands.iter().position(|b| b.on && b.solo),
             settings,
@@ -143,12 +178,24 @@ impl Engine {
                 *state = Runtime::default();
             }
         }
+        if let (Some(a), Some(b)) = (&mut next.hq, &mut self.plan.hq) {
+            a.inherit(b);
+        }
+        if self.plan.delay.len() == next.delay.len() {
+            swap(&mut next.delay, &mut self.plan.delay);
+            next.pos = self.plan.pos;
+        }
+        for (i, (a, b)) in next.settings.bands.iter().zip(&self.plan.settings.bands).enumerate() {
+            if a.f == b.f && a.density == b.density && next.cells[i].len() == self.plan.cells[i].len() {
+                swap(&mut next.cells[i], &mut self.plan.cells[i]);
+            }
+        }
         swap(&mut self.plan, next);
     }
 
     fn update(&mut self) {
         let s = &self.plan.settings;
-        for (b, state) in s.bands.iter().zip(&mut self.bands) {
+        for ((b, state), cells) in s.bands.iter().zip(&mut self.bands).zip(&mut self.plan.cells) {
             if b.on {
                 let mut f = b.scaled(s.scale);
                 state.live = if b.is_dynamic() && !b.spectral {
@@ -157,6 +204,12 @@ impl Engine {
                     0.
                 };
                 f.gain += state.live;
+                for cell in cells {
+                    let db = cell.update(b, self.plan.sr);
+                    if db.abs() > state.live.abs() {
+                        state.live = db;
+                    }
+                }
                 state.cascade.update(f, self.plan.alpha, self.plan.sr);
             }
         }
@@ -165,21 +218,28 @@ impl Engine {
     fn filter(&mut self, mut x: Frame, sc: Option<f64>) -> Frame {
         let input = x;
         let mut ms = false;
-        for ((b, state), c) in self
+        for (((b, state), c), cells) in self
             .plan
             .settings
             .bands
             .iter()
             .zip(&mut self.bands)
             .zip(&self.plan.controls)
+            .zip(&mut self.plan.cells)
         {
             if !b.on {
                 continue;
             }
-            if b.is_dynamic() && !b.spectral {
+            if b.is_dynamic() {
                 let key = if b.external { sc } else { None }.unwrap_or_else(|| pick(b.place, input));
-                let y = state.detector.run(c, key);
-                state.env.feed(c.times, y);
+                if b.spectral {
+                    for cell in &mut *cells {
+                        cell.feed(c.times, key);
+                    }
+                } else {
+                    let y = state.detector.run(c, key);
+                    state.env.feed(c.times, y);
+                }
             }
             let next = matches!(b.place, Place::Mid | Place::Side);
             if ms != next {
@@ -189,9 +249,15 @@ impl Engine {
             }
             if !matches!(b.place, Place::Right | Place::Side) {
                 x[0] = state.cascade.run(0, x[0]);
+                for cell in &mut *cells {
+                    x[0] = cell.run(0, x[0]);
+                }
             }
             if !matches!(b.place, Place::Left | Place::Mid) {
                 x[1] = state.cascade.run(1, x[1]);
+                for cell in &mut *cells {
+                    x[1] = cell.run(1, x[1]);
+                }
             }
         }
         if ms { [x[0] + x[1], x[0] - x[1]] } else { x }
@@ -207,7 +273,11 @@ impl Engine {
         if index >= self.plan.settings.bands.len() {
             return 0.;
         }
-        self.bands[index].live as f32
+        self.plan
+            .hq
+            .as_ref()
+            .and_then(|hq| hq.live(index))
+            .unwrap_or(self.bands[index].live as f32)
     }
 
     /// Process with an optional stereo detector source.
@@ -220,6 +290,10 @@ impl Engine {
             }
             self.phase = (self.phase + 1) % CHUNK;
             let mut y = self.filter(dry, sc);
+            if let Some(hq) = &mut self.plan.hq {
+                y = hq.process(&self.plan.settings, y, sc);
+            }
+            let dry = self.plan.delayed(dry);
             if let Some(i) = self.plan.listen {
                 let c = &self.plan.controls[i];
                 let keys = &mut self.bands[i].listen;

@@ -2,7 +2,9 @@
 //! audio thread can redesign a moving band without touching the allocator.
 mod dynamics;
 mod filter;
+mod hq;
 mod settings;
+mod spectral;
 pub use settings::*;
 mod response;
 mod runtime;
