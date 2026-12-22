@@ -204,6 +204,8 @@ What changed in each version of Bubbleton. The format follows
   for it, instead of cutting it at the edge.
 - Toggles in device tiles grow to fit their value: IR Capture's "32-bit float" is no longer
   cut on both sides.
+- The IR Loader and IR Capture status line fits whole under the buttons (one line, ending in
+  "…" with the full text on hover) instead of showing two pixel rows at the tile's bottom.
 
 ## [0.1.0] - 2026-12-19
 

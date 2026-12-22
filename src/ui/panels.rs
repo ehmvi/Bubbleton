@@ -720,9 +720,10 @@ fn value_bar(app: &mut App, ui: &mut egui::Ui, id: Id, c: Rect, p: &Param, tip: 
     changed
 }
 
-/// Left and right button of the IR panels' button row (fx-ir 2.8).
+/// Left and right button of the IR panels' button row (fx-ir 2.8), in the slot of a fourth
+/// row (4 pt higher than screen 24e) so the status line under them fits whole.
 fn button_rects(f: Rect) -> (Rect, Rect) {
-    let y = f.top() + 3.0 + PITCH * 3.0 + 4.0;
+    let y = f.top() + 3.0 + PITCH * 3.0;
     let w = f.width() - 8.0;
     let l = Rect::from_min_max(pos2(f.left() + 4.0, y), pos2(f.left() + 4.0 + w / 2.0 - 2.0, y + ROW_H));
     let r = Rect::from_min_max(
@@ -732,21 +733,40 @@ fn button_rects(f: Rect) -> (Rect, Rect) {
     (l, r)
 }
 
-/// Where the status line under the buttons starts, and the rect that clips it. Measured on
-/// screen 24e: the text starts 4 px below the buttons and only its rows 726 and 727 show, so
-/// the clip ends 2 px above the bottom of the field (730).
+/// Where the status line under the buttons starts, and the rect that clips it. Screen 24e put
+/// it 4 px lower and cut it to two pixel rows at the bottom of the field; it now starts just
+/// under the buttons, which sit in the fourth row's slot, so one whole line fits above the
+/// field's bottom.
 fn status_geometry(f: Rect) -> (Pos2, Rect) {
     let (l, _) = button_rects(f);
-    let clip = Rect::from_min_max(f.min, pos2(f.max.x, f.max.y - 2.0));
-    (Pos2::new(f.left() + 4.0, l.bottom() + 4.0), clip)
+    (Pos2::new(f.left() + 4.0, l.bottom() + 1.0), f)
 }
 
-/// The status line under the buttons: font 10.5, `dim`, wrapped to the inner width.
+/// The status line under the buttons: font 10.5, `dim`, one line. A longer status ends in
+/// "…" and shows whole on hover.
 fn status_line(ui: &egui::Ui, f: Rect, text: String) {
     let (pos, clip) = status_geometry(f);
     let painter = ui.painter_at(clip);
-    let galley = painter.layout(text, mono(FONT), col(theme().dim), f.width() - 8.0);
+    let mut job =
+        egui::text::LayoutJob::single_section(text.clone(), egui::TextFormat::simple(mono(FONT), col(theme().dim)));
+    job.wrap = egui::text::TextWrapping {
+        max_width: f.width() - 8.0,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = painter.layout_job(job);
+    let rect = Rect::from_min_size(pos, galley.size());
+    let elided = galley.elided;
     painter.galley(pos, galley, col(theme().dim));
+    if elided {
+        ui.interact(
+            rect,
+            ui.scope_id().with(("status", pos.x as i32, pos.y as i32)),
+            Sense::hover(),
+        )
+        .on_hover_text(text);
+    }
 }
 
 fn ir_loader(app: &mut App, ui: &mut egui::Ui, f: Rect, dev: &DeviceRef) {
@@ -1122,15 +1142,16 @@ mod tests {
         assert_eq!(tops, vec![650.0, 667.0, 684.0, 701.0]);
         let c = ctrl_rect(f, row_rect(f, 0).unwrap());
         assert_eq!((c.left(), c.right(), c.height()), (131.0, 203.0, 15.0));
-        // IR button row of screen 24e (field 418..599): 422..506 and 511..595, y 705..719.
+        // IR button row (field 418..599): 422..506 and 511..595 as on screen 24e, but at
+        // y 701..716, the fourth row's slot, 4 pt higher.
         let f2 = Rect::from_min_max(pos2(418.0, 647.0), pos2(599.0, 729.0));
         let (l, r) = button_rects(f2);
-        assert_eq!((l.left(), l.right(), l.top(), l.bottom()), (422.0, 506.5, 705.0, 720.0));
+        assert_eq!((l.left(), l.right(), l.top(), l.bottom()), (422.0, 506.5, 701.0, 716.0));
         assert_eq!((r.left(), r.right()), (510.5, 595.0));
-        // Status line of 24e (tile 625..734, field 647..730): starts at 724, clipped at 728.
+        // The status line (tile 625..734, field 647..730) starts at 717, clipped by the field.
         let f3 = Rect::from_min_max(pos2(418.0, 647.0), pos2(599.0, 730.0));
         let (pos, clip) = status_geometry(f3);
-        assert_eq!((pos.x, pos.y, clip.bottom()), (422.0, 724.0, 728.0));
+        assert_eq!((pos.x, pos.y, clip.bottom()), (422.0, 717.0, 730.0));
     }
 
     #[test]
@@ -1487,6 +1508,38 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The IR panels' status line shows whole, one line under the buttons, in the narrowest
+    /// tile at the device row's height; a longer status ends in "…".
+    #[test]
+    fn ir_status_line_is_never_cut() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        let loc = DevLoc {
+            strip: 0,
+            dev: 1,
+            chain: None,
+        };
+        for (path, name, status) in [
+            (crate::model::BUILTIN_IRLOADER, "IR Loader", "No IR loaded"),
+            (crate::model::BUILTIN_IRCAPTURE, "IR Capture", "Use two"),
+        ] {
+            let dev = crate::device::load(&PluginDesc::builtin(path, name), 48000.0, 256).unwrap();
+            // The field of a tile in the device row (109 pt tall: field 83).
+            let f = Rect::from_min_size(pos2(20.0, 20.0), vec2(crate::ui::devices::W_SMALL - 8.0, 83.0));
+            let mut out = ctx.run_ui(input(vec![], 0.0), |ui| show(&mut app, ui, f, &dev, loc, None));
+            out.textures_delta.clear();
+            assert!(clipped(&out).is_empty(), "{name}: {:?}", clipped(&out));
+            let texts = text_rects(&out);
+            let (line, r) = texts.iter().find(|(t, _)| t.starts_with(status)).expect(status);
+            let (l, _) = button_rects(f);
+            assert!(
+                r.top() >= l.bottom() && r.bottom() <= f.bottom(),
+                "{name}: {line:?} at {r:?}"
+            );
+            assert!(!line.contains('\n'), "{name}: one line");
         }
     }
 }
