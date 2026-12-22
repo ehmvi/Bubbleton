@@ -366,6 +366,8 @@ mod tests {
         let mut app = session_with_rack();
         app.top_ui.monitor.open = true;
         let ctx = egui::Context::default();
+        // The app's fonts and text sizes, which set the columns' widths.
+        crate::ui::style::apply(&ctx);
         let mut out = None;
         for k in 0..4 {
             let input = egui::RawInput {
