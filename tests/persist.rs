@@ -129,7 +129,9 @@ fn legacy_and_current_session_fields_round_trip() {
     let file = d.join("session.json");
     persist::save_session_to(&file, &old).unwrap();
     assert!(
-        read(&file).ends_with(r#""seen_version":"0.1.0","expanded":false,"theme":"","park":true,"favs":[],"hidden_racks":[]}"#)
+        read(&file).ends_with(
+            r#""seen_version":"0.1.0","expanded":false,"theme":"","park":true,"favs":[],"hidden_racks":[]}"#
+        )
     );
 
     legacy["seen_version"] = "0.2.0".into();
@@ -154,9 +156,9 @@ fn legacy_and_current_session_fields_round_trip() {
     assert!(!plugins[2].folded);
     persist::save_session_to(&file, &session).unwrap();
     let text = read(&file);
-    assert!(
-        text.ends_with(r#""seen_version":"0.2.0","expanded":true,"theme":"Warm Dark","park":false,"favs":[],"hidden_racks":[]}"#)
-    );
+    assert!(text.ends_with(
+        r#""seen_version":"0.2.0","expanded":true,"theme":"Warm Dark","park":false,"favs":[],"hidden_racks":[]}"#
+    ));
     assert!(text.contains(r#""state":"02","sidechain":3,"folded":true"#));
     assert!(text.contains(r#""name":"Strobe Tuner","enabled":false,"state":""}"#));
     assert_eq!(persist::load_session_from(&file), (session, true));

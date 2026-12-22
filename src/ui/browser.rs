@@ -2,7 +2,7 @@
 use super::style::{col, theme};
 use super::{App, BrowserTarget, Cmd};
 use crate::builtin;
-use crate::model::{Entry, PluginDesc, RACK_NAME};
+use crate::model::{Entry, PluginDesc, RACK_NAME, Session};
 use eframe::egui;
 use std::path::PathBuf;
 
@@ -18,6 +18,8 @@ pub struct State {
     cached_query: String,
     cached_chain: bool,
     cached_sig: (usize, usize, usize, usize),
+    cached_favs: Vec<String>,
+    cached_hidden_racks: Vec<String>,
     cached_racks: Vec<(String, PathBuf)>,
     cached_rows: Vec<Row>,
 }
@@ -48,12 +50,12 @@ struct Row {
     text: String,
     orange: bool,
     item: Item,
+    key: Option<String>,
+    favourite: bool,
 }
 
-/// The rows the browser shows, in order: racks (not for a chain target, so racks do not
-/// nest), the built-ins, then the catalogue in its stored order. A row is kept when its name
-/// contains the query, ignoring case; an empty query keeps every row.
-fn rows(chain_target: bool, plugins: &[Entry], racks: &[(String, PathBuf)], query: &str) -> Vec<Row> {
+/// Racks cannot nest. Favourites keep the same built-ins-then-catalogue order as other plugins.
+fn rows(chain_target: bool, sess: &Session, racks: &[(String, PathBuf)], query: &str) -> Vec<Row> {
     let q = query.to_lowercase();
     let keep = |name: &str| q.is_empty() || name.to_lowercase().contains(&q);
     let mut v = Vec::new();
@@ -63,28 +65,40 @@ fn rows(chain_target: bool, plugins: &[Entry], racks: &[(String, PathBuf)], quer
                 text: format!("{RACK_NAME}   (parallel chains)"),
                 orange: true,
                 item: Item::Rack,
+                key: None,
+                favourite: false,
             });
         }
         for (i, (stem, _)) in racks.iter().enumerate() {
-            if keep(stem) {
+            if keep(stem) && !sess.hidden_racks.contains(stem) {
                 v.push(Row {
                     text: format!("{stem}   (saved rack)"),
                     orange: true,
                     item: Item::SavedRack(i),
+                    key: None,
+                    favourite: false,
                 });
             }
         }
     }
-    for (i, (_, name)) in builtin::LIST.iter().enumerate() {
+    let first_plugin = v.len();
+    let mut plugin = |item, name: &str, tag: &str, key: String| {
+        let favourite = sess.favs.contains(&key);
+        let star = if favourite { "* " } else { "" };
+        v.push(Row {
+            text: format!("{star}{name}   {tag}"),
+            orange: matches!(item, Item::Builtin(_)),
+            item,
+            key: Some(key),
+            favourite,
+        });
+    };
+    for (i, (path, name)) in builtin::LIST.iter().enumerate() {
         if keep(name) {
-            v.push(Row {
-                text: format!("{name}   (built-in)"),
-                orange: true,
-                item: Item::Builtin(i),
-            });
+            plugin(Item::Builtin(i), name, "(built-in)", format!("{path}|"));
         }
     }
-    for (i, e) in plugins.iter().enumerate() {
+    for (i, e) in sess.plugins.iter().enumerate() {
         if keep(&e.name) {
             let fmt = if e.vst3 {
                 "VST3"
@@ -93,14 +107,54 @@ fn rows(chain_target: bool, plugins: &[Entry], racks: &[(String, PathBuf)], quer
             } else {
                 "VST2"
             };
-            v.push(Row {
-                text: format!("{}   {fmt}", e.name),
-                orange: false,
-                item: Item::Plugin(i),
-            });
+            plugin(Item::Plugin(i), &e.name, fmt, format!("{}|{}", e.path, e.cid));
         }
     }
+    v[first_plugin..].sort_by_key(|row| !row.favourite);
     v
+}
+
+fn toggle(keys: &mut Vec<String>, key: &str) {
+    if keys.iter().any(|k| k == key) {
+        keys.retain(|k| k != key);
+    } else {
+        keys.push(key.to_owned());
+    }
+}
+
+fn edit_row(app: &mut App, index: usize) {
+    let Some(row) = app.browser_ui.cached_rows.get(index) else {
+        return;
+    };
+    if let Some(key) = &row.key {
+        toggle(&mut app.sess.favs, key);
+    } else if let Item::SavedRack(i) = row.item
+        && let Some((stem, _)) = app.browser_ui.cached_racks.get(i)
+    {
+        app.sess.hidden_racks.push(stem.clone());
+    } else {
+        return;
+    }
+    app.dirty = true;
+}
+
+fn row_menu(ui: &mut egui::Ui, row: &Row) -> bool {
+    match row.item {
+        Item::Rack => false,
+        Item::SavedRack(_) => ui
+            .button("Remove from List")
+            .on_hover_text(
+                "The rack's file stays in the Racks folder (File menu). Saving a rack with this name brings it back.",
+            )
+            .clicked(),
+        _ => ui
+            .button(if row.favourite {
+                "Remove from Favorites"
+            } else {
+                "Add to Favorites"
+            })
+            .clicked(),
+    }
 }
 
 /// The description a row inserts, `None` for a catalogue index that no longer exists.
@@ -161,6 +215,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let mut open = true;
     let mut chosen = None;
+    let mut edit = None;
     let mut rescan = false;
     let scanning = app.scanning;
     let plugins = &app.sess.plugins;
@@ -202,8 +257,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 || st.cached_sig != sig
                 || st.cached_query != st.search
                 || st.cached_racks != racks
+                || st.cached_favs != app.sess.favs
+                || st.cached_hidden_racks != app.sess.hidden_racks
             {
-                st.cached_rows = rows(chain_target, plugins, &racks, &st.search);
+                st.cached_rows = rows(chain_target, &app.sess, &racks, &st.search);
+                st.cached_favs.clone_from(&app.sess.favs);
+                st.cached_hidden_racks.clone_from(&app.sess.hidden_racks);
                 st.cached_racks = racks;
                 st.cached_query.clear();
                 st.cached_query.push_str(&st.search);
@@ -220,7 +279,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 row_h,
                 st.cached_rows.len(),
                 |ui, range| {
-                    for row in &st.cached_rows[range] {
+                    for index in range {
+                        let row = &st.cached_rows[index];
                         let color = col(if row.orange { t.orange } else { t.text });
                         let mut r = ui.selectable_label(false, egui::RichText::new(&row.text).color(color));
                         if let Item::Plugin(i) = row.item
@@ -231,12 +291,23 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         if r.clicked() {
                             chosen = Some(row.item);
                         }
+                        if row.item != Item::Rack {
+                            r.context_menu(|ui| {
+                                if row_menu(ui, row) {
+                                    edit = Some(index);
+                                    ui.close();
+                                }
+                            });
+                        }
                     }
                 },
             );
         });
     if rescan {
         app.start_scan();
+    }
+    if let Some(index) = edit {
+        edit_row(app, index);
     }
     if let Some(item) = chosen {
         choose(app, target, item);
@@ -281,7 +352,10 @@ mod tests {
 
     #[test]
     fn row_texts_and_order() {
-        let c = cat();
+        let c = Session {
+            plugins: cat(),
+            ..Default::default()
+        };
         let racks = vec![
             ("GuitarRoomMic".into(), "GuitarRoomMic.bubbletonrack".into()),
             ("Microphone".into(), "Microphone.bubbletonrack".into()),
@@ -321,6 +395,81 @@ mod tests {
     }
 
     #[test]
+    fn favourites_after_visible_racks_keep_catalogue_order() {
+        let mut sess = Session {
+            plugins: cat(),
+            favs: vec![
+                "/p/max.so|".into(),
+                "/p/ZamComp.vst3|AB".into(),
+                "builtin:utility|".into(),
+            ],
+            hidden_racks: vec!["Room".into()],
+            ..Default::default()
+        };
+        sess.plugins.push(Entry {
+            name: "ZamVerb".into(),
+            path: "/p/verb.ClAp".into(),
+            cid: "org.verb".into(),
+            vst3: false,
+        });
+        let racks = vec![
+            ("Room".into(), "Room.bubbletonrack".into()),
+            ("room".into(), "room.bubbletonrack".into()),
+        ];
+        let all = rows(false, &sess, &racks, "");
+        assert_eq!(
+            texts(&all[..6]),
+            [
+                "Audio Effect Rack   (parallel chains)",
+                "room   (saved rack)",
+                "* Utility   (built-in)",
+                "* ZamComp   VST3",
+                "* ZaMaximX2   VST2",
+                "RL-EQ   (built-in)",
+            ]
+        );
+        assert!(all[2].orange && !all[3].orange);
+        assert_eq!(
+            texts(&rows(true, &sess, &racks, "ZAm")),
+            ["* ZamComp   VST3", "* ZaMaximX2   VST2", "ZamVerb   CLAP"]
+        );
+        assert!(rows(false, &sess, &racks, "*").is_empty());
+    }
+
+    #[test]
+    fn favourites_and_hidden_racks_survive_saving_without_removing_files() {
+        let dir = std::env::temp_dir().join(format!("bubbleton-browser-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("session.json");
+        let rack = dir.join("Quest.bubbletonrack");
+        let bytes = serde_json::to_vec(&PluginDesc::rack()).unwrap();
+        std::fs::write(&rack, &bytes).unwrap();
+        let mut app = App::blank(Session {
+            plugins: cat(),
+            ..Default::default()
+        });
+        app.browser_ui.cached_racks = vec![("Quest".into(), rack.clone())];
+        app.browser_ui.cached_rows = rows(false, &app.sess, &app.browser_ui.cached_racks, "quest");
+        edit_row(&mut app, 0);
+        assert!(app.dirty);
+        assert_eq!(app.sess.hidden_racks, ["Quest"]);
+        app.dirty = false;
+        app.browser_ui.cached_rows = rows(true, &app.sess, &[], "zamcomp");
+        edit_row(&mut app, 0);
+        assert!(app.dirty);
+        app.sess.strips = app.chans.iter().map(|ch| ch.s.clone()).collect();
+        crate::persist::save_session_to(&file, &app.sess).unwrap();
+        (app.sess, _) = crate::persist::load_session_from(&file);
+        assert_eq!(app.sess.favs, ["/p/ZamComp.vst3|AB"]);
+        assert!(rows(false, &app.sess, &app.browser_ui.cached_racks, "quest").is_empty());
+        assert_eq!(std::fs::read(&rack).unwrap(), bytes);
+        app.browser_ui.cached_rows = rows(true, &app.sess, &[], "");
+        edit_row(&mut app, 0);
+        assert!(app.sess.favs.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn choosing_filtered_rack_loads_its_path_and_closes() {
         let mut app = App::blank(Session::default());
         let target = BrowserTarget { strip: 2, chain: None };
@@ -329,7 +478,7 @@ mod tests {
             ("A".into(), "A.bubbletonrack".into()),
             ("B".into(), "B.bubbletonrack".into()),
         ];
-        let filtered = rows(false, &[], &app.browser_ui.cached_racks, "b");
+        let filtered = rows(false, &app.sess, &app.browser_ui.cached_racks, "b");
         choose(&mut app, target, filtered[0].item);
         assert_eq!(app.cmds, [Cmd::LoadRack(2, "B.bubbletonrack".into())]);
         assert_eq!(app.browser, None);
@@ -337,7 +486,10 @@ mod tests {
 
     #[test]
     fn filter() {
-        let c = cat();
+        let c = Session {
+            plugins: cat(),
+            ..Default::default()
+        };
         assert_eq!(
             texts(&rows(false, &c, &[], "ZAM")),
             vec!["ZamComp   VST3", "ZaMaximX2   VST2"]
