@@ -6,6 +6,10 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Sessions preserve EQ analyzer settings, strip device IDs and additional compatibility fields.
+
 ### Fixed
 
 - Send letters now sit beside the knobs in the expanded mixer so the arcs stay clear of the labels.

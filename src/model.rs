@@ -55,10 +55,40 @@ pub struct Session {
     /// Name of the current preset, or "".
     pub preset: String,
     pub seen_version: String,
+    /// Kept only for file compatibility.
+    pub count_me: bool,
+    /// Kept only for file compatibility.
+    pub setup_asked: bool,
     /// Show knobs for sends and pan on all strips.
     pub expanded: bool,
     /// Selected theme label. The colours are stored in theme.json.
     pub theme: String,
+    pub eq_analyzer: EqAnalyzer,
+    /// Allow idle strips to stop processing.
+    pub park: bool,
+    /// Kept only for file compatibility.
+    pub nag_at: u64,
+}
+
+/// Spectrum display settings shared by all RL-EQ windows.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(default)]
+pub struct EqAnalyzer {
+    pub range: f32,
+    pub res: usize,
+    pub speed: usize,
+    pub tilt: f32,
+}
+
+impl Default for EqAnalyzer {
+    fn default() -> Self {
+        Self {
+            range: 90.0,
+            res: 2,
+            speed: 2,
+            tilt: 4.5,
+        }
+    }
 }
 
 /// Audio settings. The field names are those of the Windows program so that files stay
@@ -100,6 +130,9 @@ pub struct Strip {
     /// "Audio To" device name. "" = the main device.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub out_dev: String,
+    /// Kept only for file compatibility.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub win: u64,
     /// Fader in dB. `<= -70.0` is silence.
     pub vol: f32,
     /// -1.0 (left) ..= 1.0 (right).
@@ -163,6 +196,10 @@ pub struct PluginDesc {
     /// Collapse this device in the device panel.
     #[serde(default, skip_serializing_if = "is_false")]
     pub folded: bool,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 fn is_false(value: &bool) -> bool {
@@ -390,6 +427,7 @@ impl Strip {
             },
             in_dev: String::new(),
             out_dev: String::new(),
+            win: 0,
             vol: 0.0,
             pan: 0.0,
             sends: match kind {
@@ -491,8 +529,13 @@ impl Default for Session {
             maps: Vec::new(),
             preset: String::new(),
             seen_version: String::new(),
+            count_me: true,
+            setup_asked: false,
             expanded: false,
             theme: String::new(),
+            eq_analyzer: EqAnalyzer::default(),
+            park: true,
+            nag_at: 0,
         }
     }
 }

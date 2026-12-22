@@ -37,6 +37,14 @@ pub fn load_session_from(path: &Path) -> (Session, bool) {
         }
     };
     from_windows(&mut s);
+    // An overflowing JSON number would otherwise turn into null on save.
+    let defaults = model::EqAnalyzer::default();
+    if !s.eq_analyzer.range.is_finite() {
+        s.eq_analyzer.range = defaults.range;
+    }
+    if !s.eq_analyzer.tilt.is_finite() {
+        s.eq_analyzer.tilt = defaults.tilt;
+    }
     // Choice: a session whose strip order is broken (the preset check fails) gets the default
     // strips, so the mixer always has its Master last; everything else in the file but the
     // maps is kept.

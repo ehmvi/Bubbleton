@@ -126,9 +126,12 @@ fn legacy_and_current_session_fields_round_trip() {
     assert!(!plugin.folded);
     let file = d.join("session.json");
     persist::save_session_to(&file, &old).unwrap();
-    assert!(read(&file).ends_with(r#""seen_version":"0.1.0","expanded":false,"theme":""}"#));
+    assert!(
+        read(&file)
+            .contains(r#""seen_version":"0.1.0","count_me":true,"setup_asked":false,"expanded":false,"theme":"""#)
+    );
 
-    legacy["seen_version"] = "0.2.0".into();
+    legacy["seen_version"] = "0.3.10".into();
     legacy["expanded"] = true.into();
     legacy["theme"] = "Warm Dark".into();
     legacy["strips"][0]["plugins"] = serde_json::json!([
@@ -148,11 +151,50 @@ fn legacy_and_current_session_fields_round_trip() {
     assert!(!plugins[2].folded);
     persist::save_session_to(&file, &session).unwrap();
     let text = read(&file);
-    assert!(text.ends_with(r#""seen_version":"0.2.0","expanded":true,"theme":"Warm Dark"}"#));
+    assert!(session.count_me && !session.setup_asked && session.park);
+    assert_eq!((session.nag_at, session.strips[0].win), (0, 0));
+    assert!(!text.contains(r#""win":"#));
+    assert!(text.contains(
+        r#""expanded":true,"theme":"Warm Dark","eq_analyzer":{"range":90.0,"res":2,"speed":2,"tilt":4.5},"park":true"#
+    ));
     assert!(text.contains(r#""state":"02","sidechain":3,"folded":true"#));
     assert!(text.contains(r#""name":"Strobe Tuner","enabled":false,"state":""}"#));
     assert_eq!(persist::load_session_from(&file), (session, true));
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn session_053_round_trip() {
+    // Check the wire format independently of platform-specific plugin path migration.
+    let json = r#"{"strips":[{"id":1,"kind":"Track","name":"1 Audio","color":1,"input":{"Stereo":0},"out":"Master","vol":0.0,"pan":0.0,"sends":[-70.0,-70.0],"active":true,"solo":false,"pre":false,"plugins":[{"path":"builtin:tuner","cid":"","name":"Strobe Tuner","enabled":true,"state":"0000dc43"}],"parent":0,"folded":false},
+{"id":2,"kind":"Track","name":"Discord","color":8,"input":{"Stereo":0},"out":"Master","in_dev":"Windows","win":9182736451029384756,"vol":0.0,"pan":0.0,"sends":[-70.0,-70.0],"active":true,"solo":false,"pre":false,"plugins":[],"parent":0,"folded":false},
+{"id":3,"kind":"Return","name":"Return","color":7,"input":"None","out":"Master","vol":0.0,"pan":0.0,"sends":[],"active":true,"solo":false,"pre":false,"plugins":[],"parent":0,"folded":false},
+{"id":4,"kind":"Return","name":"Return","color":10,"input":"None","out":"Master","vol":0.0,"pan":0.0,"sends":[],"active":true,"solo":false,"pre":false,"plugins":[],"parent":0,"folded":false},
+{"id":5,"kind":"Master","name":"Main","color":3,"input":"None","out":{"Ext":{"Stereo":0}},"vol":0.0,"pan":0.0,"sends":[],"active":true,"solo":false,"pre":false,"plugins":[],"parent":0,"folded":false}],
+"audio":{"asio":true,"asio_driver":"Focusrite USB ASIO","wasapi_in":"","wasapi_out":"","sr":48000,"block":128},"plugin_dirs":["C:\\Program Files\\Common Files\\VST3","C:\\Program Files\\VSTPlugins","C:\\Program Files\\Steinberg\\VSTPlugins","C:\\Program Files\\Common Files\\VST2","C:\\Program Files\\Common Files\\CLAP"],
+"plugins":[{"name":"Surge XT","path":"C:\\Program Files\\Common Files\\CLAP\\Surge XT.clap","cid":"org.surge-synth-team.surge-xt","vst3":false}],
+"autostart_set":false,"midi_in":[],"maps":[{"msg":[176,7],"target":{"Vol":1},"min":0.0,"max":1.0}],
+"preset":"","seen_version":"0.5.3","count_me":false,"setup_asked":true,"expanded":false,"theme":"Default",
+"eq_analyzer":{"range":60.0,"res":1,"speed":3,"tilt":2.5},"park":false,"favs":["builtin:eq|"],"hidden_racks":["Old"],"nag_at":123456789}"#;
+    let s: Session = serde_json::from_str(json).unwrap();
+    let encoded = serde_json::to_string(&s).unwrap();
+    assert!(encoded.contains(r#""in_dev":"Windows","win":9182736451029384756,"vol":0.0"#));
+    assert!(encoded.ends_with(r#""nag_at":123456789}"#));
+    let expected: serde_json::Value = serde_json::from_str(json).unwrap();
+    let actual = serde_json::to_value(&s).unwrap();
+    for (key, value) in expected.as_object().unwrap() {
+        // The browser owns its two optional lists.
+        if matches!(key.as_str(), "favs" | "hidden_racks") && actual.get(key).is_none() {
+            continue;
+        }
+        assert_eq!(&actual[key], value, "{key}");
+    }
+    let (loaded, _, dir) = load_value("session-053", &expected);
+    assert_eq!(loaded.strips, s.strips);
+    assert_eq!(loaded.eq_analyzer, s.eq_analyzer);
+    assert!(!loaded.count_me && loaded.setup_asked && !loaded.park);
+    assert_eq!(loaded.nag_at, s.nag_at);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn saved_racks() {
