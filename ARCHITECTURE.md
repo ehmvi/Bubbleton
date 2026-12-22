@@ -138,7 +138,7 @@ Shared state between threads:
     - queued VST3 edits are flushed before a state is read when no audio runs;
     - IR files: 20 s read limit, rates outside 1 kHz to 1 MHz refused, non-finite samples
       read as 0; non-finite samples never reach an output;
-    - IR Capture gives up when its source disappears;
+    - IR Capture gives up when its source disappears or the engine rate or block size changes;
     - audio restarts by itself when the server comes back or gets its first output device;
       a missing named output falls back to the first playback device; rate and block size
       are requested through the JACK client, never through the environment;
