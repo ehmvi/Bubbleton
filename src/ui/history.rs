@@ -190,6 +190,16 @@ impl App {
 
 impl Entry {
     fn restore(self, app: &mut App, pool: &HashMap<u64, DeviceRef>) {
+        // Racks keep the chain they show by uid, wherever the restored list puts them.
+        let shown: HashMap<u64, usize> = app
+            .dev_ui
+            .chain_sel
+            .iter()
+            .filter_map(|(&(strip, r), &c)| {
+                let p = app.chans.iter().find(|ch| ch.s.id == strip)?.s.plugins.get(r)?;
+                (p.is_rack() && p.uid != 0).then_some((p.uid, c))
+            })
+            .collect();
         let mut meters = HashMap::new();
         let mut states = HashMap::new();
         for mut ch in std::mem::take(&mut app.chans) {
@@ -262,10 +272,27 @@ impl Entry {
         app.map_ctrls.clear();
         app.browser = None;
         app.dialog_ui.save_rack = None;
-        app.dev_ui.chain_sel.clear();
+        app.dev_ui.chain_sel = app
+            .chans
+            .iter()
+            .flat_map(|ch| {
+                let shown = &shown;
+                ch.s.plugins.iter().enumerate().filter_map(move |(r, p)| {
+                    let c = *shown.get(&p.uid).filter(|_| p.is_rack())?;
+                    Some(((ch.s.id, r), c))
+                })
+            })
+            .collect();
         app.dev_ui.selection = Default::default();
         app.missing_plugins.clear();
         ops::fix_refs(app);
+        // A selected device inside a rack stays in sight.
+        if let Some(d) = app.devsel
+            && let Some((c, _)) = d.chain
+            && let Some(ch) = app.chans.get(d.strip)
+        {
+            app.dev_ui.chain_sel.insert((ch.s.id, d.dev), c);
+        }
         app.touch_structure();
         app.flush_engine();
         app.midi.set_maps(&app.sess.maps);

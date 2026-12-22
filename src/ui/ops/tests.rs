@@ -1803,6 +1803,70 @@ fn racks_keep_their_shown_chain_when_devices_move() {
     assert!(app.dev_ui.chain_sel.is_empty());
 }
 
+#[test]
+fn undo_keeps_the_chain_each_rack_shows() {
+    let mut a = racks();
+    let id = a.chans[0].s.id;
+    exec(&mut a, Cmd::AddChain(0, 1));
+    exec(&mut a, Cmd::AddChain(0, 3));
+    a.checkpoint();
+    // Rack 1 (index 1) shows chain 2, rack 3 (index 3) shows chain 2 too.
+    a.dev_ui.chain_sel.insert((id, 1), 1);
+    a.dev_ui.chain_sel.insert((id, 3), 1);
+    // An unrelated fader move, undone and redone.
+    a.chans[2].s.vol = -3.0;
+    a.touch();
+    a.checkpoint();
+    act(&mut a, Action::Undo);
+    assert_eq!(a.dev_ui.chain_sel.get(&(id, 1)), Some(&1));
+    assert_eq!(a.dev_ui.chain_sel.get(&(id, 3)), Some(&1));
+    act(&mut a, Action::Redo);
+    assert_eq!(a.dev_ui.chain_sel.get(&(id, 1)), Some(&1));
+    // Undoing a delete in front of the racks moves them: they keep their chain.
+    exec(&mut a, Cmd::DeleteDev(top(0, 0)));
+    a.checkpoint();
+    assert_eq!(a.dev_ui.chain_sel.get(&(id, 0)), Some(&1));
+    act(&mut a, Action::Undo);
+    assert_eq!(a.dev_ui.chain_sel.get(&(id, 1)), Some(&1));
+    assert_eq!(a.dev_ui.chain_sel.get(&(id, 3)), Some(&1));
+    assert_eq!(a.dev_ui.chain_sel.get(&(id, 0)), None);
+    act(&mut a, Action::Redo);
+    assert_eq!(a.dev_ui.chain_sel.get(&(id, 0)), Some(&1));
+}
+
+#[test]
+fn undo_shows_the_chain_of_the_selected_device() {
+    let mut a = racks();
+    exec(&mut a, Cmd::AddChain(0, 1));
+    exec(
+        &mut a,
+        Cmd::InsertDev(
+            BrowserTarget {
+                strip: 0,
+                chain: Some((1, 1)),
+            },
+            util("deep"),
+        ),
+    );
+    a.checkpoint();
+    let id = a.chans[0].s.id;
+    a.dev_ui.chain_sel.insert((id, 1), 1);
+    exec(&mut a, Cmd::SelectDev(inside(1, 1, 0)));
+    a.checkpoint();
+    // The user goes back to chain 1, then undoes a fader move.
+    a.dev_ui.chain_sel.insert((id, 1), 0);
+    a.chans[2].s.vol = -3.0;
+    a.touch();
+    a.checkpoint();
+    act(&mut a, Action::Undo);
+    assert_eq!(a.devsel, Some(inside(1, 1, 0)));
+    assert_eq!(
+        a.dev_ui.chain_sel.get(&(id, 1)),
+        Some(&1),
+        "the selected device is in sight"
+    );
+}
+
 fn session_json(app: &mut App) -> serde_json::Value {
     app.flush_engine();
     app.checkpoint();
