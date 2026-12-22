@@ -1,6 +1,9 @@
 //! Shared mixer device API. The main output clocks the engine on both platforms.
 #[cfg(target_os = "linux")]
 mod jack;
+pub mod programs;
+#[cfg(target_os = "linux")]
+mod pw;
 #[cfg(target_os = "linux")]
 pub use jack::*;
 
