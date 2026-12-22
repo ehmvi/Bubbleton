@@ -173,6 +173,8 @@ What changed in each version of Bubbleton. The format follows
   connections.
 - Undo no longer freezes the window while it brings back a plugin that had failed to load:
   the plugin shows as missing at once. A plugin switched on loads behind the loading screen.
+- Inserting, pasting or duplicating a plugin, and adding a saved rack with plugins, no longer
+  freezes the window while a slow plugin loads: it loads behind the loading screen.
 
 ## [0.1.0] - 2026-12-19
 

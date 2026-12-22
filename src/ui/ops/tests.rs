@@ -2829,6 +2829,9 @@ fn clipboard_and_undo_carry_vst2_vst3_and_clap_state_alike() {
         exec(&mut app, Cmd::Select(1));
         act(&mut app, Action::Paste);
         assert_eq!(app.chans[1].s.plugins[0].state, "07", "{kind:?}: the state at Copy");
+        // The pasted plugin is looked for on the loader thread (and is not found).
+        assert!(app.loading);
+        wait_for_load(&mut app);
         byte(&dev, 9);
         app.checkpoint();
         exec(&mut app, Cmd::DeleteDev(top(0, 0)));
@@ -3006,5 +3009,125 @@ mod background_loads {
         wait_for_load(&mut a);
         assert!(matches!(&a.chans[0].live[0], Live::Dev(d) if d.name == key));
         assert_eq!(a.status, "Undone (Ctrl+Y to redo)");
+    }
+
+    /// A plugin chosen in the browser (or dropped) is inserted once the loader thread has
+    /// loaded it; one that fails is left out with its message.
+    #[test]
+    fn inserting_a_plugin_loads_it_off_the_ui_thread() {
+        let key = "insert";
+        let hold = slow::hold(key);
+        let mut a = plugins(&["A"]);
+        let target = BrowserTarget { strip: 0, chain: None };
+        at_once(&mut a, |a| exec(a, Cmd::InsertDev(target, slow_desc(key))));
+        started(&mut a, key);
+        assert_eq!(dev_names(&a), ["A"], "inserted before it was loaded");
+        drop(hold);
+        wait_for_load(&mut a);
+        assert_eq!(dev_names(&a), ["A", key]);
+        assert!(matches!(&a.chans[0].live[1], Live::Dev(d) if d.name == key));
+        // The insertion is one undo step.
+        act(&mut a, Action::Undo);
+        assert_eq!(dev_names(&a), ["A"]);
+
+        let key = "insert-fail";
+        let hold = slow::hold(key);
+        let mut a = plugins(&["A"]);
+        let drop_at = Cmd::DropPlugins(top(0, 0), vec![util("New"), slow_desc(key)]);
+        at_once(&mut a, |a| exec(a, drop_at));
+        started(&mut a, key);
+        drop(hold);
+        wait_for_load(&mut a);
+        assert_eq!(dev_names(&a), ["New", "A"]);
+        assert_eq!(a.status, "Not a plugin");
+    }
+
+    #[test]
+    fn pasting_a_plugin_loads_it_off_the_ui_thread() {
+        let key = "paste";
+        let hold = slow::hold(key);
+        let mut a = abc();
+        a.chans[0].s.plugins = vec![slow_desc(key)];
+        a.chans[0].live = vec![Live::Dev(fake_plugin(&slow::path(key), 1))];
+        exec(&mut a, Cmd::CopyDev(top(0, 0)));
+        exec(&mut a, Cmd::Select(1));
+        at_once(&mut a, |a| act(a, Action::Paste));
+        assert_eq!(a.chans[1].s.plugins.len(), 1);
+        assert!(matches!(a.chans[1].live[0], Live::Unloaded));
+        started(&mut a, key);
+        drop(hold);
+        wait_for_load(&mut a);
+        assert!(matches!(&a.chans[1].live[0], Live::Dev(d) if d.name == key));
+    }
+
+    #[test]
+    fn duplicating_a_plugin_loads_it_off_the_ui_thread() {
+        // A device block.
+        let key = "duplicate-device";
+        let hold = slow::hold(key);
+        let mut a = abc();
+        a.chans[0].s.plugins = vec![slow_desc(key)];
+        a.chans[0].live = vec![Live::Dev(fake_plugin(&slow::path(key), 1))];
+        at_once(&mut a, |a| exec(a, Cmd::DuplicateDev(top(0, 0))));
+        assert_eq!(dev_names(&a), [key, key]);
+        started(&mut a, key);
+        drop(hold);
+        wait_for_load(&mut a);
+        assert!(matches!(&a.chans[0].live[1], Live::Dev(d) if d.name == key));
+
+        // A strip.
+        let key = "duplicate-strip";
+        let hold = slow::hold(key);
+        let mut a = abc();
+        a.chans[0].s.plugins = vec![slow_desc(key)];
+        a.chans[0].live = vec![Live::Dev(fake_plugin(&slow::path(key), 1))];
+        exec(&mut a, Cmd::Select(0));
+        at_once(&mut a, |a| act(a, Action::Duplicate));
+        assert_eq!(a.chans[1].s.name, "A");
+        started(&mut a, key);
+        drop(hold);
+        wait_for_load(&mut a);
+        assert!(matches!(&a.chans[1].live[0], Live::Dev(d) if d.name == key));
+    }
+
+    /// A saved rack (from a file or the browser): its built-ins at once, its plugins on the
+    /// loader thread, and the status names what is missing once that is known.
+    #[test]
+    fn a_rack_with_a_plugin_loads_it_off_the_ui_thread() {
+        let key = "rack";
+        let fail = "rack-fail";
+        let (h1, h2) = (slow::hold(key), slow::hold(fail));
+        let dir = std::env::temp_dir().join(format!("bubbleton-slow-rack-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Slow.bubbletonrack");
+        let mut rack = PluginDesc::rack();
+        rack.name = "Slow".into();
+        rack.chains.as_mut().unwrap()[0].plugins = vec![util("U"), slow_desc(key), slow_desc(fail)];
+        std::fs::write(&path, serde_json::to_vec(&rack).unwrap()).unwrap();
+        let mut a = abc();
+        at_once(&mut a, |a| exec(a, Cmd::LoadRack(0, path.clone())));
+        assert!(matches!(&a.chans[0].live[0], Live::Rack(r) if r[0][0].is_some() && r[0][1].is_none()));
+        started(&mut a, key);
+        drop((h1, h2));
+        wait_for_load(&mut a);
+        assert!(matches!(&a.chans[0].live[0], Live::Rack(r) if r[0][1].is_some() && r[0][2].is_none()));
+        assert_eq!(
+            a.status,
+            "Loaded rack 'Slow'. Not installed on this PC: rack-fail: Not a plugin"
+        );
+        assert!(a.missing_plugins.contains(&slow::path(fail)));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The same rack chosen in the browser.
+        let key = "browser-rack";
+        let hold = slow::hold(key);
+        rack.chains.as_mut().unwrap()[0].plugins = vec![slow_desc(key)];
+        let mut a = abc();
+        let target = BrowserTarget { strip: 0, chain: None };
+        at_once(&mut a, |a| exec(a, Cmd::InsertDev(target, rack)));
+        started(&mut a, key);
+        drop(hold);
+        wait_for_load(&mut a);
+        assert!(matches!(&a.chans[0].live[0], Live::Rack(r) if r[0][0].is_some()));
     }
 }

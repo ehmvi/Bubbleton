@@ -36,6 +36,8 @@ enum LoadWhy {
     /// Empty slots that should hold a device are filled; every device already live stays as
     /// it is.
     Slots(SlotWhy),
+    /// Devices from the browser or a drop, inserted once they are loaded.
+    Insert(super::ops::PendingInsert),
 }
 
 /// What put the empty slots of a [`LoadWhy::Slots`] there.
@@ -43,17 +45,23 @@ enum LoadWhy {
 pub(super) enum SlotWhy {
     /// Undo (false) or Redo (true) restored devices that are not loaded.
     Restore(bool),
-    /// A device, chain, rack or strip switched on: only failures are told.
+    /// Paste, Duplicate or a device, chain, rack or strip switched on: only failures are told.
     Edit,
+    /// A saved rack was added: its name, and the built-ins of it that could not be loaded.
+    Rack(String, Vec<String>),
 }
 
 /// What the loader thread returns: one live list per strip, in strip order, or for
-/// [`LoadWhy::Slots`] the devices of the slots it was asked for.
+/// [`LoadWhy::Slots`] the devices of the slots it was asked for, or for [`LoadWhy::Insert`]
+/// the loaded devices to insert.
 #[derive(Default)]
 struct LoadResult {
     lives: Vec<Vec<Live>>,
     restored: Vec<(Restored, Live)>,
+    inserted: Vec<(PluginDesc, super::ops::Inserted)>,
     failed: Vec<String>,
+    /// "name: error" of each failure, for the rack wording.
+    errors: Vec<String>,
     missing: HashSet<String>,
 }
 
@@ -91,8 +99,8 @@ pub struct State {
     /// Load requests not started yet, run one after the other.
     pending: VecDeque<LoadWhy>,
     loader: Option<Loader>,
-    /// Counts the session and preset loads: a slot load started before the latest one is
-    /// for strips that are gone.
+    /// Counts the session and preset loads: a slot or insert load started before the
+    /// latest one is for strips that are gone.
     epoch: u64,
     scan: Option<JoinHandle<crate::plugin::scan::Report>>,
     /// Extra audio devices last given to `Backend::set_extra`.
@@ -168,9 +176,23 @@ pub(super) fn record_failures(
     missing: &mut HashSet<String>,
     names: &mut Vec<String>,
 ) {
+    record_failures_where(descs, live, active, missing, names, &|_| true);
+}
+
+/// [`record_failures`] for the descriptions `tried` accepts.
+fn record_failures_where(
+    descs: &[PluginDesc],
+    live: &[Live],
+    active: bool,
+    missing: &mut HashSet<String>,
+    names: &mut Vec<String>,
+    tried: &dyn Fn(&PluginDesc) -> bool,
+) {
     let mut record = |p: &PluginDesc| {
-        missing.insert(p.path.clone());
-        names.push(p.name.clone());
+        if tried(p) {
+            missing.insert(p.path.clone());
+            names.push(p.name.clone());
+        }
     };
     for (d, l) in descs.iter().zip(live) {
         match l {
@@ -193,6 +215,38 @@ pub(super) fn record_failures(
 
 /// What a slot is given when its plugin failed to load before.
 pub(super) const NOT_FOUND: &str = "Plugin not found";
+
+/// [`record_failures`] for a chain whose built-ins alone were loaded: the empty plugin slots
+/// are waiting for the loader thread, not missing.
+pub(super) fn record_builtin_failures(
+    descs: &[PluginDesc],
+    live: &[Live],
+    active: bool,
+    missing: &mut HashSet<String>,
+    names: &mut Vec<String>,
+) {
+    record_failures_where(descs, live, active, missing, names, &|p| device::is_builtin(&p.path));
+}
+
+/// Forgets the earlier failures of the plugins of `descs`, racks included: adding a plugin
+/// again looks for it again (an Undo does not).
+pub(super) fn retry_plugins(descs: &[PluginDesc], missing: &mut HashSet<String>) {
+    for d in descs {
+        missing.remove(&d.path);
+        for c in d.chains.iter().flatten() {
+            retry_plugins(&c.plugins, missing);
+        }
+    }
+}
+
+/// The status after a saved rack was added, with the devices of it that could not be loaded.
+fn rack_status(name: &str, errors: &[String]) -> String {
+    let mut status = format!("Loaded rack '{name}'");
+    if !errors.is_empty() {
+        status.push_str(&format!(". Not installed on this PC: {}", errors.join(", ")));
+    }
+    status
+}
 
 /// A replacement for a single slot, or None when its current instance should stay as it is.
 /// A plugin that should run is never loaded here, on the UI thread, where a slow one would
@@ -750,16 +804,22 @@ impl App {
             }
         };
         let (sr, block) = self.rate_block();
-        let Some(ch) = self.chans.get_mut(strip) else { return };
+        let Some(active) = self.chans.get(strip).map(|ch| ch.s.active) else {
+            return;
+        };
         let descs = std::slice::from_ref(&rack);
         let mut errors = Vec::new();
-        let live = device::load_chain_active(descs, ch.s.active, sr, block, &mut errors);
-        record_failures(descs, &live, ch.s.active, &mut self.missing_plugins, &mut Vec::new());
-        self.status = format!("Loaded rack '{}'", rack.name);
-        if !errors.is_empty() {
-            self.status
-                .push_str(&format!(". Not installed on this PC: {}", errors.join(", ")));
+        // Its plugins are loaded on the loader thread, which then tells what is missing.
+        let plugins = device::wants_plugin(descs, active);
+        let live = device::load_builtins_active(descs, active, sr, block, &mut errors);
+        record_builtin_failures(descs, &live, active, &mut self.missing_plugins, &mut Vec::new());
+        if plugins {
+            retry_plugins(descs, &mut self.missing_plugins);
+            self.request_load(LoadWhy::Slots(SlotWhy::Rack(rack.name.clone(), errors)));
+        } else {
+            self.status = rack_status(&rack.name, &errors);
         }
+        let Some(ch) = self.chans.get_mut(strip) else { return };
         let dev = ch.s.plugins.len();
         ch.s.plugins.push(rack);
         ch.live.extend(live);
@@ -986,6 +1046,20 @@ impl App {
         true
     }
 
+    /// Fills, on the loader thread, the plugin slots an edit has just left empty (Paste,
+    /// Duplicate), forgetting earlier failures of those plugins.
+    pub(super) fn load_added(&mut self, descs: &[PluginDesc]) {
+        retry_plugins(descs, &mut self.missing_plugins);
+        if !self.slots_queued() {
+            self.request_load(LoadWhy::Slots(SlotWhy::Edit));
+        }
+    }
+
+    /// Inserts devices once the loader thread has loaded them (see `ops::insert_devices`).
+    pub(super) fn load_insert(&mut self, insert: super::ops::PendingInsert) {
+        self.request_load(LoadWhy::Insert(insert));
+    }
+
     /// True when a slot load is waiting or running: it fills every empty slot it finds.
     fn slots_queued(&self) -> bool {
         let slots = |w: &LoadWhy| matches!(w, LoadWhy::Slots(_));
@@ -1020,13 +1094,16 @@ impl App {
             // A stale load is dropped: a session or preset load replaced its strips.
             if l.epoch == self.core.epoch {
                 let slots = matches!(l.why, LoadWhy::Slots(_));
+                let insert = matches!(l.why, LoadWhy::Insert(_));
                 match res {
+                    // An insert finds its strip by id.
+                    Ok(result) if insert => self.install(result, l.why, l.rate),
                     Ok(result) if l.shape == self.shape() && (slots || result.lives.len() == self.chans.len()) => {
                         self.install(result, l.why, l.rate);
                     }
                     Ok(_) => self.core.pending.push_front(l.why),
-                    // Each slot's load is caught on its own; nothing to mark here.
-                    Err(_) if slots => self.finish_load(Vec::new(), l.why),
+                    // Each slot's or inserted device's load is caught on its own; nothing to mark.
+                    Err(_) if slots || insert => self.finish_load(Vec::new(), l.why),
                     Err(_) => {
                         // A panicking plugin load: mark everything missing rather than retry.
                         for c in &mut self.chans {
@@ -1074,10 +1151,25 @@ impl App {
                             Err(e) => {
                                 result.missing.insert(job.desc.path.clone());
                                 result.failed.push(job.desc.name.clone());
+                                result.errors.push(format!("{}: {e}", job.desc.name));
                                 Live::Missing(e)
                             }
                         };
                         result.restored.push((job, live));
+                    }
+                    result
+                })
+            }
+            LoadWhy::Insert(insert) => {
+                let insert = insert.clone();
+                Box::new(move || {
+                    let mut result = LoadResult::default();
+                    for mut desc in insert.devices {
+                        let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            super::ops::load_inserted(&mut desc, insert.active, rate)
+                        }))
+                        .unwrap_or_else(|_| super::ops::Inserted::failed("Could not load"));
+                        result.inserted.push((desc, loaded));
                     }
                     result
                 })
@@ -1118,6 +1210,26 @@ impl App {
 
     fn install(&mut self, result: LoadResult, why: LoadWhy, rate: (f64, usize)) {
         let now = self.rate_block();
+        if let LoadWhy::Insert(insert) = &why {
+            let mut devices = result.inserted;
+            if now != rate {
+                for (_, loaded) in &mut devices {
+                    loaded.prepare(now);
+                }
+            }
+            // The strip may have moved; one that is gone takes nothing.
+            let strip = match self.chans.get(insert.target.strip) {
+                Some(ch) if ch.s.id == insert.strip_id => Some(insert.target.strip),
+                _ => self.chans.iter().position(|ch| ch.s.id == insert.strip_id),
+            };
+            if let Some(strip) = strip {
+                let target = super::BrowserTarget { strip, ..insert.target };
+                super::ops::insert_loaded(self, target, insert.gap, devices);
+                super::ops::fix_refs(self);
+            }
+            self.finish_load(Vec::new(), why);
+            return;
+        }
         if matches!(why, LoadWhy::Slots(_)) {
             for (job, live) in result.restored {
                 if let Live::Dev(d) = &live {
@@ -1153,7 +1265,12 @@ impl App {
                 }
             }
             self.missing_plugins.extend(result.missing);
-            self.finish_load(result.failed, why);
+            let failed = match why {
+                // The rack wording names each device with its error.
+                LoadWhy::Slots(SlotWhy::Rack(..)) => result.errors,
+                _ => result.failed,
+            };
+            self.finish_load(failed, why);
             return;
         }
         self.missing_plugins = result.missing;
@@ -1206,6 +1323,13 @@ impl App {
                 }
                 self.rebuild_engine();
             }
+            LoadWhy::Slots(SlotWhy::Rack(name, mut errors)) => {
+                errors.extend(failed);
+                self.status = rack_status(&name, &errors);
+                self.rebuild_engine();
+            }
+            // `ops::insert_loaded` told the outcome.
+            LoadWhy::Insert(_) => self.rebuild_engine(),
         }
         self.checkpoint();
     }
@@ -2451,6 +2575,59 @@ mod tests {
             assert_eq!(app.chans[0].s.vol, 0.0);
             install(&app);
             assert!(engine_out(&app) > 0.4, "the preset's strip is loud again");
+        }
+    }
+
+    /// A preset's and the session's plugins load on the loader thread: applying either returns
+    /// at once, with the overlay up, and a slot load queued before a preset is dropped.
+    #[test]
+    fn preset_and_session_plugins_load_off_the_ui_thread() {
+        use crate::device::slow;
+        for (key, start) in [("preset", false), ("session", true)] {
+            let hold = slow::hold(key);
+            let mut app = default_app();
+            let mut strip = app.chans[0].s.clone();
+            strip.plugins = vec![PluginDesc::builtin(&slow::path(key), key)];
+            let t = Instant::now();
+            if start {
+                app.chans[0].s = strip;
+                app.request_load(LoadWhy::Start);
+            } else {
+                app.request_load(LoadWhy::Slots(SlotWhy::Edit));
+                app.apply_preset(
+                    "Slow",
+                    Preset {
+                        strips: vec![strip],
+                        maps: Vec::new(),
+                    },
+                );
+                assert_eq!(app.core.pending, [LoadWhy::Preset("Slow".into())]);
+            }
+            app.core.ticks = 2;
+            app.poll_loader();
+            assert!(t.elapsed() < Duration::from_secs(1), "{key}: waited {:?}", t.elapsed());
+            assert!(app.loading && app.core.loader.is_some());
+            for _ in 0..200 {
+                if slow::started(key) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(slow::started(key), "{key}");
+            drop(hold);
+            if start {
+                // Not installed: the end of a start-up load starts audio, which a test must
+                // never do. The loader thread is left to finish.
+                for _ in 0..400 {
+                    if app.core.loader.as_ref().is_some_and(|l| l.handle.is_finished()) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                continue;
+            }
+            tick_until(&mut app, |a| !a.loading);
+            assert!(matches!(&app.chans[0].live[0], Live::Dev(d) if d.name == key), "{key}");
         }
     }
 }

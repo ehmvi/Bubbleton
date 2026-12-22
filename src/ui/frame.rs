@@ -606,6 +606,16 @@ mod headless {
         let text = dir.join("notes.txt");
         std::fs::write(&text, b"hello").unwrap();
         drop(&mut app, text.clone(), 0.4);
+        // Tried on the loader thread, behind the overlay.
+        assert!(app.loading);
+        for i in 0..400 {
+            let mut out = ctx.run_ui(input(0.41 + i as f64 * 0.001, vec![]), |ui| frame(&mut app, ui));
+            out.textures_delta.clear();
+            if !app.loading {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert_eq!(app.status, format!("Could not load {}", text.display()));
         assert_eq!(app.chans[1].s.plugins.len(), 1);
         // A Live theme that cannot be read.
@@ -639,6 +649,14 @@ mod headless {
         }
         let mut out = ctx.run_ui(raw, |ui| frame(&mut app, ui));
         out.textures_delta.clear();
+        for i in 0..400 {
+            let mut out = ctx.run_ui(input(0.71 + i as f64 * 0.001, vec![]), |ui| frame(&mut app, ui));
+            out.textures_delta.clear();
+            if !app.loading {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert_eq!(app.sess.theme, "Green");
         assert_eq!(app.status, format!("Could not load {}", text.display()));
         assert!(crate::paths::themes_dir().join("Green.json").is_file());

@@ -283,6 +283,37 @@ pub fn load_chain_active(
 /// Load a strip with its activation state.
 pub use load_chain_active as load_chain_for_strip;
 
+/// [`load_chain_active`] for the built-in devices only: plugin slots stay empty
+/// (`Live::Unloaded`, or `None` in a rack) for the loader thread to fill.
+pub fn load_builtins_active(
+    descs: &[PluginDesc],
+    strip_active: bool,
+    sr: f64,
+    max_block: usize,
+    errors: &mut Vec<String>,
+) -> Vec<Live> {
+    load_slots_where(
+        descs,
+        Some(strip_active),
+        &|d| is_builtin(&d.path),
+        sr,
+        max_block,
+        errors,
+    )
+}
+
+/// True when a chain holds a plugin (not a built-in) that should be running, racks included.
+pub fn wants_plugin(descs: &[PluginDesc], strip_active: bool) -> bool {
+    descs.iter().any(|d| match &d.chains {
+        Some(chains) => chains.iter().any(|c| {
+            c.plugins.iter().any(|p| {
+                !p.is_rack() && !is_builtin(&p.path) && should_load(strip_active, p.enabled, d.enabled, c.active)
+            })
+        }),
+        None => !is_builtin(&d.path) && should_load(strip_active, d.enabled, true, true),
+    })
+}
+
 fn load_slots(
     descs: &[PluginDesc],
     strip_active: Option<bool>,
@@ -290,8 +321,20 @@ fn load_slots(
     max_block: usize,
     errors: &mut Vec<String>,
 ) -> Vec<Live> {
-    let wanted =
-        |d: &PluginDesc, rack, chain| strip_active.is_none_or(|active| should_load(active, d.enabled, rack, chain));
+    load_slots_where(descs, strip_active, &|_| true, sr, max_block, errors)
+}
+
+fn load_slots_where(
+    descs: &[PluginDesc],
+    strip_active: Option<bool>,
+    now: &dyn Fn(&PluginDesc) -> bool,
+    sr: f64,
+    max_block: usize,
+    errors: &mut Vec<String>,
+) -> Vec<Live> {
+    let wanted = |d: &PluginDesc, rack, chain| {
+        now(d) && strip_active.is_none_or(|active| should_load(active, d.enabled, rack, chain))
+    };
     let one = |d: &PluginDesc, errors: &mut Vec<String>| match load(d, sr, max_block) {
         Ok(dev) => Ok(dev),
         Err(e) => {
