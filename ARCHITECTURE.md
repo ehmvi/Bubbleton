@@ -10,9 +10,9 @@ has to keep.
 | --- | --- |
 | `model` | serialised types, palette, theme, id repair, hex |
 | `paths`, `persist` | file locations; reading and writing session, presets, theme, scan cache |
-| `dsp::*` | gain/pan/fader laws, LUFS, limiter, utility, adaptive gate, strobe tuner, WAV, sinc resampler, convolver |
+| `dsp::*` | gain/pan/fader laws, LUFS, RL-2A leveler, limiter, utility, adaptive gate, strobe tuner, WAV, sinc resampler, convolver |
 | `device` | the `Device` shared by UI and engine; `Processor` trait; `Live`; loading a chain |
-| `builtin::*` | Limiter, Utility, Adaptive Gate, IR Loader, IR Capture, Strobe Tuner as devices |
+| `builtin::*` | RL-2A, Limiter, Utility, Adaptive Gate, IR Loader, IR Capture, Strobe Tuner as devices |
 | `engine` | the mixer: routing, sidechain history rings, latency compensation, topological order, ramps, sends, solo, meters, racks, MIDI tracks |
 | `audio` | JACK on Linux, Core Audio and Core MIDI on macOS |
 | `midi` | message routing, mapping thread, mapping rules, texts |
@@ -23,6 +23,8 @@ has to keep.
 | `plugin::scan` | plugin scan and cache |
 | `shell::*` | single instance, `--tray`, tray icon, show/hide loop, autostart, icon |
 | `ui::*` | everything drawn, and the application state `ui::App` |
+| `ui::device_windows` | immediate egui viewports for built-in editors, one per live device |
+| `ui::leveler` | shared RL-2A controls and meters for the tile and editor |
 
 Threads: main/UI thread (egui, `ui::App`), audio callback (engine), MIDI mapping thread,
 Linux plugin and tray threads, instance-socket thread, short-lived workers (plugin loader, scan).
@@ -80,6 +82,8 @@ Shared state between threads:
    re-entered). The app state lives outside eframe and keeps ticking while hidden. The window
    close button and "Hide to Tray" both hide; only "Quit Bubbleton" quits. Minimising is left
    to the window manager (it does not hide).
+   The app keeps built-in editor state across eframe runs. Editors hold weak device
+   references and reopen only for instances still in a strip or rack.
 8. **No update check** and no "Update available" link (no network access at all).
 9. **Linux autostart** is an XDG autostart file; the Preferences text is "Start at login (in the
    tray)". It is still switched on at the first run, as in the original.

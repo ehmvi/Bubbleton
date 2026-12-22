@@ -6,6 +6,12 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **RL-2A** is a built-in tube-style leveling compressor with Comp and Limit modes,
+  HF emphasis and a dry/wet mix. Click the gain reduction or output meter
+  to open a larger, resizable window.
+
 ### Fixed
 
 - Send letters now sit beside the knobs in the expanded mixer so the arcs stay clear of the labels.
