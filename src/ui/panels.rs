@@ -35,6 +35,7 @@ const HINT_CAPTURE: &str = "Use two: IR Capture, then the plugin to copy, then I
 #[derive(Default)]
 pub struct State {
     pub(super) levelers: super::device_windows::Windows<()>,
+    pub(super) eqs: super::device_windows::Windows<super::eq::Editor>,
     /// Per-gate trigger level in dB and last display time.
     triggers: std::collections::HashMap<usize, (f32, f64)>,
     /// The value bar whose typed entry is open, with its edit buffer and whether it still has to
@@ -93,16 +94,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, dev: &DeviceRef,
         }
     }
     match dev.kind {
-        DevKind::Eq => {
-            painter.text(rect.center(), Align2::CENTER_CENTER, "RL-EQ", mono(FONT), col(t.text));
-            painter.text(
-                rect.center_bottom() - vec2(0., 6.),
-                Align2::CENTER_BOTTOM,
-                "Click to open",
-                mono(FONT),
-                col(t.dim),
-            );
-        }
+        DevKind::Eq => super::eq::tile(&painter, rect, dev),
         DevKind::Gate => {
             if let Some(gate) = gate {
                 gate_panel(app, ui, rect, gate, loc, sidechain);

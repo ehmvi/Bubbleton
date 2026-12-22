@@ -812,7 +812,8 @@ fn device_tile(app: &mut App, ui: &mut egui::Ui, ctx: &RowCtx, r: Rect, loc: Dev
 fn device_body(app: &mut App, ui: &mut egui::Ui, id: Id, f: Rect, loc: DevLoc, v: &DevView) {
     let t = style::theme();
     let mut area = f;
-    if let Body::Plugin(dev) = &v.body
+    if let Body::Plugin(dev) | Body::Builtin(dev) = &v.body
+        && (matches!(v.body, Body::Plugin(_)) || dev.kind == DevKind::Eq)
         && dev.imp.has_sidechain()
     {
         let row = Rect::from_min_max(pos2(f.left() + 4.0, f.bottom() - 21.0), f.max - vec2(4.0, 4.0));
@@ -850,6 +851,9 @@ fn device_body(app: &mut App, ui: &mut egui::Ui, id: Id, f: Rect, loc: DevLoc, v
             }
         }
         Body::Builtin(dev) => {
+            if dev.kind == DevKind::Eq && body.clicked() && ui.input(|i| !i.modifiers.shift && !i.modifiers.command) {
+                app.panel_ui.eqs.open(ui.ctx(), dev);
+            }
             if dev.kind == DevKind::Leveler && body.on_hover_text("Click for a bigger window").clicked() {
                 app.panel_ui.levelers.open(ui.ctx(), dev);
             }
@@ -860,7 +864,7 @@ fn device_body(app: &mut App, ui: &mut egui::Ui, id: Id, f: Rect, loc: DevLoc, v
                 clip.max.y += 4.0;
             }
             bui.shrink_clip_rect(clip);
-            panels::show(app, &mut bui, f, dev, loc, v.sidechain);
+            panels::show(app, &mut bui, area, dev, loc, v.sidechain);
         }
     }
 }
