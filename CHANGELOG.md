@@ -198,6 +198,8 @@ What changed in each version of Bubbleton. The format follows
 - RL-2A tiles: digits too short for whole seven-segment strokes (under 18 pt) use the ordinary
   font, digits read at 4.5:1 on the field, and unlit segments stay between 1.5:1 and 3:1. A long
   device chain no longer makes its tiles shorter: the scroll bar runs under them.
+- Imported .ask themes keep black labels on lit buttons at 4.5:1, and the RL-2A's unlit
+  segments, VU blocks and meter colours at 1.5:1 or more on its field.
 
 ## [0.1.0] - 2026-12-19
 

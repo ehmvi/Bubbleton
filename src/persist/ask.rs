@@ -149,6 +149,9 @@ fn mix(a: Rgb, b: Rgb, f: f32) -> Rgb {
 const MIN_TEXT: f32 = 4.5;
 /// WCAG contrast of dim text, accents and inactive marks on the surfaces.
 const MIN_MARK: f32 = 3.0;
+/// Contrast of the RL-2A's unlit segments and VU blocks (`off`) and its meter colours on the
+/// field they are drawn on: enough to show the scale.
+const MIN_UNLIT: f32 = 1.5;
 
 /// Bubbleton's own rule after the mapping, which only measures luminance distances and so
 /// leaves dim text and accents near 1.5:1 on light and mid-grey themes. Each colour gets the
@@ -156,12 +159,16 @@ const MIN_MARK: f32 = 3.0;
 /// its HSL lightness; hue and saturation stay.
 /// - `text` 4.5:1 on the five surfaces. It moves away from them, on its own side; when even
 ///   white or black is not enough, the surfaces that still fail move away from it instead.
-/// - `dim`, `orange`, `amber`, `cyan`, `solo` and `map` 3:1 on the surfaces. `orange` and
-///   `solo` also fill lit buttons under black labels, so a lightness that keeps those at 4.5:1
-///   is preferred where one exists; `amber` follows `orange`.
+/// - `dim`, `cyan` and `map` 3:1 on the surfaces.
+/// - `orange`, `amber` and `solo` fill lit buttons under black labels, which keep 4.5:1 on
+///   them. They get 3:1 on the surfaces where a lightness allows both; where none does (light
+///   themes with a mid-tone surface) the label wins, and they keep 1.5:1 on the field, where
+///   the RL-2A draws its warning segments. `amber` follows `orange`.
 /// - `teal` (selection) and `off` (buttons) are fills under the text: the text keeps 4.5:1 on
 ///   them, and they get 3:1 on the surfaces where a lightness allows both. On dark themes none
 ///   does, and the text wins: they then stay as close to the surfaces as the mapping put them.
+///   `off` is also the RL-2A's unlit segments and VU blocks on the field, so it keeps 1.5:1
+///   there.
 fn readable(t: &mut Theme) {
     let lighter = rel_lum(t.text) >= rel_lum(t.strip_bg);
     let (text_side, other_side) = if lighter {
@@ -195,19 +202,25 @@ fn readable(t: &mut Theme) {
         *c = lighten(*c, Side::Either, mark).unwrap_or(*c);
     }
     let under_black = |c: Rgb| contrast(c, BLACK) >= MIN_TEXT;
-    // Amber goes with orange, so the two stay alike as the mapping made them.
+    let field = t.field;
+    let on_field = |c: Rgb| contrast(c, field) >= MIN_UNLIT;
+    // Amber goes with orange, so the two stay alike as the mapping made them. Always found:
+    // white is 21:1 from the black labels.
     for c in [&mut t.orange, &mut t.amber, &mut t.solo] {
         *c = lighten(*c, Side::Either, |c| mark(c) && under_black(c))
-            .or_else(|| lighten(*c, Side::Either, mark))
+            .or_else(|| lighten(*c, Side::Either, |c| under_black(c) && on_field(c)))
+            .or_else(|| lighten(*c, Side::Either, under_black))
             .unwrap_or(*c);
     }
     let text = t.text;
     let under_text = |c: Rgb| contrast(c, text) >= MIN_TEXT;
-    for c in [&mut t.teal, &mut t.off] {
-        *c = lighten(*c, Side::Either, |c| mark(c) && under_text(c))
-            .or_else(|| lighten(*c, Side::Either, under_text))
-            .unwrap_or(*c);
-    }
+    t.teal = lighten(t.teal, Side::Either, |c| mark(c) && under_text(c))
+        .or_else(|| lighten(t.teal, Side::Either, under_text))
+        .unwrap_or(t.teal);
+    t.off = lighten(t.off, Side::Either, |c| mark(c) && under_text(c))
+        .or_else(|| lighten(t.off, Side::Either, |c| under_text(c) && on_field(c)))
+        .or_else(|| lighten(t.off, Side::Either, under_text))
+        .unwrap_or(t.off);
 }
 
 /// Which way [`lighten`] may move a colour.
@@ -472,6 +485,21 @@ mod tests {
                     ("LearnMidi", "#ff00ff"),
                 ],
             ),
+            (
+                // The light theme of the visual review (a Live 10 file), whose lit toggles and
+                // unlit segments could not be read.
+                "review light",
+                vec![
+                    ("ControlForeground", "#141414"),
+                    ("TextDisabled", "#8c8c8c"),
+                    ("ControlBackground", "#e8e8e8"),
+                    ("SurfaceHighlight", "#d6dee6"),
+                    ("SurfaceBackground", "#c4c4c4"),
+                    ("Desktop", "#b0b0b0"),
+                    ("ChosenDefault", "#ffaa00"),
+                    ("ChosenAlternative", "#6ebefa"),
+                ],
+            ),
             ("only light", vec![("SurfaceBackground", "#f4f4f4")]),
             ("only mid", vec![("SurfaceBackground", "#777777")]),
             ("white", vec![("SurfaceBackground", "#ffffff")]),
@@ -490,8 +518,10 @@ mod tests {
     }
 
     /// Every colour of an imported theme reaches the contrast of its role, on light, mid-grey,
-    /// saturated and dark themes alike. Only `teal` and `off` can stay below 3:1 on the surfaces,
-    /// where no lightness also keeps the text on them at 4.5:1.
+    /// saturated and dark themes alike. Only the fills under labels (`teal` and `off` under the
+    /// text, `orange`, `amber` and `solo` under black) can stay below 3:1 on the surfaces, where
+    /// no lightness also keeps the label on them at 4.5:1; the RL-2A's unlit segments (`off`)
+    /// and meter colours keep 1.5:1 on the field.
     #[test]
     fn imported_themes_reach_wcag_contrasts() {
         let mut short = Vec::new();
@@ -500,20 +530,26 @@ mod tests {
             for s in surfaces(&t).into_iter().chain([t.teal, t.off]) {
                 assert!(contrast(t.text, s) >= MIN_TEXT, "{name}: text {:?} on {s:?}", t.text);
             }
-            for (role, c) in [
-                ("dim", t.dim),
-                ("orange", t.orange),
-                ("amber", t.amber),
-                ("cyan", t.cyan),
-                ("solo", t.solo),
-                ("map", t.map),
-            ] {
+            for (role, c) in [("dim", t.dim), ("cyan", t.cyan), ("map", t.map)] {
                 assert!(worst(&t, c) >= MIN_MARK, "{name}: {role} {c:?} at {}", worst(&t, c));
             }
-            // Below 3:1 only where no lightness of the colour gives both it and the text on it
+            // Black labels on lit buttons, and the RL-2A's segments on its field.
+            for (role, c) in [("orange", t.orange), ("amber", t.amber), ("solo", t.solo)] {
+                assert!(contrast(c, BLACK) >= MIN_TEXT, "{name}: black on {role} {c:?}");
+            }
+            for (role, c) in [("off", t.off), ("cyan", t.cyan), ("orange", t.orange)] {
+                let ratio = contrast(c, t.field);
+                assert!(ratio >= MIN_UNLIT, "{name}: {role} {c:?} on the field at {ratio}");
+            }
+            // Below 3:1 only where no lightness of the colour gives both it and the label on it
             // their contrast.
-            for (role, c) in [("teal", t.teal), ("off", t.off)] {
-                let both = |c: Rgb| worst(&t, c) >= MIN_MARK && contrast(t.text, c) >= MIN_TEXT;
+            for (role, c, label) in [
+                ("teal", t.teal, t.text),
+                ("off", t.off, t.text),
+                ("orange", t.orange, BLACK),
+                ("solo", t.solo, BLACK),
+            ] {
+                let both = |c: Rgb| worst(&t, c) >= MIN_MARK && contrast(label, c) >= MIN_TEXT;
                 if worst(&t, c) < MIN_MARK {
                     assert!(lighten(c, Side::Either, both).is_none(), "{name}: {role} {c:?}");
                     short.push((name, role));
@@ -522,8 +558,19 @@ mod tests {
             assert_eq!(t.amber, t.orange, "{name}");
         }
         // Themes whose surfaces leave too little room between them and the text.
-        let tight = ["dark", "light", "saturated"];
-        let want: Vec<_> = tight.iter().flat_map(|&n| [(n, "teal"), (n, "off")]).collect();
+        let tight = ["dark", "light", "saturated", "review light"];
+        // Light themes with a mid-tone surface: the black labels win over the 3:1 of their fills.
+        let lit = |n: &str| n.contains("light");
+        let want: Vec<_> = tight
+            .iter()
+            .flat_map(|&n| {
+                let mut fills = vec![(n, "teal"), (n, "off")];
+                if lit(n) {
+                    fills.extend([(n, "orange"), (n, "solo")]);
+                }
+                fills
+            })
+            .collect();
         assert_eq!(short, want);
     }
 
