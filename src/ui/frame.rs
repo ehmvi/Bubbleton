@@ -175,11 +175,8 @@ pub(super) fn dropped_file(app: &mut App, ctx: &egui::Context, path: &std::path:
         app.load_rack(app.cur, path);
     } else {
         let desc = if p.ends_with(".wav") {
-            use crate::device::Processor;
             let mut desc = PluginDesc::builtin(model::BUILTIN_IRLOADER, "IR Loader");
-            let mut state = crate::builtin::irloader::IrLoader::new().state();
-            state.extend_from_slice(path.to_string_lossy().as_bytes());
-            desc.state = model::hex_encode(&state);
+            desc.state = model::hex_encode(&crate::builtin::irloader::IrLoader::picked_state(path));
             desc
         } else {
             // A file that is not a plugin fails to load and reports "Could not load {path}".
@@ -619,6 +616,14 @@ mod headless {
         let ir = &app.chans[1].s.plugins[1];
         assert_eq!(ir.path, crate::model::BUILTIN_IRLOADER);
         assert!(crate::model::hex_decode(&ir.state).ends_with(wav.to_string_lossy().as_bytes()));
+        let normalize_off = |state: &str| crate::model::hex_decode(state)[8..12] == 0f32.to_le_bytes();
+        assert!(!normalize_off(&ir.state));
+        // A capture loads with Normalize off, as "Load IR..." does: its level was measured.
+        let capture = dir.join("Captured IR 001.wav");
+        crate::dsp::wav::write_capture(&capture, 48000, &[&[3.0]], crate::dsp::wav::Format::Pcm24, 4.0).unwrap();
+        drop(&mut app, capture, 0.65);
+        assert_eq!(app.chans[1].s.plugins.len(), 3);
+        assert!(normalize_off(&app.chans[1].s.plugins[2].state), "Normalize stays on");
 
         // Several files in one frame: handled in order, the last status stays.
         let green = dir.join("Green.json");

@@ -62,7 +62,7 @@ What changed in each version of Bubbleton. The format follows
   and the status shows how long. The strip stays silent meanwhile.
 - A 24-bit capture louder than full scale is turned down to fit instead of clipping. The
   IR Loader turns it back up. "Load IR..." switches Normalize off for a capture and back on
-  for the next ordinary file.
+  for the next ordinary file, and a capture dropped onto the window loads with Normalize off.
 - A dropped theme is kept in the Themes folder under its own file name, or with a number
   added ("Blue 2") when a different theme already has that name. Any other dropped
   file is tried as a plugin, and the status bar says when it can't be loaded. When several
