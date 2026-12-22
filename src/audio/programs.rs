@@ -1,11 +1,11 @@
 //! Strip devices and desktop programs. Only Linux talks to PipeWire.
 #[cfg(target_os = "linux")]
-pub mod graph;
+mod graph;
 #[cfg(target_os = "linux")]
 mod server;
 use crate::model::{Input, Kind, Out, Strip};
 #[cfg(target_os = "linux")]
-pub use server::{Connection, Snap};
+mod worker;
 use std::collections::HashSet;
 use std::hash::{BuildHasher, RandomState};
 
@@ -134,5 +134,54 @@ mod tests {
         );
         assert_eq!(node_name(a.win, Dir::Play), "bubbleton.0000000000001234.sink");
         assert_eq!(node_name(a.win, Dir::Rec), "bubbleton.0000000000001234.source");
+    }
+}
+
+/// A program row, including the strips it is currently using.
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub key: String,
+    pub name: String,
+    pub dir: Dir,
+    pub on: Vec<u64>,
+}
+
+/// UI snapshot. On other platforms this stays empty.
+#[derive(Default)]
+pub struct View {
+    pub available: bool,
+    pub rows: Vec<Row>,
+    pub ports: std::collections::HashMap<(u64, Dir), Vec<u32>>,
+}
+
+/// The nonblocking end of the routing worker. Dropping the sender stops it.
+#[derive(Default)]
+pub struct Programs {
+    pub view: View,
+    #[cfg(target_os = "linux")]
+    worker: Option<worker::Worker>,
+}
+
+impl Programs {
+    /// Returns true when the JACK backend needs to reconcile its port groups.
+    #[cfg(target_os = "linux")]
+    pub fn update(&mut self, client: &str, devices: Vec<Device>, status: &mut String) -> bool {
+        if self.worker.as_ref().is_none_or(|w| !w.matches(client)) {
+            self.view = View::default();
+            self.worker = worker::Worker::spawn(client);
+        }
+        self.worker
+            .as_mut()
+            .is_some_and(|w| w.update(devices, &mut self.view, status))
+    }
+
+    /// Move all streams in the row, or put them back if already selected.
+    pub fn toggle(&self, row: &Row, win: u64, strip: &str) {
+        #[cfg(target_os = "linux")]
+        if let Some(worker) = &self.worker {
+            worker.toggle(row, win, strip);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (row, win, strip);
     }
 }

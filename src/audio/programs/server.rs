@@ -478,3 +478,30 @@ impl Connection {
         }
     }
 }
+
+impl Connection {
+    /// WirePlumber stores the target for future streams. Our marker is only
+    /// for live streams that outlast the device and keep a stale serial.
+    pub fn target(&self, subject: u32, device: Option<(&str, &str)>) {
+        use std::ffi::{CStr, CString};
+        self.locked(|| unsafe {
+            let Some((table, data)) = pw::methods::<pw::MetadataMethods>(*self.shared.metadata.get()) else {
+                return;
+            };
+            let Some(set) = table.set_property else { return };
+            let write =
+                |key: &CStr, ty: &CStr, value: &CStr| set(data, subject, key.as_ptr(), ty.as_ptr(), value.as_ptr());
+            if let Some((name, serial)) = device {
+                if let (Ok(name), Ok(serial)) = (CString::new(name), CString::new(serial))
+                    && write(c"target.object", c"Spa:Id", &serial) >= 0
+                {
+                    write(c"bubbleton.target", c"Spa:String", &name);
+                }
+            } else {
+                for key in [c"target.object", c"target.node", c"bubbleton.target"] {
+                    set(data, subject, key.as_ptr(), ptr::null(), ptr::null());
+                }
+            }
+        });
+    }
+}

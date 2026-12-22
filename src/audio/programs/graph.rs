@@ -140,6 +140,24 @@ pub fn device_port_serials(snap: &Snap, win: u64, dir: Dir) -> Vec<u32> {
     v.into_iter().map(|(_, s)| s).collect()
 }
 
+/// Never override a user move made while this device was absent.
+pub fn stale_targets<'a>(snap: &'a Snap, name: &'a str) -> impl Iterator<Item = u32> + 'a {
+    snap.meta.iter().filter_map(move |((id, key), v)| {
+        if key != "bubbleton.target" || v != name {
+            return None;
+        }
+        if let Some(target) = snap.meta.get(&(*id, "target.object".into()))
+            && snap
+                .nodes
+                .values()
+                .any(|n| n.get("object.serial") == Some(target) || n.get("node.name") == Some(target))
+        {
+            return None;
+        }
+        Some(*id)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,5 +245,19 @@ mod tests {
             );
         }
         assert_eq!(device_port_serials(&s, 1, Dir::Play), [13, 12]);
+    }
+
+    #[test]
+    fn reapply_only_dead_targets() {
+        let mut snap = Snap::default();
+        for id in 1..=4 {
+            snap.meta.insert((id, "bubbleton.target".into()), "music".into());
+        }
+        for (id, target) in [(1, "22"), (2, "23"), (3, "other")] {
+            snap.meta.insert((id, "target.object".into()), target.into());
+        }
+        snap.nodes
+            .insert(8, props(&[("node.name", "other"), ("object.serial", "22")]));
+        assert_eq!(stale_targets(&snap, "music").collect::<Vec<_>>(), [2, 4]);
     }
 }
