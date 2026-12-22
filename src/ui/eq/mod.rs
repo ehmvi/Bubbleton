@@ -1,6 +1,8 @@
 //! RL-EQ device tile and editor. Both use the same log-frequency projection.
 mod bars;
 mod graph;
+mod interaction;
+mod menu;
 mod tile;
 mod window;
 pub(super) use window::{Editor, windows};

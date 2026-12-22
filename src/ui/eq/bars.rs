@@ -22,7 +22,7 @@ fn button(ui: &Ui, r: Rect, label: &str, active: Option<Color32>) -> Response {
         Align2::CENTER_CENTER,
         label,
         mono(size),
-        active.map_or(col(t.text), |bg| ink(&t,bg)),
+        active.map_or(col(t.text), |bg| ink(&t, bg)),
     );
     response
 }

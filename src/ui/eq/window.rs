@@ -16,6 +16,7 @@ type Preset = Result<Option<(Settings, String)>, String>;
 
 pub(in crate::ui) struct Editor {
     pub(super) range: i32,
+    pub(super) mouse: super::interaction::Mouse,
     pub(super) selection: Vec<usize>,
     pub(super) status: Option<(String, f64)>,
     pub(super) history_request: Option<bool>,
@@ -26,6 +27,7 @@ impl Default for Editor {
     fn default() -> Self {
         Self {
             range: 12,
+            mouse: Default::default(),
             selection: vec![],
             status: None,
             history_request: None,
@@ -114,6 +116,7 @@ impl Editor {
         if graph.width() > 0. && graph.height() >= 16. {
             self.graph(ui, graph, &mut settings, eq);
         }
+        self.shortcuts(ui, &mut settings);
         self.history_request.take();
         if self
             .status

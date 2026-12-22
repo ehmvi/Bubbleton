@@ -188,6 +188,7 @@ impl Editor {
         let live = eq.measurements().live_gains();
         a.grid(&p, eq.sample_rate());
         a.curves(&p, s, &hz, &live, |i| self.selection.contains(&i) || hover == Some(i));
+        self.mouse(ui, a, s, eq.sample_rate(), hover);
         a.handles(&p, s, &self.selection);
     }
 }
