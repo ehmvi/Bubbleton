@@ -150,3 +150,25 @@ impl Editor {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turning_dynamics_or_spectral_on_gives_a_range() {
+        let mut b = Band::default();
+        Edit::Spectral(true).apply(&mut b);
+        assert!(b.spectral && b.dynamic);
+        assert_eq!(b.range, -6.);
+        b.range = 4.;
+        Edit::Dynamic(false).apply(&mut b);
+        Edit::Dynamic(true).apply(&mut b);
+        assert_eq!(b.range, 4.);
+        Edit::Slope(f64::INFINITY).apply(&mut b);
+        assert_eq!(slope_label(b.f.slope), "Brickwall");
+        assert_eq!(List::Slope.label(Band::default()), "12 dB/oct");
+        assert_eq!(List::Shape.label(b), "Bell");
+        assert_eq!(shape_label(Shape::FlatTilt), "Flat Tilt");
+    }
+}

@@ -188,6 +188,8 @@ pub(super) struct Entry {
     /// Field id, text being typed, and the text it opened with.
     edit: Option<(Id, String, String)>,
     pub(super) in_box: bool,
+    /// The edited field was drawn this frame.
+    seen: bool,
 }
 
 impl Entry {
@@ -203,6 +205,19 @@ impl Entry {
         ui.memory_mut(|m| m.request_focus(id));
         self.edit = Some((id, text.clone(), text));
         self.in_box = small;
+        self.seen = true;
+    }
+
+    pub(super) fn begin_frame(&mut self) {
+        self.seen = false;
+    }
+
+    /// Drop an edit whose field went away (its band was deselected or deleted).
+    pub(super) fn end_frame(&mut self) {
+        if !self.seen {
+            self.edit = None;
+            self.in_box = false;
+        }
     }
 
     pub(super) fn active(&self) -> bool {
@@ -216,6 +231,7 @@ impl Entry {
         let p = ui.painter_at(r);
         p.rect_filled(r, 1., col(t.field));
         if let Some((_, buf, opened)) = self.edit.as_mut().filter(|(key, ..)| *key == id) {
+            self.seen = true;
             let (enter, escape, double) = ui.input(|i| {
                 (
                     i.key_pressed(Key::Enter),

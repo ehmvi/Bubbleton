@@ -1,4 +1,5 @@
 //! RL-EQ device tile and editor. Both use the same log-frequency projection.
+mod band;
 mod bars;
 mod graph;
 mod interaction;

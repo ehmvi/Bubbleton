@@ -2,7 +2,7 @@ use super::{Axes, Editor, band_color};
 use crate::{
     builtin::eq::Eq,
     dsp::eq::{Place, Response, Settings},
-    model::Theme,
+    model::{EqAnalyzer, Theme},
     ui::style::{col, col_a, mono, theme},
 };
 use eframe::egui::{Align2, Color32, Mesh, Painter, Pos2, Rect, Rgba, Shape, Stroke, Ui, pos2, vec2};
@@ -174,22 +174,64 @@ impl Axes {
     }
 }
 
+/// Screen height of an analyser level: 0 dBFS at the top, −range at the bottom.
+pub(super) fn spectrum_y(rect: Rect, db: f32, range: f32) -> f32 {
+    rect.top() + rect.height() * (-db / range).clamp(0., 1.)
+}
+
+impl Axes {
+    fn spectrum(self, p: &Painter, shown: &[f32], peaks: &[f32], range: f32) {
+        let t = theme();
+        let r = self.rect;
+        let line = |values: &[f32]| -> Vec<Pos2> {
+            values
+                .iter()
+                .enumerate()
+                .map(|(i, &db)| pos2(r.left() + 2. * i as f32, spectrum_y(r, db, range)))
+                .collect()
+        };
+        if !shown.is_empty() {
+            let curve = line(shown);
+            fill(p, &curve, r.bottom(), col_a(t.teal, 89));
+            p.add(Shape::line(curve, Stroke::new(1., col(t.teal))));
+        }
+        if !peaks.is_empty() {
+            p.add(Shape::line(line(peaks), Stroke::new(1., col_a(t.text, 178))));
+        }
+    }
+}
+
 impl Editor {
-    pub(super) fn graph(&mut self, ui: &mut Ui, rect: Rect, s: &mut Settings, eq: &Eq) {
+    pub(super) fn graph(&mut self, ui: &mut Ui, rect: Rect, s: &mut Settings, eq: &Eq, prefs: &EqAnalyzer, dt: f32) {
         let a = Axes {
             rect,
             range: self.range as f64,
         };
+        let sr = eq.sample_rate();
         let p = ui.painter_at(rect);
-        let hover = ui.input(|i| i.pointer.hover_pos()).and_then(|pos| a.pick(s, pos));
+        // Handles under last frame's bar or box cannot be reached.
+        let covered =
+            |pt: Pos2| self.bar.is_some_and(|r| r.contains(pt)) || self.band_box.is_some_and(|(_, r)| r.contains(pt));
+        let hover = ui
+            .input(|i| i.pointer.hover_pos())
+            .filter(|&pt| !covered(pt))
+            .and_then(|pt| a.pick(s, pt));
         let hz: Vec<_> = (0..=(rect.width() / 2.) as usize)
             .map(|i| a.hz(rect.left() + 2. * i as f32))
             .collect();
         let live = eq.measurements().live_gains();
-        a.grid(&p, eq.sample_rate());
+        a.grid(&p, sr);
+        self.analyzer.resolution = prefs.res;
+        self.analyzer.speed = prefs.speed;
+        self.analyzer.tilt = prefs.tilt;
+        let shown = self.analyzer.update(eq.measurements(), sr, &hz, dt).to_vec();
+        a.spectrum(&p, &shown, self.analyzer.peaks(), prefs.range);
         a.curves(&p, s, &hz, &live, |i| self.selection.contains(&i) || hover == Some(i));
-        self.mouse(ui, a, s, eq.sample_rate(), hover);
+        self.mouse(ui, a, s, sr, hover);
         a.handles(&p, s, &self.selection);
+        self.choose_box(ui, a, s, hover);
+        self.band_bar(ui, a, s, &live);
+        self.band_box(ui, a, s, &live, sr);
     }
 }
 
