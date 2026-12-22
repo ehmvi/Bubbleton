@@ -1,8 +1,8 @@
 //! Mixer checkpoints. Only the current snapshot owns devices, so a deletion can read their
 //! final settings without keeping the plugin loaded for the lifetime of the undo stack.
-use super::{App, app::sync_builtin_states};
-use crate::device::{self, DeviceRef};
-use crate::model::{self, Map, PluginDesc, Strip};
+use super::{App, Channel, app::sync_builtin_states, ops};
+use crate::device::{self, DeviceRef, Live};
+use crate::model::{self, Map, PluginDesc, Strip, Target};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -156,6 +156,118 @@ impl App {
             h.redo.clear();
         }
         h.current = Some(new);
+    }
+}
+
+impl App {
+    pub(super) fn undo_redo(&mut self, redo: bool) {
+        if self.loading {
+            return;
+        }
+        // Even a MIDI move still inside the quiet period must be undoable now.
+        self.flush_engine();
+        self.checkpoint();
+        let h = &mut self.core.history;
+        let entry = if redo { h.redo.pop() } else { h.undo.pop_back() };
+        let Some(entry) = entry else {
+            self.status = if redo { "Nothing to redo" } else { "Nothing to undo" }.into();
+            return;
+        };
+        let Some(old) = h.current.take() else { return };
+        entry.restore(self, &old.pool);
+        let new = Snapshot::take(self);
+        let reverse = old.trim(&new);
+        let h = &mut self.core.history;
+        if redo {
+            h.undo.push_back(reverse);
+        } else {
+            h.redo.push(reverse);
+        }
+        h.current = Some(new);
+        self.status = if redo { "Redone" } else { "Undone (Ctrl+Y to redo)" }.into();
+    }
+}
+
+impl Entry {
+    fn restore(self, app: &mut App, pool: &HashMap<u64, DeviceRef>) {
+        let mut meters = HashMap::new();
+        let mut states = HashMap::new();
+        for mut ch in std::mem::take(&mut app.chans) {
+            meters.insert(ch.s.id, (ch.meter, ch.disp));
+            visit(&mut ch.s.plugins, &mut |p| {
+                if !p.path.starts_with("builtin:") {
+                    states.insert(p.uid, std::mem::take(&mut p.state));
+                }
+            });
+        }
+        let mut kept = HashSet::new();
+        let mut reuse = |p: &mut PluginDesc| {
+            if let Some(state) = states.remove(&p.uid) {
+                p.state = state;
+            }
+            let dev = pool.get(&p.uid)?;
+            kept.insert(p.uid);
+            dev.set_on(p.enabled);
+            if p.path.starts_with("builtin:") && model::hex_encode(&dev.imp.state()) != p.state {
+                dev.imp.set_state(&model::hex_decode(&p.state));
+            }
+            Some(dev.clone())
+        };
+        for s in self.strips {
+            let mut ch = Channel::new(s);
+            if let Some((meter, disp)) = meters.remove(&ch.s.id) {
+                ch.meter = meter;
+                ch.disp = disp;
+            }
+            // The normal activation pass fills only the empty slots that should be running.
+            for p in &mut ch.s.plugins {
+                ch.live.push(match &mut p.chains {
+                    Some(chains) => Live::Rack(
+                        chains
+                            .iter_mut()
+                            .map(|c| c.plugins.iter_mut().map(&mut reuse).collect())
+                            .collect(),
+                    ),
+                    None => reuse(p).map_or(Live::Unloaded, Live::Dev),
+                });
+            }
+            app.chans.push(ch);
+        }
+        for (uid, dev) in pool {
+            if !kept.contains(uid) {
+                dev.imp.close_editor();
+            }
+        }
+        app.sess.preset = self.preset;
+        app.sess.maps = self.maps;
+        let returns = app.n_returns();
+        app.sess.maps.retain(|m| {
+            let Some(ch) = app.chans.iter().find(|c| c.s.id == m.target.strip()) else {
+                return false;
+            };
+            match m.target {
+                Target::DevOn(_, i) => usize::from(i) < ch.s.plugins.len(),
+                Target::Send(_, i) => usize::from(i) < returns.min(ch.s.sends.len()),
+                _ => true,
+            }
+        });
+        app.cur = app.cur.min(app.chans.len().saturating_sub(1));
+        app.sel.retain(|&i| i < app.chans.len());
+        if app.sel.is_empty() && !app.chans.is_empty() {
+            app.sel.push(app.cur);
+        }
+        app.rename = None;
+        app.strip_ui = Default::default();
+        app.armed = None;
+        app.map_ctrls.clear();
+        app.browser = None;
+        app.dialog_ui.save_rack = None;
+        app.dev_ui.chain_sel.clear();
+        app.missing_plugins.clear();
+        ops::fix_refs(app);
+        app.touch_structure();
+        app.flush_engine();
+        app.midi.set_maps(&app.sess.maps);
     }
 }
 

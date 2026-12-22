@@ -2013,6 +2013,12 @@ mod tests {
         app.sess.preset.clear();
         app.chans[0].s.plugins.push(PluginDesc::rack());
         super::super::dialogs::open_save_rack(&mut app, 0, 0, "Rack".into());
+        let json = |app: &App| {
+            let mut session = app.sess.clone();
+            session.strips = app.chans.iter().map(|ch| ch.s.clone()).collect();
+            serde_json::to_value(session).unwrap()
+        };
+        let before = json(&app);
         app.load_preset("Live Set");
         assert_eq!(app.chans[0].s.name, "Voice");
         assert_eq!(app.chans[0].s.vol, -3.0);
@@ -2037,6 +2043,12 @@ mod tests {
         }
         assert!(!app.loading);
         assert_eq!(app.status, "Loaded preset 'Live Set'");
+
+        let after = json(&app);
+        app.undo_redo(false);
+        assert_eq!(json(&app), before);
+        app.undo_redo(true);
+        assert_eq!(json(&app), after);
 
         app.load_preset("Nope");
         assert!(app.status.starts_with("Could not load preset: "));

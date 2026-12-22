@@ -1825,3 +1825,184 @@ fn racks_keep_their_shown_chain_when_devices_move() {
     exec(&mut app, Cmd::DeleteDev(top(0, 2)));
     assert!(app.dev_ui.chain_sel.is_empty());
 }
+
+fn session_json(app: &mut App) -> serde_json::Value {
+    app.flush_engine();
+    app.checkpoint();
+    let mut session = app.sess.clone();
+    session.strips = app.chans.iter().map(|ch| ch.s.clone()).collect();
+    serde_json::to_value(session).unwrap()
+}
+
+fn round_trip(app: &mut App, edit: impl FnOnce(&mut App)) {
+    let before = session_json(app);
+    edit(app);
+    let after = session_json(app);
+    assert_ne!(before, after);
+    act(app, Action::Undo);
+    assert_eq!(app.status, "Undone (Ctrl+Y to redo)");
+    assert_eq!(session_json(app), before);
+    act(app, Action::Redo);
+    assert_eq!(app.status, "Redone");
+    assert_eq!(session_json(app), after);
+}
+
+#[test]
+fn history_round_trips_strip_and_routing_edits() {
+    for action in [
+        Action::InsertAudio,
+        Action::InsertMidi,
+        Action::InsertReturn,
+        Action::Duplicate,
+        Action::Group,
+        Action::SoloSelected,
+        Action::ActiveSelected,
+        Action::Delete,
+    ] {
+        round_trip(&mut abc(), |app| act(app, action));
+    }
+    round_trip(&mut nested(), |app| act(app, Action::Ungroup));
+    for cmd in [
+        Cmd::SetColour(0, 7),
+        Cmd::DragDrop(0, 2.),
+        Cmd::Action(Action::Move, 1),
+        Cmd::Action(Action::ToggleActive, 1),
+        Cmd::DeleteStrip(0),
+        Cmd::DeleteStrip(3),
+    ] {
+        let mut app = abc();
+        app.sess.maps = vec![map_to(Target::Send(1, 0), 1), map_to(Target::Send(2, 1), 2)];
+        app.chans[0].s.sends = vec![-9., -21.];
+        round_trip(&mut app, |app| exec(app, cmd));
+    }
+    round_trip(&mut abc(), |app| {
+        app.rename = Some((0, "Renamed".into()));
+        exec(app, Cmd::CommitRename(0));
+    });
+    round_trip(&mut abc(), |app| {
+        app.chans[0].s.input = Input::Mono(1);
+        app.chans[0].s.vol = -11.;
+        app.sess.maps.push(map_to(Target::Vol(1), 5));
+        app.touch();
+    });
+}
+
+#[test]
+fn history_round_trips_devices_racks_and_live_parameters() {
+    let mut app = with_devices();
+    let utility = dev_of(&app, 0);
+    let meter = app.chans[0].meter.clone();
+    round_trip(&mut app, |_| utility.imp.params()[0].set(-7.));
+    assert_eq!(utility.imp.params()[0].get(), -7.);
+    round_trip(&mut app, |a| exec(a, Cmd::GroupIntoRack(top(0, 0))));
+    round_trip(&mut app, |a| exec(a, Cmd::AddChain(0, 0)));
+    round_trip(&mut app, |a| {
+        exec(
+            a,
+            Cmd::MoveDevTo {
+                from: inside(0, 0, 0),
+                to: inside(0, 1, 0),
+            },
+        )
+    });
+    assert!(Arc::ptr_eq(&utility, &live_dev(&app, inside(0, 1, 0)).unwrap()));
+    assert!(Arc::ptr_eq(&meter, &app.chans[0].meter));
+    round_trip(&mut app, |a| exec(a, Cmd::DeleteChain(0, 0, 1)));
+    for cmd in [
+        Cmd::ToggleDev(top(0, 0)),
+        Cmd::DuplicateDev(top(0, 0)),
+        Cmd::MoveDev(top(0, 0), 1),
+        Cmd::SetSidechain(top(0, 0), Some(2)),
+        Cmd::DeleteDev(top(0, 0)),
+        Cmd::InsertDev(
+            BrowserTarget { strip: 0, chain: None },
+            PluginDesc::builtin(BUILTIN_UTILITY, "New"),
+        ),
+    ] {
+        let mut a = with_devices();
+        dev_of(&a, 0).imp.params()[0].set(-12.);
+        round_trip(&mut a, |a| exec(a, cmd));
+    }
+}
+
+#[test]
+fn undo_flushes_pending_edits_and_clears_stale_targets() {
+    let mut app = abc();
+    act(&mut app, Action::Undo);
+    assert_eq!(app.status, "Nothing to undo");
+    exec(
+        &mut app,
+        Cmd::InsertDev(BrowserTarget { strip: 0, chain: None }, PluginDesc::rack()),
+    );
+    exec(&mut app, Cmd::OpenSaveRack(0, 0));
+    app.browser = Some(BrowserTarget {
+        strip: 0,
+        chain: Some((0, 0)),
+    });
+    app.rename = Some((0, "old".into()));
+    app.armed = Some(Target::DevOn(1, 0));
+    app.dev_ui.chain_sel.insert((1, 0), 0);
+    app.sel = vec![usize::MAX];
+    act(&mut app, Action::Undo);
+    assert!(app.browser.is_none() && app.dialog_ui.save_rack.is_none() && app.rename.is_none());
+    assert!(app.devsel.is_none() && app.armed.is_none() && app.dev_ui.chain_sel.is_empty());
+    assert_eq!(app.sel, [0]);
+    act(&mut app, Action::InsertAudio);
+    act(&mut app, Action::Redo);
+    assert_eq!(app.status, "Nothing to redo");
+}
+
+#[test]
+fn external_plugin_settings_follow_the_live_instance_until_removal() {
+    use std::sync::atomic::{AtomicBool, AtomicU8};
+    struct External(AtomicU8, AtomicBool);
+    impl device::Processor for External {
+        fn prepare(&self, _: f64, _: usize) {}
+        fn process(&self, _: &mut [f32], _: &mut [f32]) {}
+        fn state(&self) -> Vec<u8> {
+            vec![self.0.load(Ordering::Relaxed)]
+        }
+        fn set_state(&self, _: &[u8]) {
+            panic!("reset a live plugin")
+        }
+        fn close_editor(&self) {
+            self.1.store(false, Ordering::Relaxed);
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+    let mut app = abc();
+    app.begin_edits();
+    let dev = Arc::new(device::Device {
+        path: "/missing.so".into(),
+        cid: String::new(),
+        name: "Test".into(),
+        enabled: AtomicBool::new(true),
+        kind: DevKind::Vst2,
+        busy_ns: Default::default(),
+        imp: Box::new(External(AtomicU8::new(1), AtomicBool::new(true))),
+    });
+    let plugin = dev.imp.as_any().downcast_ref::<External>().unwrap();
+    app.chans[0].s.plugins.push(PluginDesc::builtin(&dev.path, "Test"));
+    app.chans[0].live.push(Live::Dev(dev.clone()));
+    app.touch_structure();
+    app.checkpoint();
+    app.chans[0].s.pan = 0.25;
+    app.checkpoint();
+    plugin.0.store(42, Ordering::Relaxed);
+    act(&mut app, Action::Undo);
+    assert!(Arc::ptr_eq(&dev, &dev_of(&app, 0)));
+    assert!(plugin.1.load(Ordering::Relaxed));
+    act(&mut app, Action::Undo);
+    assert!(!plugin.1.load(Ordering::Relaxed));
+    act(&mut app, Action::Redo);
+    assert_eq!(app.chans[0].s.plugins[0].state, "2a");
+
+    app.chans[0].live[0] = Live::Dev(dev.clone());
+    app.checkpoint();
+    exec(&mut app, Cmd::DeleteDev(top(0, 0)));
+    plugin.0.store(99, Ordering::Relaxed);
+    act(&mut app, Action::Undo);
+    assert_eq!(app.chans[0].s.plugins[0].state, "63");
+}

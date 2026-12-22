@@ -158,6 +158,8 @@ fn shift_rack_devsel(app: &mut App, strip: usize, f: impl Fn(usize) -> Option<us
 fn action(app: &mut App, a: Action, p: i32) {
     app.cur = app.cur.min(app.chans.len().saturating_sub(1));
     match a {
+        Action::Undo => app.undo_redo(false),
+        Action::Redo => app.undo_redo(true),
         Action::InsertAudio => insert_strip(app, Kind::Track, false),
         Action::InsertMidi => insert_strip(app, Kind::Track, true),
         Action::InsertReturn => insert_strip(app, Kind::Return, false),
@@ -1368,7 +1370,7 @@ fn removed_index(j: usize, i: usize) -> Option<usize> {
 
 /// Drops a device selection that no longer names a device, and closes a Save Rack dialog
 /// that no longer names a rack.
-fn fix_refs(app: &mut App) {
+pub(super) fn fix_refs(app: &mut App) {
     if let Some(d) = app.devsel
         && !dev_exists(app, d)
     {
