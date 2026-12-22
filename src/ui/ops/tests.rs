@@ -2676,6 +2676,9 @@ fn fake_plugin(path: &str, byte: u8) -> DeviceRef {
     })
 }
 
+// Looks for a real plugin file, which goes through the plugin thread: on macOS that is the
+// main thread, which a test never runs.
+#[cfg(target_os = "linux")]
 #[test]
 fn undo_loads_plugins_on_the_loader_thread() {
     let mut a = abc();
@@ -2795,6 +2798,9 @@ fn a_removed_plugin_state_is_read_off_the_ui_thread() {
     open.store(true, Ordering::Relaxed);
 }
 
+// Looks for a real plugin file, which goes through the plugin thread: on macOS that is the
+// main thread, which a test never runs.
+#[cfg(target_os = "linux")]
 #[test]
 fn clipboard_and_undo_carry_vst2_vst3_and_clap_state_alike() {
     for (kind, path) in [
