@@ -30,9 +30,45 @@ pub const WHATS_NEW_TITLE: &str = concat!("What's new in Bubbleton ", env!("CARG
 /// Bubbleton release notes, newest first. Keep older entries for users who skip releases.
 pub const CHANGELOG: &[(&str, &str, &str)] = &[
     (
+        "0.2.0",
+        "RL-EQ",
+        "A built-in equalizer with up to 100 bands, dynamic and spectral bands, and Zero Latency, Natural Phase or Linear Phase. Click its tile to open a resizable window with a spectrum analyzer.",
+    ),
+    (
+        "0.2.0",
+        "RL-2A and Voice Cleaner",
+        "RL-2A is a tube-style leveling compressor with Comp and Limit modes. Voice Cleaner reduces steady hum and background noise on microphone tracks.",
+    ),
+    (
+        "0.2.0",
+        "CLAP plugins",
+        "Bubbleton now loads CLAP plugins next to VST3 and VST2, with their editors, MIDI and sidechains. Rescan your plugins in Preferences to list them.",
+    ),
+    (
+        "0.2.0",
+        "Undo, copy and paste",
+        "Undo and Redo in the Edit menu cover the last 100 changes. Copy, cut and paste devices or tracks, and select several devices at once to move, group or delete them.",
+    ),
+    #[cfg(target_os = "linux")]
+    (
+        "0.2.0",
+        "Programs in Audio From and Audio To",
+        "Choose a running program in Audio From to hear it on a track, or in Audio To to let it record a strip. This needs PipeWire with WirePlumber.",
+    ),
+    (
+        "0.2.0",
+        "Performance Monitor",
+        "Click CPU to see each device's load and latency. Strips that stay silent for 30 seconds pause their plugins, and wake at once on sound or MIDI.",
+    ),
+    (
+        "0.2.0",
+        "Favourites and Ableton themes",
+        "Right-click a plugin in the browser to pin it to the top. Drop an Ableton Live theme (.ask) onto the window to use its colours.",
+    ),
+    (
         "0.1.0",
         "Welcome to Bubbleton",
-        "Bubbleton is a live mixer and plugin host for macOS and Linux. Create audio, MIDI, group and return tracks, route your mix, and host CLAP, VST3 and VST2 plugins.",
+        "Bubbleton is a live mixer and plugin host for macOS and Linux. Create audio, MIDI, group and return tracks, route your mix, and host VST3 and VST2 plugins.",
     ),
     (
         "0.1.0",
