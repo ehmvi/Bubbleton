@@ -63,7 +63,8 @@ What changed in each version of Bubbleton. The format follows
 - A 24-bit capture louder than full scale is turned down to fit instead of clipping. The
   IR Loader turns it back up. "Load IR..." switches Normalize off for a capture and back on
   for the next ordinary file.
-- A dropped theme is kept in the Themes folder under its own file name. Any other dropped
+- A dropped theme is kept in the Themes folder under its own file name, or with a number
+  added ("Blue 2") when a different theme already has that name. Any other dropped
   file is tried as a plugin, and the status bar says when it can't be loaded. When several
   files are dropped at once, the last one's message stays.
 - Preferences call the audio devices "Microphone" and "Headphones or Speakers". An empty

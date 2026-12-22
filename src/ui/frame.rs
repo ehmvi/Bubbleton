@@ -577,6 +577,19 @@ mod headless {
             std::fs::read(crate::paths::themes_dir().join("Blue.JSON")).unwrap(),
             bytes
         );
+        // Another theme of the same file name: saved beside it, and selected.
+        let other = dir.join("Downloads").join("Blue.JSON");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, br#"{"panel":[1,2,3]}"#).unwrap();
+        drop(&mut app, other, 0.15);
+        assert_eq!(app.status, "Theme: Blue 2");
+        assert_eq!(app.sess.theme, "Blue 2");
+        assert_eq!(theme().panel, [1, 2, 3]);
+        let themes = crate::paths::themes_dir();
+        assert_eq!(std::fs::read(themes.join("Blue.JSON")).unwrap(), bytes);
+        assert!(themes.join("Blue 2.JSON").is_file());
+        drop(&mut app, theme_path.clone(), 0.17);
+        assert_eq!(app.sess.theme, "Blue");
         std::fs::write(&theme_path, b"{").unwrap();
         drop(&mut app, theme_path, 0.2);
         assert_eq!(app.status, "Not a valid theme file");

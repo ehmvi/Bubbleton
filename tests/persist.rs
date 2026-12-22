@@ -294,6 +294,28 @@ fn imported_themes(d: &Path) {
     assert_eq!(converted.scanlines, 0);
     assert_eq!(read(&dir.join("Night.ask")), ask);
     assert_eq!(persist::read_theme_file(&dir.join("Night.ask")), Ok(converted));
+
+    // A different theme with a name already taken goes to the first free name; the user's
+    // own file stays. Dropping either file again reuses its copy.
+    std::fs::write(dir.join("Night 2.ask"), "<Ableton></Ableton>").unwrap();
+    let download = d.join("Downloads");
+    std::fs::create_dir_all(&download).unwrap();
+    let other = download.join("Night.ask");
+    let other_ask = ask.replace("#303030", "#203040");
+    std::fs::write(&other, &other_ask).unwrap();
+    let (name, theme) = persist::import_theme_file(&other).unwrap();
+    assert_eq!((name.as_str(), theme.strip_bg), ("Night 3", [32, 48, 64]));
+    assert_eq!(read(&dir.join("Night.ask")), ask);
+    assert_eq!(read(&dir.join("Night 2.ask")), "<Ableton></Ableton>");
+    assert_eq!(read(&dir.join("Night 3.ask")), other_ask);
+    assert_eq!(persist::import_theme_file(&other).unwrap().0, "Night 3");
+    assert_eq!(persist::import_theme_file(&night).unwrap(), ("Night".into(), converted));
+    assert!(!dir.join("Night 4.ask").exists());
+    let none = d.join("Plain");
+    std::fs::write(&none, r#"{"panel":[9,9,9]}"#).unwrap();
+    std::fs::write(dir.join("Plain"), "{}").unwrap();
+    assert_eq!(persist::import_theme_file(&none).unwrap().0, "Plain 2");
+    assert_eq!(read(&dir.join("Plain 2")), r#"{"panel":[9,9,9]}"#);
 }
 
 /// Everything that depends on environment variables, in one function under a lock.
