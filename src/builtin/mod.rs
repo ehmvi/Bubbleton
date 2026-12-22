@@ -1,9 +1,10 @@
 //! Built-in devices. The DSP itself lives in `crate::dsp`.
 use crate::device::{DevKind, Processor};
 use crate::model::{
-    BUILTIN_GATE, BUILTIN_IRCAPTURE, BUILTIN_IRLOADER, BUILTIN_LIMITER, BUILTIN_TUNER, BUILTIN_UTILITY,
+    BUILTIN_EQ, BUILTIN_GATE, BUILTIN_IRCAPTURE, BUILTIN_IRLOADER, BUILTIN_LIMITER, BUILTIN_TUNER, BUILTIN_UTILITY,
 };
 
+pub mod eq;
 pub mod gate;
 pub mod ircapture;
 pub mod irloader;
@@ -16,6 +17,7 @@ pub use crate::model::BUILTINS as LIST;
 /// Creates a built-in device with default parameters, or `None` for an unknown path.
 pub fn create(path: &str) -> Option<(DevKind, Box<dyn Processor>)> {
     Some(match path {
+        BUILTIN_EQ => (DevKind::Eq, Box::new(eq::Eq::new())),
         BUILTIN_LIMITER => (DevKind::Limiter, Box::new(simple::Limiter::new())),
         BUILTIN_UTILITY => (DevKind::Utility, Box::new(simple::Utility::new())),
         BUILTIN_GATE => (DevKind::Gate, Box::new(gate::AdaptiveGate::new())),
