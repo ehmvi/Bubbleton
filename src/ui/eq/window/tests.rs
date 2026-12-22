@@ -756,3 +756,28 @@ fn band_numbers_fit_their_handle_at_one_size() {
     }
     assert!(seen.iter().all(|(_, s)| *s == seen[0].1 && *s >= 9.), "{seen:?}");
 }
+
+#[test]
+fn band_bar_and_band_box_are_opaque() {
+    let mut rig = Rig::new(Settings {
+        bands: vec![band(1000., 6.), band(1100., -6.)],
+        ..Settings::default()
+    });
+    rig.editor.selection = vec![0];
+    rig.frame(0.016, vec![]);
+    let s = rig.eq.settings();
+    rig.frame(0.016, vec![Event::PointerMoved(axes().handle(&s.bands[1], s.scale))]);
+    let (_, out) = rig.frame_out(0.016, vec![]);
+    let (bar, (_, boxed)) = (rig.editor.bar.expect("bar"), rig.editor.band_box.expect("box"));
+    for area in [bar, boxed] {
+        let fill = out
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.rect == area && r.fill.a() > 0 => Some(r.fill),
+                _ => None,
+            })
+            .expect("background drawn");
+        assert_eq!(fill.a(), 255, "{area:?}: {fill:?}");
+    }
+}

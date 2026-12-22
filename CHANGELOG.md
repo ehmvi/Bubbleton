@@ -184,6 +184,7 @@ What changed in each version of Bubbleton. The format follows
   hover tip holds the full help.
 - RL-EQ band numbers fit their handle at one size: a handle grows for two and three digits
   instead of "100" shrinking.
+- The RL-EQ band box and band bar are opaque: handles and graph labels no longer show through.
 
 ## [0.1.0] - 2026-12-19
 
