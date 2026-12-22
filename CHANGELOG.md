@@ -29,6 +29,7 @@ What changed in each version of Bubbleton. The format follows
 
 ### Fixed
 
+- Steep RL-EQ shelves, tilts and bells follow the displayed curve without unintended dips.
 - Moving mixer controls no longer waits for a busy CLAP editor to report latency.
 - Rescan retries plugins that failed to open and lists their paths in the status bar.
   A crashed or stalled CLAP or VST3 plugin no longer prevents scanning the next module.

@@ -152,12 +152,19 @@ impl Filter {
                 .iter()
                 .enumerate()
                 .filter(|(i, p)| assigned[*i].len() + z.len() <= p.len())
-                .min_by(|(_, a), (_, b)| distance(a[0]).total_cmp(&distance(b[0])));
+                .min_by_key(|(_, p)| (distance(p[0]) * 1e10).round() as i64);
             if let Some((i, _)) = nearest {
                 assigned[i].extend(z);
             }
         }
-        poles
+        let w = TAU * self.hz / sr;
+        let matched = self.slope >= 24.
+            && matches!(
+                self.shape,
+                Shape::Bell | Shape::HighShelf | Shape::LowShelf | Shape::TiltShelf
+            )
+            && h.poles.iter().chain(&h.zeros).all(|r| r.im.abs() * w < 0.98 * PI);
+        let mut sections: Sections = poles
             .iter()
             .enumerate()
             .map(|(i, p)| {
@@ -167,9 +174,41 @@ impl Filter {
                         *x *= h.k;
                     }
                 }
-                fit(p, num, TAU * self.hz / sr, self.shape == Shape::AllPass)
+                // Match both roots of steep gain sections. Fitting the
+                // numerator independently can turn a narrow boost into a notch.
+                if matched && p.len() == assigned[i].len() {
+                    let mapped = |roots: &Pair| {
+                        let x = (roots[0] * w).exp();
+                        let y = roots.get(1).map_or(C::default(), |r| (r * w).exp());
+                        [1., -(x + y).re, (x * y).re]
+                    };
+                    let a = mapped(p);
+                    let b = mapped(&assigned[i]);
+                    let g = num[0] / poly(p)[0] * a.iter().sum::<f64>() / b.iter().sum::<f64>();
+                    return Biquad {
+                        a: [a[1], a[2]],
+                        b: b.map(|v| v * g),
+                    };
+                }
+                fit(p, num, w, self.shape == Shape::AllPass)
             })
-            .collect()
+            .collect();
+        if matched && self.shape == Shape::Bell {
+            // The broad upper skirt can reach the first image. Restore the
+            // analog magnitude at Nyquist and 80% of Nyquist with a shelf.
+            let ratio =
+                |x: f64| h.magnitude(x * sr / 2.) / sections.iter().map(|b| b.magnitude(x * PI)).product::<f64>();
+            let g = ratio(1.);
+            let v = ratio(0.8).powi(2);
+            let t = ((v - 1.) / (g * g - v)).sqrt() / (0.4 * PI).tan();
+            if (1e-6..1e6).contains(&t) && (g - 1.).abs() > 1e-6 {
+                sections.push(Biquad {
+                    a: [(1. - t) / (1. + t), 0.],
+                    b: [(1. + g * t) / (1. + t), (1. - g * t) / (1. + t), 0.],
+                });
+            }
+        }
+        sections
     }
 }
 
@@ -196,7 +235,9 @@ fn groups(roots: &Roots) -> ArrayVec<Pair, 9> {
     for chunk in real.chunks(2) {
         pairs.push(chunk.iter().copied().collect());
     }
-    pairs.sort_by(|x, y| x[0].norm_sqr().total_cmp(&y[0].norm_sqr()));
+    // Equal-radius Butterworth sections must stay in prototype order. Use a
+    // transitive key for both sorts so rounding noise cannot resolve a tie.
+    pairs.sort_by_key(|p| (p[0].norm().max(1e-12).ln() * 1e10).round() as i64);
     pairs
 }
 
@@ -269,7 +310,9 @@ fn fit(p: &Pair, n: [f64; 3], w: f64, all_pass: bool) -> Biquad {
         let b0 = dc * analog(0.);
         let b1 = ny * analog(PI);
         let (mut s1, mut s2) = (0., 0.);
-        for x in grid(0.995 * PI) {
+        // The real poles of Flat Tilt can sit many octaves above the
+        // signal. Include in-band points when the log grid collapses.
+        for x in grid(0.995 * PI).chain([0.3 * PI, 0.5 * PI, 0.7 * PI].into_iter().filter(|_| wp > PI)) {
             let t = target(x);
             if t <= 1e-30 {
                 continue;
@@ -323,6 +366,60 @@ mod tests {
                         let db = |x: f64| 20. * x.max(1e-6).log10();
                         let diff = (db(digital(f, sr, hz)) - db(h.magnitude(hz))).abs();
                         assert!(diff < 1.0, "{f:?} at {hz} Hz, {sr}: {diff} dB");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn equal_radius_sections_keep_prototype_order() {
+        let f = Filter {
+            shape: Shape::HighShelf,
+            slope: 96.,
+            hz: 10000.,
+            gain: 12.,
+            q: 1.,
+        };
+        let h = f.prototype();
+        for roots in [&h.poles, &h.zeros] {
+            for (group, pair) in groups(roots).iter().zip(roots.chunks_exact(2)) {
+                assert_eq!(group[0].re, pair[0].re);
+            }
+        }
+        let resonant = Filter {
+            q: 16.,
+            slope: 48.,
+            ..f
+        };
+        for hz in [8700., 9500., 10000., 10500.] {
+            assert!((20. * (digital(resonant, 44100., hz) / resonant.prototype().magnitude(hz)).log10()).abs() < 1.);
+        }
+    }
+
+    #[test]
+    fn steep_gain_shapes_follow_the_analog_curve() {
+        for sr in [44100., 48000.] {
+            for shape in Shape::ALL.into_iter().filter(|s| s.has_gain()) {
+                for slope in [24., 36., 48., 60., 72., 84., 96.] {
+                    for hz in [1000., 4000., 8000., 10000.] {
+                        for gain in [-12., 6., 12.] {
+                            let f = Filter {
+                                shape,
+                                slope,
+                                hz,
+                                gain,
+                                q: 1.,
+                            };
+                            let h = f.prototype();
+                            let sections = f.design(sr);
+                            for i in 1..=200 {
+                                let probe = i as f64 * 100.;
+                                let actual = sections.iter().map(|b| b.magnitude(TAU * probe / sr)).product::<f64>();
+                                let error = 20. * (actual / h.magnitude(probe)).log10();
+                                assert!(error.abs() < 1., "{f:?} at {probe} Hz, {sr}: {error} dB");
+                            }
+                        }
                     }
                 }
             }
