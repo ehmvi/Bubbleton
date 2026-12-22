@@ -28,8 +28,9 @@ What changed in each version of Bubbleton. The format follows
 - The File menu also opens the Racks and Impulse Responses folders.
 - The status bar shows Bubbleton's version at its right end.
 - Drop an Ableton Live theme (.ask, Live 10 and newer) onto the window to use its colours.
-  Text and accents are adjusted where needed to stay readable. The theme is kept in the
-  Themes folder and listed with the other themes.
+  Text, dim text and accents are made lighter or darker where needed to stay readable, also
+  on light and mid-grey themes: text keeps a contrast of 4.5:1, the rest 3:1. The theme is
+  kept in the Themes folder and listed with the other themes.
 - **RL-2A** is a built-in tube-style leveling compressor with Comp and Limit modes,
   HF emphasis and a dry/wet mix. Click the gain reduction or output meter
   to open a larger, resizable window.

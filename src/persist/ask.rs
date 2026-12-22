@@ -1,6 +1,7 @@
 //! Ableton Live theme files (`.ask`). The file is searched as text for the colours Bubbleton
 //! needs, which are then mapped onto a Bubbleton theme and pushed apart until text, surfaces and
-//! accents stay readable on each other.
+//! accents stay readable on each other: first by the luminance rules of the specification, then
+//! by Bubbleton's WCAG contrast minimums.
 
 use crate::model::Theme;
 
@@ -21,6 +22,13 @@ const DIM_CONTRAST: f32 = 45.0;
 
 /// Converts the text of a Live theme, or `None` when it has no `SurfaceBackground` colour.
 pub fn convert(text: &str) -> Option<Theme> {
+    let mut theme = mapping(text)?;
+    readable(&mut theme);
+    Some(theme)
+}
+
+/// The specified mapping of Live's colours onto a theme, with its luminance pushes.
+fn mapping(text: &str) -> Option<Theme> {
     let get = |name| colour(text, name);
     let bg = get("SurfaceBackground")?;
     // Not specified for a theme without ControlForeground: plain text that suits the background.
@@ -137,6 +145,154 @@ fn mix(a: Rgb, b: Rgb, f: f32) -> Rgb {
     })
 }
 
+/// WCAG contrast the text keeps on every background it is drawn on.
+const MIN_TEXT: f32 = 4.5;
+/// WCAG contrast of dim text, accents and inactive marks on the surfaces.
+const MIN_MARK: f32 = 3.0;
+
+/// Bubbleton's own rule after the mapping, which only measures luminance distances and so
+/// leaves dim text and accents near 1.5:1 on light and mid-grey themes. Each colour gets the
+/// WCAG contrast of its role against the backgrounds it is drawn on, by the smallest change of
+/// its HSL lightness; hue and saturation stay.
+/// - `text` 4.5:1 on the five surfaces. It moves away from them, on its own side; when even
+///   white or black is not enough, the surfaces that still fail move away from it instead.
+/// - `dim`, `orange`, `amber`, `cyan`, `solo` and `map` 3:1 on the surfaces. `orange` and
+///   `solo` also fill lit buttons under black labels, so a lightness that keeps those at 4.5:1
+///   is preferred where one exists; `amber` follows `orange`.
+/// - `teal` (selection) and `off` (buttons) are fills under the text: the text keeps 4.5:1 on
+///   them, and they get 3:1 on the surfaces where a lightness allows both. On dark themes none
+///   does, and the text wins: they then stay as close to the surfaces as the mapping put them.
+fn readable(t: &mut Theme) {
+    let lighter = rel_lum(t.text) >= rel_lum(t.strip_bg);
+    let (text_side, other_side) = if lighter {
+        (Side::Lighter, Side::Darker)
+    } else {
+        (Side::Darker, Side::Lighter)
+    };
+    let surfaces = |t: &Theme| [t.win_bg, t.strip_bg, t.strip_sel, t.panel, t.field];
+    let on_all = |c: Rgb, bgs: &[Rgb], min: f32| bgs.iter().all(|&b| contrast(c, b) >= min);
+    let bgs = surfaces(t);
+    if let Some(text) = lighten(t.text, text_side, |c| on_all(c, &bgs, MIN_TEXT)) {
+        t.text = text;
+    } else {
+        t.text = if lighter { WHITE } else { BLACK };
+        let text = t.text;
+        for s in [
+            &mut t.win_bg,
+            &mut t.strip_bg,
+            &mut t.strip_sel,
+            &mut t.panel,
+            &mut t.field,
+        ] {
+            // Always found: black or white is at least 4.5:1 from white or black text.
+            *s = lighten(*s, other_side, |c| contrast(c, text) >= MIN_TEXT).unwrap_or(*s);
+        }
+    }
+    let bgs = surfaces(t);
+    let mark = |c: Rgb| on_all(c, &bgs, MIN_MARK);
+    // Always found: the extreme on the text's side is farther from the surfaces than the text.
+    for c in [&mut t.dim, &mut t.cyan, &mut t.map] {
+        *c = lighten(*c, Side::Either, mark).unwrap_or(*c);
+    }
+    let under_black = |c: Rgb| contrast(c, BLACK) >= MIN_TEXT;
+    // Amber goes with orange, so the two stay alike as the mapping made them.
+    for c in [&mut t.orange, &mut t.amber, &mut t.solo] {
+        *c = lighten(*c, Side::Either, |c| mark(c) && under_black(c))
+            .or_else(|| lighten(*c, Side::Either, mark))
+            .unwrap_or(*c);
+    }
+    let text = t.text;
+    let under_text = |c: Rgb| contrast(c, text) >= MIN_TEXT;
+    for c in [&mut t.teal, &mut t.off] {
+        *c = lighten(*c, Side::Either, |c| mark(c) && under_text(c))
+            .or_else(|| lighten(*c, Side::Either, under_text))
+            .unwrap_or(*c);
+    }
+}
+
+/// Which way [`lighten`] may move a colour.
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Lighter,
+    Darker,
+    Either,
+}
+
+/// `c` itself when `ok(c)`, else `c` at the HSL lightness nearest its own, on `side`, that
+/// satisfies `ok` after rounding to 8 bits; `None` when no lightness does.
+fn lighten(c: Rgb, side: Side, ok: impl Fn(Rgb) -> bool) -> Option<Rgb> {
+    if ok(c) {
+        return Some(c);
+    }
+    const STEPS: u16 = 1000;
+    let (h, s, l0) = to_hsl(c);
+    (0..=STEPS)
+        .map(|k| f32::from(k) / f32::from(STEPS))
+        .filter(|&l| match side {
+            Side::Lighter => l > l0,
+            Side::Darker => l < l0,
+            Side::Either => true,
+        })
+        .map(|l| (l, from_hsl(h, s, l)))
+        .filter(|&(_, c)| ok(c))
+        .min_by(|a, b| (a.0 - l0).abs().total_cmp(&(b.0 - l0).abs()))
+        .map(|(_, c)| c)
+}
+
+/// WCAG 2 relative luminance, 0 to 1.
+fn rel_lum(c: Rgb) -> f32 {
+    let lin = |v: u8| {
+        let s = f32::from(v) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+}
+
+/// WCAG 2 contrast ratio, 1 to 21.
+fn contrast(a: Rgb, b: Rgb) -> f32 {
+    let (x, y) = (rel_lum(a), rel_lum(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// Hue (0 to 6), saturation and lightness (0 to 1).
+fn to_hsl(c: Rgb) -> (f32, f32, f32) {
+    let [r, g, b] = c.map(|v| f32::from(v) / 255.0);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    if d == 0.0 {
+        return (0.0, 0.0, l);
+    }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs());
+    let h = if max == r {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    (h, s.min(1.0), l)
+}
+
+fn from_hsl(h: f32, s: f32, l: f32) -> Rgb {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - (h.rem_euclid(2.0) - 1.0).abs());
+    let (r, g, b) = match h as u8 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c / 2.0;
+    [r, g, b].map(|v| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8)
+}
+
 /// Moves `c` toward `target` in steps of 1/20 until its luminance is `threshold` away from
 /// `reference` on the side of `target`; `target` itself when 20 steps are not enough.
 fn fix(c: Rgb, target: Rgb, reference: f32, threshold: f32) -> Rgb {
@@ -211,7 +367,7 @@ mod tests {
             ("ChosenPreListen", "#5480e4"),
             ("LearnMidi", "#6a55ec"),
         ]);
-        let t = convert(&text).expect("theme");
+        let t = mapping(&text).expect("theme");
         let l = |c| lum(c);
         assert!(l(t.text) - l([54, 54, 54]) >= TEXT_CONTRAST);
         for s in [t.win_bg, t.strip_bg, t.strip_sel, t.field, t.teal, t.off] {
@@ -234,7 +390,7 @@ mod tests {
 
     #[test]
     fn a_light_theme_with_only_a_background() {
-        let t = convert(&live11(&[("SurfaceBackground", "#e0e0e0")])).expect("theme");
+        let t = mapping(&live11(&[("SurfaceBackground", "#e0e0e0")])).expect("theme");
         // No ControlForeground: black text, pushed surfaces toward white.
         assert_eq!(t.text, BLACK);
         for s in [t.win_bg, t.strip_bg, t.strip_sel, t.field, t.off] {
@@ -251,5 +407,193 @@ mod tests {
         assert_eq!(convert(&live11(&[("ControlForeground", "#ffffff")])), None);
         assert_eq!(convert(&live11(&[("SurfaceBackground", "#zzzzzz")])), None);
         assert_eq!(convert(""), None);
+    }
+
+    /// Themes written for this test: a Live-like dark one, light, mid-grey with little contrast,
+    /// saturated, and themes with only a background (light, mid, pure white, pure mid-grey).
+    fn themes() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
+        vec![
+            (
+                "dark",
+                vec![
+                    ("SurfaceBackground", "#363636"),
+                    ("ControlForeground", "#b5b5b5"),
+                    ("Desktop", "#1e1e1e"),
+                    ("SurfaceHighlight", "#444444"),
+                    ("ControlBackground", "#1e1e1e"),
+                    ("ChosenDefault", "#ffad56"),
+                    ("ChosenAlternative", "#03c3d5"),
+                    ("TextDisabled", "#757575"),
+                    ("ViewControlOff", "#5c5c5c"),
+                    ("ChosenPreListen", "#5480e4"),
+                    ("LearnMidi", "#6a55ec"),
+                ],
+            ),
+            (
+                "light",
+                vec![
+                    ("SurfaceBackground", "#d7d7d7"),
+                    ("ControlForeground", "#202020"),
+                    ("Desktop", "#bdbdbd"),
+                    ("SurfaceHighlight", "#e8e8e8"),
+                    ("ControlBackground", "#f0f0f0"),
+                    ("ChosenDefault", "#ff9f1a"),
+                    ("ChosenAlternative", "#00b5c4"),
+                    ("TextDisabled", "#a0a0a0"),
+                    ("ViewControlOff", "#c0c0c0"),
+                    ("ChosenPreListen", "#ffd000"),
+                    ("LearnMidi", "#ff60ff"),
+                ],
+            ),
+            (
+                "mid-grey",
+                vec![
+                    ("SurfaceBackground", "#808080"),
+                    ("ControlForeground", "#909090"),
+                    ("Desktop", "#787878"),
+                    ("SurfaceHighlight", "#888888"),
+                    ("ControlBackground", "#707070"),
+                    ("ChosenDefault", "#a08060"),
+                    ("ChosenAlternative", "#608090"),
+                    ("TextDisabled", "#858585"),
+                ],
+            ),
+            (
+                "saturated",
+                vec![
+                    ("SurfaceBackground", "#1030a0"),
+                    ("ControlForeground", "#ffff00"),
+                    ("Desktop", "#001060"),
+                    ("SurfaceHighlight", "#2050d0"),
+                    ("ControlBackground", "#000830"),
+                    ("ChosenDefault", "#ff0000"),
+                    ("ChosenAlternative", "#00ff00"),
+                    ("ChosenPreListen", "#0000ff"),
+                    ("LearnMidi", "#ff00ff"),
+                ],
+            ),
+            ("only light", vec![("SurfaceBackground", "#f4f4f4")]),
+            ("only mid", vec![("SurfaceBackground", "#777777")]),
+            ("white", vec![("SurfaceBackground", "#ffffff")]),
+            ("pure mid-grey", vec![("SurfaceBackground", "#808080")]),
+        ]
+    }
+
+    /// The backgrounds of the surfaces.
+    fn surfaces(t: &Theme) -> [Rgb; 5] {
+        [t.win_bg, t.strip_bg, t.strip_sel, t.panel, t.field]
+    }
+
+    /// Lowest contrast of `c` on the surfaces.
+    fn worst(t: &Theme, c: Rgb) -> f32 {
+        surfaces(t).iter().map(|&s| contrast(c, s)).fold(f32::MAX, f32::min)
+    }
+
+    /// Every colour of an imported theme reaches the contrast of its role, on light, mid-grey,
+    /// saturated and dark themes alike. Only `teal` and `off` can stay below 3:1 on the surfaces,
+    /// where no lightness also keeps the text on them at 4.5:1.
+    #[test]
+    fn imported_themes_reach_wcag_contrasts() {
+        let mut short = Vec::new();
+        for (name, cols) in themes() {
+            let t = convert(&live11(&cols)).expect(name);
+            for s in surfaces(&t).into_iter().chain([t.teal, t.off]) {
+                assert!(contrast(t.text, s) >= MIN_TEXT, "{name}: text {:?} on {s:?}", t.text);
+            }
+            for (role, c) in [
+                ("dim", t.dim),
+                ("orange", t.orange),
+                ("amber", t.amber),
+                ("cyan", t.cyan),
+                ("solo", t.solo),
+                ("map", t.map),
+            ] {
+                assert!(worst(&t, c) >= MIN_MARK, "{name}: {role} {c:?} at {}", worst(&t, c));
+            }
+            // Below 3:1 only where no lightness of the colour gives both it and the text on it
+            // their contrast.
+            for (role, c) in [("teal", t.teal), ("off", t.off)] {
+                let both = |c: Rgb| worst(&t, c) >= MIN_MARK && contrast(t.text, c) >= MIN_TEXT;
+                if worst(&t, c) < MIN_MARK {
+                    assert!(lighten(c, Side::Either, both).is_none(), "{name}: {role} {c:?}");
+                    short.push((name, role));
+                }
+            }
+            assert_eq!(t.amber, t.orange, "{name}");
+        }
+        // Themes whose surfaces leave too little room between them and the text.
+        let tight = ["dark", "light", "saturated"];
+        let want: Vec<_> = tight.iter().flat_map(|&n| [(n, "teal"), (n, "off")]).collect();
+        assert_eq!(short, want);
+    }
+
+    /// Colours change only in lightness: hue and saturation stay (up to 8-bit rounding), a
+    /// colour that meets its rule is left as the mapping made it, and where the fills under the
+    /// text cannot reach 3:1 they keep the mapping's colours.
+    #[test]
+    fn only_lightness_changes() {
+        for (name, cols) in themes() {
+            let text = live11(&cols);
+            let (before, after) = (mapping(&text).unwrap(), convert(&text).unwrap());
+            let pairs = |t: &Theme| {
+                [
+                    t.win_bg,
+                    t.strip_bg,
+                    t.strip_sel,
+                    t.panel,
+                    t.field,
+                    t.text,
+                    t.dim,
+                    t.teal,
+                    t.orange,
+                    t.amber,
+                    t.off,
+                    t.cyan,
+                    t.solo,
+                    t.map,
+                ]
+            };
+            for (a, b) in pairs(&before).into_iter().zip(pairs(&after)) {
+                let ((h0, s0, _), (h1, s1, l1)) = (to_hsl(a), to_hsl(b));
+                // Hue means little for a grey or a colour within a few steps of black or white.
+                if a == b || s0 < 0.05 || !(0.04..=0.96).contains(&l1) {
+                    continue;
+                }
+                let dh = (h0 - h1).abs().min(6.0 - (h0 - h1).abs());
+                assert!(dh < 0.08, "{name}: hue of {a:?} -> {b:?}");
+                assert!((s0 - s1).abs() < 0.08, "{name}: saturation of {a:?} -> {b:?}");
+            }
+            if matches!(name, "dark" | "light" | "saturated") {
+                assert_eq!((after.teal, after.off), (before.teal, before.off), "{name}");
+            }
+        }
+        // The Live-like dark theme needs only small pushes: its surfaces, text and the accents
+        // that already read well are kept.
+        let text = live11(&themes()[0].1);
+        let (before, after) = (mapping(&text).unwrap(), convert(&text).unwrap());
+        assert_eq!(surfaces(&after), surfaces(&before));
+        assert_eq!(
+            (after.text, after.orange, after.cyan),
+            (before.text, before.orange, before.cyan)
+        );
+        assert_ne!(after.dim, before.dim);
+    }
+
+    #[test]
+    fn lighten_moves_lightness_the_least_needed() {
+        let ok = |c: Rgb| contrast(c, WHITE) >= 4.5;
+        assert_eq!(lighten([10, 20, 30], Side::Either, ok), Some([10, 20, 30]));
+        // Orange on white goes darker, keeping its hue.
+        let o = lighten(ORANGE, Side::Either, ok).unwrap();
+        assert!(ok(o) && rel_lum(o) < rel_lum(ORANGE));
+        assert!((to_hsl(o).0 - to_hsl(ORANGE).0).abs() < 0.05, "{o:?}");
+        assert!(lighten(ORANGE, Side::Lighter, ok).is_none());
+        // The nearest: one 8-bit step less would fail.
+        let g = lighten([200, 200, 200], Side::Darker, ok).unwrap();
+        assert!(ok(g) && !ok(g.map(|v| v + 1)), "{g:?}");
+        for c in [[0, 0, 0], [255, 255, 255], [255, 0, 0], [3, 195, 213], [128, 64, 200]] {
+            let (h, s, l) = to_hsl(c);
+            assert_eq!(from_hsl(h, s, l), c);
+        }
     }
 }
