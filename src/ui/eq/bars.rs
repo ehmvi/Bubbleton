@@ -38,13 +38,14 @@ impl Editor {
             format!("Latency {:.1} ms", latency as f64 * 1000. / eq.sample_rate())
         };
         let readout = format!("{} / {MAX_BANDS} bands    {label}", s.bands.len());
-        // Make room for the readout even at the minimum window width.
-        let end = if linear { 838. } else { 764. };
-        let compact = rect.width() < end + 250.;
+        // The specified layout when it fits; otherwise squeeze the buttons so the
+        // readout stays visible down to the minimum window width.
+        let end = if linear { 738. } else { 664. };
+        let reserve = |font: f32| readout.len() as f32 * font * 0.61 + 12.;
+        let compact = 100. + end + reserve(12.) > rect.width();
         let font = if compact { 10. } else { 12. };
-        let reserve = readout.len() as f32 * font * 0.61 + 12.;
         let start = if compact { 62. } else { 100. };
-        let k = ((rect.width() - start - reserve) / (end - 100.)).clamp(0.5, 1.);
+        let k = ((rect.width() - start - reserve(font)) / end).clamp(0.5, 1.);
         let at = |x: f32, w: f32| Rect::from_min_size(rect.min + vec2(start + x * k, 6.), vec2(w * k, 18.));
         ui.painter().text(
             rect.left_center() + vec2(6., 0.),
@@ -62,7 +63,10 @@ impl Editor {
             self.load(now);
         }
         if button(ui, at(202., 44.), "Reset", None).clicked() {
-            *s = Settings::default();
+            *s = Settings {
+                resolution: 0,
+                ..Settings::default()
+            };
             self.selection.clear();
         }
         let mut x = 256.;
