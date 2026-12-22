@@ -1,8 +1,8 @@
-//! A hosted device: a built-in effect, a VST2 plugin or a VST3 plugin. One `Arc<Device>` is
+//! A hosted device: a built-in effect, VST2, VST3 or CLAP plugin. One `Arc<Device>` is
 //! shared by the UI (panel, editor, state) and the engine (audio thread).
 //!
 //! Threading contract, the same for every implementation of [`Processor`]:
-//! - `process`, `process_with_sidechain` and `midi` are called on the audio thread only.
+//! - `process`, `process_with_sidechain`, `is_busy` and `midi` are called on the audio thread only.
 //! - Everything else is called from non-realtime threads (UI thread, loader thread).
 //! - `prepare` is only called while the device is not being processed: before it is handed to
 //!   the engine, or while the caller holds the engine lock.
@@ -16,7 +16,7 @@ use crate::model::{ChainDesc, PluginDesc};
 use crate::util::AtomicF32;
 use std::any::Any;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// One parameter of a built-in device, in its own unit (dB, ms, %, -1..1, 0/1).
 pub struct Param {
@@ -53,14 +53,18 @@ impl Param {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DevKind {
+    Eq,
+    Leveler,
     Limiter,
     Utility,
     Gate,
+    Voice,
     Tuner,
     IrLoader,
     IrCapture,
     Vst2,
     Vst3,
+    Clap,
 }
 
 pub trait Processor: Send + Sync {
@@ -72,6 +76,10 @@ pub trait Processor: Send + Sync {
     /// Audio thread. A resolved key has the same frame count as the main input.
     fn process_with_sidechain(&self, l: &mut [f32], r: &mut [f32], _sc: Option<(&[f32], &[f32])>) {
         self.process(l, r);
+    }
+    /// Audio thread. Learning and capture need process calls even on a silent strip.
+    fn is_busy(&self) -> bool {
+        false
     }
     /// Whether this device accepts an external detector input.
     fn has_sidechain(&self) -> bool {
@@ -124,6 +132,8 @@ pub struct Device {
     /// "Device on". When false the engine skips `midi` and `process` and passes audio through.
     /// The UI keeps it equal to `PluginDesc::enabled`; the MIDI thread may toggle it directly.
     pub enabled: AtomicBool,
+    /// Cumulative time in audio processing, sampled by the Performance Monitor.
+    pub busy_ns: AtomicU64,
     pub imp: Box<dyn Processor>,
 }
 
@@ -156,20 +166,18 @@ pub struct Loaded {
     /// Display name reported by the plugin (VST2 effect name, VST3 class name). May be empty;
     /// the caller then keeps the name it has.
     pub name: String,
-    /// VST3 class id (32 upper-case hex digits, as reported by the native plugin), else "".
+    /// VST3 class id or CLAP descriptor id, otherwise empty.
     pub cid: String,
     pub imp: Box<dyn Processor>,
 }
 
-/// Creates the device a description names, restores its state and prepares it.
-///
-/// - `builtin:*` -> `builtin::create`.
-/// - a path ending in `.vst3` (ASCII case-insensitive) -> `plugin::vst3::load(path, cid)`.
-/// - anything else -> `plugin::vst2::load(path)`.
-///
-/// Order: load, `set_on(desc.enabled)`, `set_state(hex_decode(desc.state))` if the state is
-/// not empty, then `prepare(sr, max_block)`. The device name is `desc.name` unless that is
-/// empty, in which case it is the name the plugin reports. Must not be called for a rack.
+/// A CLAP module or bundle, matched without slicing inside a UTF-8 character.
+pub fn is_clap_path(path: &str) -> bool {
+    path.as_bytes()
+        .last_chunk::<5>()
+        .is_some_and(|s| s.eq_ignore_ascii_case(b".clap"))
+}
+
 /// True when `path` ends in ".vst3" in any letter case. Compared as bytes: slicing the string
 /// five bytes from its end would panic inside a multi-byte character ("Größe.so").
 pub fn is_vst3_path(path: &str) -> bool {
@@ -177,7 +185,9 @@ pub fn is_vst3_path(path: &str) -> bool {
     b.len() >= 5 && b[b.len() - 5..].eq_ignore_ascii_case(b".vst3")
 }
 
-/// The error text is the one the specs list ("Could not load ...", "Not a VST3 plugin", ...).
+/// Creates a built-in or hosted plugin, preserving the saved name when present.
+/// VST and built-ins restore state before prepare. CLAP restores it after
+/// activation. Rack descriptions must be handled by the chain loader.
 pub fn load(desc: &PluginDesc, sr: f64, max_block: usize) -> Result<DeviceRef, String> {
     use crate::model::hex_decode;
     let path = desc.path.as_str();
@@ -191,6 +201,8 @@ pub fn load(desc: &PluginDesc, sr: f64, max_block: usize) -> Result<DeviceRef, S
                 imp,
             },
         )
+    } else if is_clap_path(path) {
+        (DevKind::Clap, crate::plugin::clap::load(path, &desc.cid)?)
     } else if is_vst3_path(path) {
         (DevKind::Vst3, crate::plugin::vst3::load(path, &desc.cid)?)
     } else {
@@ -210,12 +222,19 @@ pub fn load(desc: &PluginDesc, sr: f64, max_block: usize) -> Result<DeviceRef, S
         },
         kind,
         enabled: AtomicBool::new(desc.enabled),
+        busy_ns: AtomicU64::new(0),
         imp: loaded.imp,
     };
+    // CLAP restores the saved stream after activation at the actual engine rate.
+    if kind == DevKind::Clap {
+        dev.imp.prepare(sr, max_block);
+    }
     if !desc.state.is_empty() {
         dev.imp.set_state(&hex_decode(&desc.state));
     }
-    dev.imp.prepare(sr, max_block);
+    if kind != DevKind::Clap {
+        dev.imp.prepare(sr, max_block);
+    }
     Ok(Arc::new(dev))
 }
 

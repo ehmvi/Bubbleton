@@ -122,6 +122,10 @@ impl AdaptiveGate {
 }
 
 impl Processor for AdaptiveGate {
+    fn is_busy(&self) -> bool {
+        self.is_learning()
+    }
+
     fn prepare(&self, sr: f64, _: usize) {
         self.learning.store(false, Ordering::Release);
         *self.capture.lock() = None;

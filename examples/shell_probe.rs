@@ -179,7 +179,7 @@ fn controller() {
     pause();
     check(FRAMES.load(Ordering::SeqCst) == f, "no frames while hidden");
     let dt = TICKS.load(Ordering::SeqCst) - t;
-    check(dt >= 20, &format!("{dt} ticks while hidden for 2 s"));
+    check((1..=3).contains(&dt), &format!("{dt} ticks while hidden for 2 s"));
 
     step(t0, "show");
     shell::request_show();

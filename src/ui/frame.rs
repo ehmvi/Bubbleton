@@ -1,7 +1,7 @@
 //! One UI frame: order of the parts, keyboard shortcuts, dropped files, loading overlay,
 //! status bar. Spec: `ui-main` sections 2.1 to 2.3, 2.6 and 2.9.
 use super::style::{col, theme};
-use super::{Action, App, Cmd, browser, devices, dialogs, mixer, ops, prefs, strip, topbar};
+use super::{Action, App, Cmd, browser, devices, dialogs, mixer, ops, perfmon, prefs, strip, topbar};
 use eframe::egui;
 use egui::{Color32, Key, Modifiers};
 
@@ -129,8 +129,10 @@ pub fn frame(app: &mut App, ui: &mut egui::Ui) {
     prefs::show(app, ui);
     browser::show(app, ui);
     dialogs::show(app, ui);
+    perfmon::show(app, ui);
     strip::map_overlay(app, ui);
     ops::run(app);
+    super::leveler::windows(app, ui.ctx());
     app.flush_engine();
     super::style::draw_scanlines(ui.ctx());
 }
@@ -157,7 +159,7 @@ pub(super) fn dropped_file(app: &mut App, ctx: &egui::Context, path: &std::path:
             state.extend_from_slice(path.to_string_lossy().as_bytes());
             desc.state = model::hex_encode(&state);
             desc
-        } else if p.ends_with(".vst3") || p.ends_with(".so") || p.ends_with(".vst") {
+        } else if p.ends_with(".clap") || p.ends_with(".vst3") || p.ends_with(".so") || p.ends_with(".vst") {
             PluginDesc::builtin(&path.to_string_lossy(), "")
         } else {
             return;
@@ -407,6 +409,47 @@ mod headless {
         texts
     }
 
+    #[test]
+    fn cpu_box_opens_monitor_and_controls_use_the_normal_sync_path() {
+        use crate::model::{BUILTIN_UTILITY, PluginDesc};
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        let mut rack = PluginDesc::rack();
+        rack.chains.as_mut().unwrap()[0]
+            .plugins
+            .push(PluginDesc::builtin(BUILTIN_UTILITY, "Utility"));
+        let ch = &mut app.chans[0];
+        ch.s.plugins.push(rack);
+        ch.live = crate::device::load_chain(&ch.s.plugins, 48000.0, 64, &mut vec![]);
+        run(&mut app, &ctx, vec![], 3, &mut frame);
+        let cpu = egui::pos2(1060.0, 13.0);
+        click(&mut app, &ctx, cpu);
+        assert!(app.top_ui.monitor.open);
+        run(&mut app, &ctx, vec![], 3, &mut frame);
+        let out = ctx.run_ui(input(ctx.input(|i| i.time) + 0.033, vec![]), |ui| frame(&mut app, ui));
+        let center = |label| {
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect().center()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        let on = egui::pos2(center("On").x, center("1 Audio · Audio Effect Rack · Utility").y);
+        click(&mut app, &ctx, center("Park idle plugins"));
+        assert!(app.dirty && !app.sess.park && !app.engine.park.load(std::sync::atomic::Ordering::Relaxed));
+        app.dirty = false;
+        click(&mut app, &ctx, on);
+        assert!(app.dirty && !app.chans[0].s.plugins[0].chains.as_ref().unwrap()[0].plugins[0].enabled);
+        let crate::device::Live::Rack(chains) = &app.chans[0].live[0] else {
+            panic!()
+        };
+        assert!(chains[0][0].is_none());
+        click(&mut app, &ctx, cpu);
+        assert!(!app.top_ui.monitor.open);
+    }
+
     /// Hover texts of the top bar (screens 29c, 29d) appear after resting on the widget.
     #[test]
     fn topbar_tooltips() {
@@ -415,9 +458,9 @@ mod headless {
         run(&mut app, &ctx, vec![], 3, &mut |app, ui| frame(app, ui));
         let texts = texts_after_hover(&mut app, &ctx, egui::pos2(1060.0, 13.0), 40);
         assert!(
-            texts
-                .iter()
-                .any(|t| t == "Audio processing load (time spent / buffer duration)"),
+            texts.iter().any(
+                |t| t == "Audio processing load (time spent / buffer duration). Click for the Performance Monitor."
+            ),
             "{texts:?}"
         );
         // Escape closes an open menu and nothing else; afterwards hover texts appear again.
@@ -435,9 +478,9 @@ mod headless {
         assert!(!app.map_mode, "a second Escape runs action 16");
         let texts = texts_after_hover(&mut app, &ctx, egui::pos2(1060.0, 13.0), 40);
         assert!(
-            texts
-                .iter()
-                .any(|t| t == "Audio processing load (time spent / buffer duration)"),
+            texts.iter().any(
+                |t| t == "Audio processing load (time spent / buffer duration). Click for the Performance Monitor."
+            ),
             "{texts:?}"
         );
     }

@@ -1271,7 +1271,7 @@ fn insert_dev(app: &mut App, t: BrowserTarget, mut desc: PluginDesc) {
     let at = descs.len();
     descs.push(desc);
     ll.insert(at, Live::Dev(dev.clone()));
-    if matches!(dev.kind, DevKind::Vst2 | DevKind::Vst3) {
+    if matches!(dev.kind, DevKind::Vst2 | DevKind::Vst3 | DevKind::Clap) {
         dev.imp.open_editor();
     }
     app.touch_structure();

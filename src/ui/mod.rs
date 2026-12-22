@@ -5,7 +5,7 @@
 //! Frame order (`frame::frame`, spec `ui-main` section 2.1):
 //! `App::tick` -> loading overlay -> shortcuts -> dropped files -> `topbar::show` ->
 //! status bar -> `devices::show` -> `mixer::show` -> `ops::run` (queued commands) ->
-//! `prefs::show`, `browser::show`, `dialogs::show` -> `strip::map_overlay` ->
+//! `prefs::show`, `browser::show`, `dialogs::show`, `perfmon::show` -> `strip::map_overlay` ->
 //! `ops::run` again (commands queued by the windows) -> `App::flush_engine`.
 use crate::audio::Backend;
 use crate::device::Live;
@@ -19,12 +19,15 @@ use std::time::Instant;
 
 pub mod app;
 pub mod browser;
+mod device_windows;
 pub mod devices;
 pub mod dialogs;
 pub mod frame;
+mod leveler;
 pub mod mixer;
 pub mod ops;
 pub mod panels;
+mod perfmon;
 pub mod prefs;
 pub mod strip;
 pub mod style;

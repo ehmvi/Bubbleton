@@ -16,6 +16,7 @@ name = "bubbleton"
 path = "src/main.rs"
 
 [dependencies]
+arrayvec = "0.7"
 eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "clipboard", "links", "accesskit"] }
 vst3 = "0.3"
 libloading = "0.9"

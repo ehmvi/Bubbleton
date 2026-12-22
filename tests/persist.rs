@@ -122,17 +122,19 @@ fn legacy_and_current_session_fields_round_trip() {
     let (old, existed, d) = load_value("legacy", &legacy);
     assert!(existed && !old.expanded && old.theme.is_empty());
     assert!(old.favs.is_empty() && old.hidden_racks.is_empty());
+    assert!(old.park);
     let plugin = &old.strips[0].plugins[0];
     assert_eq!(plugin.sidechain, None);
     assert!(!plugin.folded);
     let file = d.join("session.json");
     persist::save_session_to(&file, &old).unwrap();
     assert!(
-        read(&file).ends_with(r#""seen_version":"0.1.0","expanded":false,"theme":"","favs":[],"hidden_racks":[]}"#)
+        read(&file).ends_with(r#""seen_version":"0.1.0","expanded":false,"theme":"","park":true,"favs":[],"hidden_racks":[]}"#)
     );
 
     legacy["seen_version"] = "0.2.0".into();
     legacy["expanded"] = true.into();
+    legacy["park"] = false.into();
     legacy["theme"] = "Warm Dark".into();
     legacy["strips"][0]["plugins"] = serde_json::json!([
         {"path":"builtin:gate","cid":"","name":"Adaptive Gate","enabled":true,"state":"01","sidechain":0},
@@ -142,6 +144,7 @@ fn legacy_and_current_session_fields_round_trip() {
     std::fs::write(&file, legacy.to_string()).unwrap();
     let (session, existed) = persist::load_session_from(&file);
     assert!(existed && session.expanded);
+    assert!(!session.park);
     assert_eq!(session.theme, "Warm Dark");
     let plugins = &session.strips[0].plugins;
     assert_eq!(plugins[0].sidechain, Some(0));
@@ -152,7 +155,7 @@ fn legacy_and_current_session_fields_round_trip() {
     persist::save_session_to(&file, &session).unwrap();
     let text = read(&file);
     assert!(
-        text.ends_with(r#""seen_version":"0.2.0","expanded":true,"theme":"Warm Dark","favs":[],"hidden_racks":[]}"#)
+        text.ends_with(r#""seen_version":"0.2.0","expanded":true,"theme":"Warm Dark","park":false,"favs":[],"hidden_racks":[]}"#)
     );
     assert!(text.contains(r#""state":"02","sidechain":3,"folded":true"#));
     assert!(text.contains(r#""name":"Strobe Tuner","enabled":false,"state":""}"#));
@@ -719,4 +722,28 @@ fn maps_are_dropped_with_replaced_strips() {
     let _ = std::fs::remove_dir_all(&d);
     assert_eq!(l.strips[0].name, "1 Audio");
     assert!(l.maps.is_empty(), "{:?}", l.maps);
+}
+
+#[test]
+fn clap_folders_are_added_once_to_older_sessions() {
+    let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(target_os = "linux")]
+    let system = "/usr/lib/clap";
+    #[cfg(target_os = "macos")]
+    let system = "/Library/Audio/Plug-Ins/CLAP";
+    assert!(model::default_plugin_dirs().iter().any(|d| d == system));
+    let legacy = serde_json::json!({"seen_version":"0.4.5","plugin_dirs":["/user",system]});
+    let (mut session, _, dir) = load_value("clap", &legacy);
+    assert_eq!(session.plugin_dirs[0], "/user");
+    assert_eq!(session.plugin_dirs.iter().filter(|p| *p == system).count(), 1);
+    #[cfg(target_os = "linux")]
+    assert!(session.plugin_dirs.iter().any(|d| d == "/usr/local/lib/clap"));
+    let file = dir.join("session.json");
+    session.plugin_dirs.clear();
+    session.seen_version = model::VERSION.into();
+    persist::save_session_to(&file, &session).unwrap();
+    assert!(persist::load_session_from(&file).0.plugin_dirs.is_empty());
+    std::fs::write(&file, r#"{"seen_version":"0.4.6","plugin_dirs":[]}"#).unwrap();
+    assert!(persist::load_session_from(&file).0.plugin_dirs.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
 }

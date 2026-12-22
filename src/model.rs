@@ -19,18 +19,25 @@ pub fn version_newer(entry: &str, seen: &str) -> bool {
 /// Display name and `PluginDesc::name` of a rack. A rack has `path == ""` and `chains == Some(..)`.
 pub const RACK_NAME: &str = "Audio Effect Rack";
 
+pub const BUILTIN_EQ: &str = "builtin:eq";
+/// Tube-style leveling compressor.
+pub const BUILTIN_2A: &str = "builtin:2a";
 pub const BUILTIN_LIMITER: &str = "builtin:limiter";
 pub const BUILTIN_UTILITY: &str = "builtin:utility";
 pub const BUILTIN_GATE: &str = "builtin:gate";
+pub const BUILTIN_VOICE: &str = "builtin:voice";
 pub const BUILTIN_IRLOADER: &str = "builtin:irloader";
 pub const BUILTIN_IRCAPTURE: &str = "builtin:ircapture";
 pub const BUILTIN_TUNER: &str = "builtin:tuner";
 
 /// Built-in device paths and display names in browser order.
 pub const BUILTINS: &[(&str, &str)] = &[
+    (BUILTIN_EQ, "RL-EQ"),
+    (BUILTIN_2A, "RL-2A"),
     (BUILTIN_LIMITER, "Limiter"),
     (BUILTIN_UTILITY, "Utility"),
     (BUILTIN_GATE, "Adaptive Gate"),
+    (BUILTIN_VOICE, "Voice Cleaner"),
     (BUILTIN_IRLOADER, "IR Loader"),
     (BUILTIN_IRCAPTURE, "IR Capture"),
     (BUILTIN_TUNER, "Strobe Tuner"),
@@ -46,6 +53,10 @@ pub struct Session {
     pub strips: Vec<Strip>,
     pub audio: AudioCfg,
     pub plugin_dirs: Vec<String>,
+    /// Bubbleton has its own version numbers. Remember this migration even
+    /// after a user removes every CLAP folder in Preferences.
+    #[serde(default)]
+    pub clap_dirs_added: bool,
     /// Plugin catalogue shown in the browser (result of the last scan).
     pub plugins: Vec<Entry>,
     pub autostart_set: bool,
@@ -59,6 +70,8 @@ pub struct Session {
     pub expanded: bool,
     /// Selected theme label. The colours are stored in theme.json.
     pub theme: String,
+    /// Pause device chains after 30 seconds of silence.
+    pub park: bool,
     /// Favourite plugin keys in the form `path|cid`.
     pub favs: Vec<String>,
     /// Saved rack file stems hidden from the browser.
@@ -151,9 +164,9 @@ pub enum Out {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct PluginDesc {
-    /// `builtin:*`, a `.vst3` bundle path, a VST2 plugin path, or "" for a rack.
+    /// `builtin:*`, a `.vst3` bundle path, a CLAP or VST2 plugin path, or "" for a rack.
     pub path: String,
-    /// VST3 class id as 32 upper-case hex digits, otherwise "".
+    /// VST3 class id as 32 upper-case hex digits or CLAP descriptor id, otherwise "".
     pub cid: String,
     pub name: String,
     pub enabled: bool,
@@ -489,6 +502,7 @@ impl Default for Session {
             ],
             audio: AudioCfg::default(),
             plugin_dirs: default_plugin_dirs(),
+            clap_dirs_added: true,
             plugins: Vec::new(),
             autostart_set: false,
             midi_in: Vec::new(),
@@ -497,6 +511,7 @@ impl Default for Session {
             seen_version: String::new(),
             expanded: false,
             theme: String::new(),
+            park: true,
             favs: Vec::new(),
             hidden_racks: Vec::new(),
         }
@@ -515,6 +530,7 @@ pub fn default_plugin_dirs() -> Vec<String> {
         }
         dirs.push(path);
     }
+    add_clap_dirs(&mut dirs);
     dirs
 }
 
@@ -540,7 +556,39 @@ pub fn default_plugin_dirs() -> Vec<String> {
         }
         v.push(format!("/run/current-system/sw/lib/{sub}"));
     }
+    add_clap_dirs(&mut v);
     v
+}
+
+/// Add native CLAP search paths without duplicating user folders.
+pub(crate) fn add_clap_dirs(dirs: &mut Vec<String>) {
+    let mut add = |path: String| {
+        if !path.is_empty() && !dirs.iter().any(|d| d.eq_ignore_ascii_case(&path)) {
+            dirs.push(path);
+        }
+    };
+    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty());
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(home) = home {
+            add(format!("{home}/.clap"));
+        }
+        add("/usr/lib/clap".into());
+        add("/usr/local/lib/clap".into());
+        if let Some(paths) = std::env::var_os("CLAP_PATH") {
+            for path in std::env::split_paths(&paths) {
+                add(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let path = "/Library/Audio/Plug-Ins/CLAP";
+        if let Some(home) = home {
+            add(format!("{home}{path}"));
+        }
+        add(path.into());
+    }
 }
 
 /// Highest volume the fader reaches (dB).

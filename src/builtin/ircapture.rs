@@ -341,6 +341,10 @@ fn save(dir: &Path, ir: &Rendered, float: bool) -> String {
 }
 
 impl Processor for IrCapture {
+    fn is_busy(&self) -> bool {
+        is_capturing()
+    }
+
     fn prepare(&self, sr: f64, _max_block: usize) {
         self.rate.store(sr.to_bits(), Ordering::Relaxed);
     }
@@ -449,6 +453,30 @@ mod tests {
     }
 
     #[test]
+    fn arming_capture_wakes_an_idle_strip_even_with_silent_output() {
+        use crate::device::Live;
+        use crate::model::{BUILTIN_IRCAPTURE, PluginDesc};
+        let _g = SERIAL.lock();
+        reset();
+        let mut app = crate::ui::App::blank(crate::model::Session::default());
+        let desc = PluginDesc::builtin(BUILTIN_IRCAPTURE, "IR Capture");
+        let source = app.load_device(&desc).unwrap();
+        let sink = app.load_device(&desc).unwrap();
+        app.chans[0].s.plugins = vec![desc.clone(), desc];
+        app.chans[0].live = vec![Live::Dev(source.clone()), Live::Dev(sink)];
+        app.rebuild_engine();
+        let parked = &app.chans[0].meter.parked;
+        let mut engine = app.engine.engine.lock();
+        engine.process(&[], &mut [], 1_440_000, &[]);
+        assert!(parked.load(Ordering::Relaxed));
+        source.imp.as_any().downcast_ref::<IrCapture>().unwrap().start_capture();
+        engine.process(&[], &mut [], 128, &[]);
+        assert!(!parked.load(Ordering::Relaxed));
+        assert_eq!(STATE.load(Ordering::Acquire), CAPTURING);
+        reset();
+    }
+
+    #[test]
     fn two_devices_capture() {
         let _g = SERIAL.lock();
         reset();
@@ -457,6 +485,7 @@ mod tests {
         let mut fake = Fake { hist: [[0.0; 3]; 2] };
         a.start_capture();
         assert!(is_capturing());
+        assert!(a.is_busy() && b.is_busy());
         assert_eq!(status(), "Capturing...");
         let (mut l, mut r) = (vec![0.0f32; 64], vec![0.0f32; 64]);
         let mut first = true;
@@ -478,6 +507,7 @@ mod tests {
         }
         assert_eq!(STATE.load(Ordering::Acquire), DONE);
         assert!(!is_capturing());
+        assert!(!a.is_busy() && !b.is_busy());
         // Done: both devices pass audio through.
         l.fill(0.3);
         a.process(&mut l, &mut r);

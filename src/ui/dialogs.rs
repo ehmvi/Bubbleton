@@ -32,7 +32,7 @@ pub const CHANGELOG: &[(&str, &str, &str)] = &[
     (
         "0.1.0",
         "Welcome to Bubbleton",
-        "Bubbleton is a live mixer and plugin host for macOS and Linux. Create audio, MIDI, group and return tracks, route your mix, and host VST3 and VST2 plugins.",
+        "Bubbleton is a live mixer and plugin host for macOS and Linux. Create audio, MIDI, group and return tracks, route your mix, and host CLAP, VST3 and VST2 plugins.",
     ),
     (
         "0.1.0",
