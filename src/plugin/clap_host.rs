@@ -74,8 +74,9 @@ unsafe extern "C" fn ignore(_: H) {}
 unsafe extern "C" fn log(_: H, _: i32, _: *const c_char) {}
 unsafe extern "C" fn rescan(_: H, _: u32) {}
 unsafe extern "C" fn clear(_: H, _: u32, _: u32) {}
-unsafe extern "C" fn accept(_: H) -> bool {
-    true
+// The editor window belongs to the mixer and opens and closes from it only.
+unsafe extern "C" fn refuse(_: H) -> bool {
+    false
 }
 unsafe extern "C" fn request_process(h: H) {
     unsafe { data(h) }.wake.store(true, Release);
@@ -122,8 +123,8 @@ unsafe extern "C" fn get_extension(_: H, id: *const c_char) -> *const c_void {
     static GUI: HostGui = HostGui {
         resize_hints_changed: ignore,
         request_resize,
-        request_show: accept,
-        request_hide: accept,
+        request_show: refuse,
+        request_hide: refuse,
         closed,
     };
     static STATE: HostState = HostState { mark_dirty };
@@ -280,5 +281,20 @@ mod linux {
         };
         host_thread::remove(token);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn show_and_hide_requests_report_that_nothing_happened() {
+        // SAFETY: the static table outlives the test and ignores the host.
+        unsafe {
+            let gui = &*get_extension(ptr::null(), c"clap.gui".as_ptr()).cast::<HostGui>();
+            assert!(!(gui.request_show)(ptr::null()));
+            assert!(!(gui.request_hide)(ptr::null()));
+        }
     }
 }
