@@ -4,7 +4,10 @@ use super::{clap_abi::*, editor, host_thread};
 use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Relaxed, Release},
+};
 
 /// A plugin edited a parameter or its non-parameter state since the last save.
 pub static PLUGIN_EDITED: AtomicBool = AtomicBool::new(false);
@@ -76,13 +79,13 @@ unsafe extern "C" fn mark_dirty(_: H) {
     PLUGIN_EDITED.store(true, Relaxed);
 }
 unsafe extern "C" fn request_callback(h: H) {
-    unsafe { data(h) }.callback.store(true, Relaxed);
+    unsafe { data(h) }.callback.store(true, Release);
 }
 unsafe extern "C" fn request_restart(h: H) {
-    unsafe { data(h) }.restart.store(true, Relaxed);
+    unsafe { data(h) }.restart.store(true, Release);
 }
 unsafe extern "C" fn request_flush(h: H) {
-    unsafe { data(h) }.flush.store(true, Relaxed);
+    unsafe { data(h) }.flush.store(true, Release);
 }
 unsafe extern "C" fn closed(h: H, _: bool) {
     unsafe { data(h) }.close.store(true, Relaxed);

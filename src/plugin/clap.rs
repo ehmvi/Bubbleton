@@ -12,7 +12,10 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed},
+};
 use std::sync::{Arc, Weak};
 
 pub use super::clap_host::PLUGIN_EDITED;
@@ -159,21 +162,21 @@ impl Ports {
     }
 
     fn bind(&mut self, frames: usize, main: Option<(&[f32], &[f32])>, sc: Option<(&[f32], &[f32])>) {
-        let mut offset = 0;
+        let mut samples = self.samples.iter_mut();
+        let mut pointers = self.ptrs.as_mut_slice();
         for (port, buffer) in self.buffers.iter_mut().enumerate() {
             let input = match port {
                 0 => main,
                 1 => sc,
                 _ => None,
             };
+            // Split off a disjoint table before handing its address to C.
+            // No later port reborrows the entries of an earlier one.
             let count = self.counts[port];
-            *buffer = Buffer {
-                channel_count: count as u32,
-                data32: self.ptrs.as_mut_ptr().wrapping_add(offset),
-                ..Buffer::default()
-            };
-            for channel in 0..count {
-                let dst = &mut self.samples[offset][..frames];
+            let (table, rest) = pointers.split_at_mut(count);
+            pointers = rest;
+            for (channel, (ptr, storage)) in table.iter_mut().zip(&mut samples).enumerate() {
+                let dst = &mut storage[..frames];
                 match input {
                     Some((l, r)) if port == 0 && count == 1 => {
                         for i in 0..frames {
@@ -183,9 +186,13 @@ impl Ports {
                     Some((l, r)) => dst.copy_from_slice(if channel == 0 { l } else { r }),
                     None => dst.fill(0.0),
                 }
-                self.ptrs[offset] = dst.as_mut_ptr();
-                offset += 1;
+                *ptr = dst.as_mut_ptr();
             }
+            *buffer = Buffer {
+                channel_count: count as u32,
+                data32: table.as_mut_ptr(),
+                ..Buffer::default()
+            };
         }
     }
 
@@ -422,13 +429,13 @@ impl Shared {
     }
 
     fn service(&self) {
-        if self.data.callback.swap(false, Relaxed)
+        if self.data.callback.swap(false, Acquire)
             && let Some(call) = self.p().on_main_thread
         {
             // SAFETY: the service timer only runs on the plugin thread.
             unsafe { call(self.plugin) };
         }
-        if self.data.restart.swap(false, Relaxed) {
+        if self.data.restart.swap(false, Acquire) {
             let (rate, block) = {
                 let a = self.audio.lock();
                 (a.rate, a.block)
@@ -448,7 +455,7 @@ impl Shared {
     }
 
     fn flush(&self) {
-        if !self.data.flush.swap(false, Relaxed) {
+        if !self.data.flush.swap(false, Acquire) {
             return;
         }
         let audio = self.audio.lock();
