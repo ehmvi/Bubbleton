@@ -128,6 +128,8 @@ What changed in each version of Bubbleton. The format follows
 - The RL-EQ Gain Scale and Density fields show their level as a bar along the bottom edge in
   the theme's accent colour, so the caption is never split across the fill and the level
   stays visible in the light theme.
+- The 13 RL-EQ band colours are easier to tell apart in every built-in theme, Classic Light
+  above all, and the analyser spectrum is drawn dark or light enough to stand out on the graph.
 
 - Send letters now sit beside the knobs in the expanded mixer so the arcs stay clear of the labels.
 - A NaN or infinite sample from a plugin no longer becomes full-scale DC in the Limiter, and

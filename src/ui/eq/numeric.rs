@@ -427,7 +427,7 @@ mod tests {
     /// shows the level beneath it.
     #[test]
     fn a_level_caption_never_sits_on_its_bar() {
-        use crate::ui::{eq::graph::contrast, style::PRESETS};
+        use crate::ui::style::{PRESETS, contrast};
         use egui::{Shape, pos2, vec2};
         let ctx = egui::Context::default();
         for (name, t) in PRESETS {
