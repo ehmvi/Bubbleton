@@ -1,6 +1,6 @@
 //! Plugin browser window. Specs: `clap-scan-browser` 2.13 and `select-edits` 2.3.
 use super::style::{col, theme};
-use super::{App, BrowserTarget, Cmd};
+use super::{App, BrowserTarget, Cmd, DevLoc};
 use crate::builtin;
 use crate::model::{Entry, PluginDesc, RACK_NAME, Session};
 use eframe::egui;
@@ -48,6 +48,45 @@ impl State {
             return Some(row.item);
         }
         None
+    }
+
+    fn drag(&mut self, index: usize, plugins: &[Entry]) -> Vec<PluginDesc> {
+        let Some(key) = self.cached_rows.get(index).and_then(|row| row.key.as_ref()) else {
+            return Vec::new();
+        };
+        if !self.selected.contains(key) {
+            self.selected.clear();
+            self.selected.push(key.clone());
+        }
+        // Resolve keys against the current rows, in display order. A rescan may have
+        // removed selected plugins or assigned their former indices to others.
+        let selected: std::collections::HashSet<_> = self.selected.iter().collect();
+        self.cached_rows
+            .iter()
+            .filter(|row| row.key.as_ref().is_some_and(|key| selected.contains(key)))
+            .filter_map(|row| desc(row.item, plugins))
+            .collect()
+    }
+}
+
+#[derive(Clone)]
+struct PluginDrag(Vec<PluginDesc>);
+
+/// Ignore portions of a drop target covered by the browser or another window.
+pub(super) fn drag_pointer(ui: &egui::Ui, rect: egui::Rect) -> Option<egui::Pos2> {
+    if ui.rect_contains_pointer(rect) && egui::DragAndDrop::has_payload_of_type::<PluginDrag>(ui.ctx()) {
+        ui.ctx().pointer_interact_pos()
+    } else {
+        None
+    }
+}
+
+/// Consume the drag once, deferring the device edit until drawing is complete.
+pub(super) fn drop_at(app: &mut App, ui: &egui::Ui, to: DevLoc) {
+    if ui.input(|i| i.pointer.primary_released())
+        && let Some(drag) = egui::DragAndDrop::take_payload::<PluginDrag>(ui.ctx())
+    {
+        app.queue(Cmd::DropPlugins(to, std::sync::Arc::unwrap_or_clone(drag).0));
     }
 }
 
@@ -332,7 +371,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         let row = &st.cached_rows[index];
                         let color = col(if row.orange { t.orange } else { t.text });
                         let selected = row.key.as_ref().is_some_and(|key| st.selected.contains(key));
-                        let mut r = ui.selectable_label(selected, egui::RichText::new(&row.text).color(color));
+                        let label = egui::RichText::new(&row.text).color(color);
+                        let mut r = if row.key.is_some() {
+                            ui.add(egui::Button::selectable(selected, label).sense(egui::Sense::click_and_drag()))
+                        } else {
+                            ui.selectable_label(false, label)
+                        };
                         if let Item::Plugin(i) = row.item
                             && let Some(e) = plugins.get(i)
                         {
@@ -346,7 +390,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 }
                             });
                         }
-                        if r.clicked() {
+                        if r.drag_started_by(egui::PointerButton::Primary) {
+                            r.dnd_set_drag_payload(PluginDrag(st.drag(index, plugins)));
+                        } else if r.clicked() {
                             chosen = st.click(index, ui.input(release_modifiers));
                         }
                     }

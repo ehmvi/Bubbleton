@@ -10,6 +10,8 @@ What changed in each version of Bubbleton. The format follows
 
 - Right-click a plugin or built-in to pin it above the other plugins in the browser.
   You can also hide saved racks from the list and bring them back by saving under the same name.
+- Select several plugins with Ctrl or Command, or a range with Shift. Drag them together
+  into a device chain, onto a rack chain, or to the end of a strip via its header.
 - RL-EQ now plays saved settings for up to 100 bands, including dynamic and spectral processing,
   Mid/Side routing and linear phase. The device panel shows a placeholder until the editor is ready.
 - **RL-2A** is a built-in tube-style leveling compressor with Comp and Limit modes,
