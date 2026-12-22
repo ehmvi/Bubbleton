@@ -23,6 +23,8 @@ pub(super) struct History {
     pub(super) midi_change: Option<Instant>,
     /// The last frame in which a mouse wheel turned, in any window.
     pub(super) wheel_change: Option<Instant>,
+    /// The next entry replaces the strips wholesale (a preset was applied).
+    pub(super) fresh_next: bool,
 }
 
 struct Entry {
@@ -32,6 +34,9 @@ struct Entry {
     /// States of the plugins this entry brings back, still being read by a helper thread
     /// (by uid, hex): read on the UI thread, one hung plugin would freeze the window.
     reading: Option<crossbeam_channel::Receiver<(u64, String)>>,
+    /// The entry crosses a preset load: its strips are other strips than the ones they
+    /// replace, even where the ids are the same, so they start fresh in the engine.
+    fresh: bool,
 }
 
 /// How long a restore waits for each next state the helper thread still has to read. A
@@ -93,6 +98,7 @@ impl Snapshot {
             maps: app.sess.maps.clone(),
             preset: app.sess.preset.clone(),
             reading: None,
+            fresh: false,
         };
         Self { entry, pool }
     }
@@ -206,10 +212,13 @@ impl App {
         let new = Snapshot::take(self);
         let h = &mut self.core.history;
         h.pending = false;
+        let fresh = std::mem::take(&mut h.fresh_next);
         if let Some(old) = h.current.take()
             && old.entry.changed(&new.entry)
         {
-            h.undo.push_back(old.trim(&new));
+            let mut entry = old.trim(&new);
+            entry.fresh = fresh;
+            h.undo.push_back(entry);
             if h.undo.len() > DEPTH {
                 h.undo.pop_front();
             }
@@ -234,9 +243,11 @@ impl App {
             return;
         };
         let Some(old) = h.current.take() else { return };
+        let fresh = entry.fresh;
         entry.restore(self, &old.pool, redo);
         let new = Snapshot::take(self);
-        let reverse = old.trim(&new);
+        let mut reverse = old.trim(&new);
+        reverse.fresh = fresh;
         let h = &mut self.core.history;
         if redo {
             h.undo.push_back(reverse);
@@ -277,7 +288,9 @@ impl Entry {
         let mut meters = HashMap::new();
         let mut states = HashMap::new();
         for mut ch in std::mem::take(&mut app.chans) {
-            meters.insert(ch.s.id, (ch.meter, ch.disp));
+            if !self.fresh {
+                meters.insert(ch.s.id, (ch.meter, ch.disp));
+            }
             visit(&mut ch.s.plugins, &mut |p| {
                 if !p.path.starts_with("builtin:") {
                     states.insert(p.uid, std::mem::take(&mut p.state));
@@ -366,6 +379,12 @@ impl Entry {
             && let Some(ch) = app.chans.get(d.strip)
         {
             app.dev_ui.chain_sel.insert((ch.s.id, d.dev), c);
+        }
+        if self.fresh {
+            // As for the preset itself: `Engine::install` keeps ramps, held notes and
+            // loudness by strip id and kind, so the engine is emptied first.
+            let (sr, block) = app.rate_block();
+            app.engine.rebuild(Vec::new(), sr, block);
         }
         // Plugins that must be loaded again go to the loader thread; the flush then skips them.
         app.load_restored(redo);

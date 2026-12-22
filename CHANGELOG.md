@@ -114,6 +114,8 @@ What changed in each version of Bubbleton. The format follows
 - Deleting plugins, or loading a preset, no longer waits on the window for every removed
   plugin to report its settings for Undo. A plugin that never answers keeps its last saved
   settings in the undo history.
+- Undoing or redoing a preset load no longer fades the strips it brings back from the
+  levels of the strips they replace, nor keeps their held notes and loudness.
 
 - Send letters now sit beside the knobs in the expanded mixer so the arcs stay clear of the labels.
 - A NaN or infinite sample from a plugin no longer becomes full-scale DC in the Limiter, and

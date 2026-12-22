@@ -860,6 +860,8 @@ impl App {
     /// Replaces the mixer with a preset and queues its plugins for loading.
     fn apply_preset(&mut self, name: &str, p: Preset) {
         self.checkpoint();
+        // The entry the load records brings back other strips: they start fresh on Undo too.
+        self.core.history.fresh_next = true;
         for c in &self.chans {
             device::close_editors(&c.live);
         }
@@ -2342,5 +2344,60 @@ mod tests {
             .process(&[one.as_slice(), one.as_slice()], &mut outs, 64, &[]);
         let peak = o1.iter().fold(0.0f32, |m, x| m.max(x.abs()));
         assert!(peak < 1e-3, "peak {peak}");
+    }
+
+    /// Undoing a preset load brings back strips that share their ids with the preset's: they
+    /// must not inherit the preset strips' engine state either. Here a silent strip comes
+    /// back in place of a loud preset strip: one that carried the preset strip's gain would
+    /// fade out from full level instead of staying silent.
+    #[test]
+    fn strips_brought_back_across_a_preset_start_fresh_in_the_engine() {
+        let install = |app: &App| {
+            let mut cfgs = app.build_cfgs();
+            for c in &mut cfgs {
+                c.in_ports = Ports { off: 0, n: 2 };
+                c.out_ports = Ports { off: 0, n: 2 };
+            }
+            app.engine.rebuild(cfgs, 48000.0, 64);
+        };
+        let first_block = |app: &App| {
+            let one = vec![0.5f32; 64];
+            let mut o1 = vec![0.0f32; 64];
+            let mut o2 = vec![0.0f32; 64];
+            let mut outs: Vec<&mut [f32]> = vec![&mut o1, &mut o2];
+            app.engine
+                .engine
+                .lock()
+                .process(&[one.as_slice(), one.as_slice()], &mut outs, 64, &[]);
+            o1.iter().fold(0.0f32, |m, x| m.max(x.abs()))
+        };
+        let mut app = default_app();
+        app.chans[0].s.sends = vec![model::DB_OFF; 2];
+        app.chans[0].s.vol = model::DB_OFF;
+        install(&app);
+        assert!(engine_out(&app) < 1e-3);
+        let mut strips: Vec<Strip> = app.chans.iter().map(|c| c.s.clone()).collect();
+        strips[0].vol = 0.0;
+        app.apply_preset(
+            "P",
+            Preset {
+                strips,
+                maps: Vec::new(),
+            },
+        );
+        tick_until(&mut app, |a| !a.loading);
+        install(&app);
+        assert!(engine_out(&app) > 0.4, "the preset's strip is loud");
+        for _ in 0..2 {
+            app.undo_redo(false);
+            assert_eq!(app.chans[0].s.vol, model::DB_OFF);
+            install(&app);
+            let peak = first_block(&app);
+            assert!(peak < 1e-3, "peak {peak}");
+            app.undo_redo(true);
+            assert_eq!(app.chans[0].s.vol, 0.0);
+            install(&app);
+            assert!(engine_out(&app) > 0.4, "the preset's strip is loud again");
+        }
     }
 }
