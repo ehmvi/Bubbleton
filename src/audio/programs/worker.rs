@@ -168,15 +168,24 @@ fn run(jack: &str, rx: Receiver<Command>, latest: Latest, report: Sender<String>
         }
         if !graph::available(&snap, jack, std::process::id()) {
             if changed {
+                if !snap.has_metadata {
+                    conn.set_devices(&[]);
+                    applied.clear();
+                }
                 *latest.lock() = Some(View::default());
             }
             pending.clear();
             continue;
         }
         if changed {
-            conn.set_devices(&devices);
+            let blocked: Vec<_> = [Dir::Play, Dir::Rec]
+                .into_iter()
+                .filter(|d| !graph::has_default(&snap, *d))
+                .collect();
+            let active: Vec<_> = devices.iter().filter(|d| !blocked.contains(&d.dir)).cloned().collect();
+            conn.set_devices(&active);
             let mut live = HashSet::new();
-            for d in &devices {
+            for d in &active {
                 let name = node_name(d.win, d.dir);
                 if let Some((_, serial)) = graph::find_node(&snap, &name) {
                     if !applied.contains(&serial) {
@@ -188,7 +197,7 @@ fn run(jack: &str, rx: Receiver<Command>, latest: Latest, report: Sender<String>
                 }
             }
             applied = live;
-            *latest.lock() = Some(view(&snap, &devices));
+            *latest.lock() = Some(view(&snap, &active, blocked));
         }
         pending.retain(|_, r| {
             if let Some(msg) = r.poll(conn, &snap) {
@@ -200,12 +209,16 @@ fn run(jack: &str, rx: Receiver<Command>, latest: Latest, report: Sender<String>
     }
 }
 
-fn view(snap: &Snap, devices: &[Device]) -> View {
+fn view(snap: &Snap, devices: &[Device], blocked: Vec<Dir>) -> View {
     let mut v = View {
         available: true,
+        blocked,
         ..View::default()
     };
     for dir in [Dir::Play, Dir::Rec] {
+        if !v.supports(dir) {
+            continue;
+        }
         let mut nodes = vec![];
         for d in devices.iter().filter(|d| d.dir == dir) {
             if let Some((id, serial)) = graph::find_node(snap, &node_name(d.win, dir)) {

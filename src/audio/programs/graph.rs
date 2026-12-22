@@ -22,6 +22,31 @@ pub fn available(snap: &Snap, client: &str, pid: u32) -> bool {
         })
 }
 
+/// Pulse will report the last remaining device as its fallback even when
+/// WirePlumber has explicitly left the default unset. Require another live
+/// default before publishing a strip in that direction.
+pub fn has_default(snap: &Snap, dir: Dir) -> bool {
+    let key = match dir {
+        Dir::Play => "default.audio.sink",
+        Dir::Rec => "default.audio.source",
+    };
+    let Some(value) = snap.meta.get(&(0, key.into())) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(value) else {
+        return false;
+    };
+    let Some(name) = value["name"].as_str() else {
+        return false;
+    };
+    name != "auto_null"
+        && !name.starts_with("bubbleton.")
+        && snap
+            .nodes
+            .values()
+            .any(|n| n.get("node.name").is_some_and(|v| v == name))
+}
+
 /// One live stream of a program.
 pub struct Stream {
     pub id: u32,
@@ -103,7 +128,7 @@ pub fn programs(snap: &Snap, dir: Dir, own_pid: u32) -> Vec<Program> {
             }),
         }
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     out
 }
 
@@ -263,5 +288,20 @@ mod tests {
         snap.nodes
             .insert(8, props(&[("node.name", "other"), ("object.serial", "22")]));
         assert_eq!(stale_targets(&snap, "music").collect::<Vec<_>>(), [2, 4]);
+    }
+
+    #[test]
+    fn require_an_independent_live_default_per_direction() {
+        let mut snap = Snap::default();
+        let key = (0, "default.audio.sink".to_string());
+        snap.meta.insert(key.clone(), r#"{"name":"speakers"}"#.into());
+        assert!(!has_default(&snap, Dir::Play));
+        snap.nodes.insert(2, props(&[("node.name", "speakers")]));
+        assert!(has_default(&snap, Dir::Play));
+        assert!(!has_default(&snap, Dir::Rec));
+        let name = node_name(1, Dir::Play);
+        snap.nodes.insert(3, props(&[("node.name", &name)]));
+        snap.meta.insert(key, serde_json::json!({"name":name}).to_string());
+        assert!(!has_default(&snap, Dir::Play));
     }
 }

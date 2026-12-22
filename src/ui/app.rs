@@ -458,15 +458,12 @@ impl App {
 
     /// Creation defaults apply only to fresh strips, never to a paste or restore.
     pub(super) fn new_strip_device(&mut self, s: &mut Strip) {
-        if !self.programs().available {
-            return;
-        }
         let text = match s.kind {
-            model::Kind::Track if !s.is_midi() => {
+            model::Kind::Track if !s.is_midi() && self.programs().supports(Dir::Play) => {
                 Dir::Play.select(s);
                 "an output device for other programs. Pick it as a program's output, or choose another Audio From."
             }
-            model::Kind::Return => {
+            model::Kind::Return if self.programs().supports(Dir::Rec) => {
                 Dir::Rec.select(s);
                 "an input device for other programs. To hear this return in your mix instead, set its Audio To to Master."
             }

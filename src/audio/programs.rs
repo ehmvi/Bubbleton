@@ -164,6 +164,7 @@ pub struct Row {
 #[derive(Default)]
 pub struct View {
     pub available: bool,
+    pub(crate) blocked: Vec<Dir>,
     pub rows: Vec<Row>,
     pub ports: std::collections::HashMap<(u64, Dir), Vec<u32>>,
 }
@@ -201,6 +202,11 @@ impl Programs {
 }
 
 impl View {
+    /// A direction with no independent default is paused until it returns.
+    pub fn supports(&self, dir: Dir) -> bool {
+        self.available && !self.blocked.contains(&dir)
+    }
+
     /// Label of a non-empty device field in a routing combo.
     pub fn collapsed(&self, s: &Strip, dir: Dir) -> String {
         let dev = match dir {

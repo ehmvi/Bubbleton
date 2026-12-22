@@ -895,7 +895,7 @@ fn swatches(ui: &mut egui::Ui) -> Option<usize> {
 /// route remains intact when unsupported, with no action offered for it.
 fn program_section(app: &App, ui: &mut egui::Ui, i: usize, dir: Dir) -> Option<Route> {
     let view = app.programs();
-    if !view.available {
+    if !view.supports(dir) {
         return None;
     }
     let s = &app.chans[i].s;
@@ -961,7 +961,7 @@ impl App {
         };
         let Some(ch) = self.chans.get(i) else { return };
         let s = &ch.s;
-        if !self.programs().available
+        if !self.programs().supports(dir)
             || s.kind == Kind::Master
             || (dir == Dir::Play && (s.kind != Kind::Track || s.is_midi()))
         {

@@ -129,7 +129,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 // on closing Preferences, even if the user tried several microphones.
 fn finish_input_change(app: &mut App) {
     if !std::mem::take(&mut app.prefs_ui.was_open)
-        || !app.programs().available
+        || !app.programs().supports(Dir::Rec)
         || app.sess.audio.wasapi_in.is_empty()
         || app.sess.audio.wasapi_in == app.prefs_ui.input_at_open
     {
