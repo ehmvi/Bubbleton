@@ -75,7 +75,7 @@ fn impulses(s: &Settings, sr: f64) -> Vec<Vec<f32>> {
     taps
 }
 
-/// Taps [start, end) of one uniformly partitioned stage, as the original lays
+/// Taps [start, end) of one uniformly partitioned stage, as eq-phase-modes.md §2.3 lays
 /// them out: B = 64, 512, 4096, each stage starting at tap 2B.
 fn layout(len: usize) -> impl Iterator<Item = (usize, usize)> {
     let mut start = HEAD;
