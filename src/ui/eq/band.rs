@@ -266,11 +266,13 @@ impl Editor {
         } else {
             kept.or(hover)
         };
-        self.band_box = band.map(|i| (i, box_rect(a, a.handle(&s.bands[i], s.scale))));
+        self.band_box = band.and_then(|i| Some((i, box_rect(a, a.handle(s.bands.get(i)?, s.scale)))));
     }
 
     pub(super) fn band_box(&mut self, ui: &mut Ui, a: Axes, s: &mut Settings, live: &[f32], sr: f64) {
-        let Some((i, r)) = self.band_box else {
+        // The bar's "x" runs between choose_box and here; its delete clears the box.
+        let Some((i, r)) = self.band_box.filter(|&(i, _)| i < s.bands.len()) else {
+            self.band_box = None;
             self.mouse.type_hz = None;
             return;
         };

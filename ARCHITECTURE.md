@@ -33,7 +33,9 @@ has to keep.
 | `ui::ops::clipboard`, `ui::ops::selection` | internal copy, cut and paste of devices and strips; device focus, Shift range and Ctrl set |
 
 Threads: main/UI thread (egui, `ui::App`), audio callback (engine), MIDI mapping thread,
-Linux plugin and tray threads, instance-socket thread, short-lived workers (plugin loader, scan).
+Linux plugin and tray threads, instance-socket thread, short-lived workers (plugin loader for
+start-up, presets and undo; scan; RL-EQ plan builds; on Linux the reader of removed
+plugins' states for undo).
 
 Shared state between threads:
 - `EngineHandle` = `Arc<parking_lot::Mutex<Engine>>` + CPU load and parking option atomics. The audio callback holds
@@ -41,8 +43,10 @@ Shared state between threads:
 - `Arc<Device>` holds an atomic nanosecond total for audio processing. The open monitor
   samples changes at intervals of at least 500 ms to show the percentage of one core.
   See the threading contract at the top of `src/device.rs`.
-- `builtin::eq::Eq` builds FIR and spectral plans on the editing thread. The audio thread
-  tries to swap the latest plan at a block boundary, leaving old buffers for the next edit.
+- `builtin::eq::Eq` builds FIR and spectral plans on a short-lived builder thread per device:
+  an edit only commits the settings and the latency, so a drag frame never waits for a
+  Linear Phase build. The audio thread tries to swap the newest plan at a block boundary,
+  leaving old buffers for the builder to drop.
   Both sides of the linear-phase crossfade read the same input history. The UI computes
   spectra from a post-EQ `MonoRing` and reads atomic band gains and output peaks.
 - `Arc<Meter>` per strip holds atomic levels and the parked flag. The engine counts quiet

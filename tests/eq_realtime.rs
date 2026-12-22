@@ -78,6 +78,8 @@ fn no_allocation_or_free_in_process_or_pickup() {
         s.spectral_hq = hq;
         s.bands[0].f.hz += 50.;
         eq.set_settings(s.clone());
+        // The build runs on its own thread; the pickup is what this checks.
+        assert!(eq.wait_for_build(std::time::Duration::from_secs(10)));
         let input = std::array::from_fn::<_, 127, _>(|i| (i as f32 * 0.13).sin());
         COUNT.set(Some(0));
         for _ in 0..40 {

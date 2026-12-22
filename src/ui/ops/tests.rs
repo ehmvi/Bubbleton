@@ -1803,6 +1803,85 @@ fn racks_keep_their_shown_chain_when_devices_move() {
     assert!(app.dev_ui.chain_sel.is_empty());
 }
 
+#[test]
+fn undo_keeps_the_chain_each_rack_shows() {
+    let mut a = racks();
+    let id = a.chans[0].s.id;
+    exec(&mut a, Cmd::AddChain(0, 1));
+    exec(&mut a, Cmd::AddChain(0, 3));
+    a.checkpoint();
+    // Rack 1 (index 1) shows chain 2, rack 3 (index 3) shows chain 2 too.
+    a.dev_ui.chain_sel.insert((id, 1), 1);
+    a.dev_ui.chain_sel.insert((id, 3), 1);
+    // An unrelated fader move, undone and redone.
+    a.chans[2].s.vol = -3.0;
+    a.touch();
+    a.checkpoint();
+    act(&mut a, Action::Undo);
+    assert_eq!(a.dev_ui.chain_sel.get(&(id, 1)), Some(&1));
+    assert_eq!(a.dev_ui.chain_sel.get(&(id, 3)), Some(&1));
+    act(&mut a, Action::Redo);
+    assert_eq!(a.dev_ui.chain_sel.get(&(id, 1)), Some(&1));
+    // Undoing a delete in front of the racks moves them: they keep their chain.
+    exec(&mut a, Cmd::DeleteDev(top(0, 0)));
+    a.checkpoint();
+    assert_eq!(a.dev_ui.chain_sel.get(&(id, 0)), Some(&1));
+    act(&mut a, Action::Undo);
+    assert_eq!(a.dev_ui.chain_sel.get(&(id, 1)), Some(&1));
+    assert_eq!(a.dev_ui.chain_sel.get(&(id, 3)), Some(&1));
+    assert_eq!(a.dev_ui.chain_sel.get(&(id, 0)), None);
+    act(&mut a, Action::Redo);
+    assert_eq!(a.dev_ui.chain_sel.get(&(id, 0)), Some(&1));
+}
+
+#[test]
+fn undo_shows_the_chain_of_the_selected_device() {
+    let mut a = racks();
+    exec(&mut a, Cmd::AddChain(0, 1));
+    exec(
+        &mut a,
+        Cmd::InsertDev(
+            BrowserTarget {
+                strip: 0,
+                chain: Some((1, 1)),
+            },
+            util("deep"),
+        ),
+    );
+    a.checkpoint();
+    let id = a.chans[0].s.id;
+    a.dev_ui.chain_sel.insert((id, 1), 1);
+    exec(&mut a, Cmd::SelectDev(inside(1, 1, 0)));
+    a.checkpoint();
+    // The user goes back to chain 1, then undoes a fader move.
+    a.dev_ui.chain_sel.insert((id, 1), 0);
+    a.chans[2].s.vol = -3.0;
+    a.touch();
+    a.checkpoint();
+    act(&mut a, Action::Undo);
+    assert_eq!(a.devsel, Some(inside(1, 1, 0)));
+    assert_eq!(
+        a.dev_ui.chain_sel.get(&(id, 1)),
+        Some(&1),
+        "the selected device is in sight"
+    );
+}
+
+#[test]
+fn a_rack_from_the_browser_is_the_whole_selection() {
+    let mut a = plugins(&["A", "B", "C"]);
+    exec(&mut a, Cmd::SelectDev(top(0, 0)));
+    exec(&mut a, Cmd::ToggleSelection(top(0, 2)));
+    exec(
+        &mut a,
+        Cmd::InsertDev(BrowserTarget { strip: 0, chain: None }, PluginDesc::rack()),
+    );
+    assert_eq!(a.devsel, Some(top(0, 3)));
+    assert!(!a.selected(top(0, 2)), "C is no longer selected");
+    act(&mut a, Action::Delete);
+    assert_eq!(dev_names(&a), ["A", "B", "C"]);
+}
+
 fn session_json(app: &mut App) -> serde_json::Value {
     app.flush_engine();
     app.checkpoint();
@@ -1929,6 +2008,18 @@ fn undo_flushes_pending_edits_and_clears_stale_targets() {
     assert_eq!(app.status, "Nothing to redo");
 }
 
+/// Ticks until a plugin load has finished, as the window would, for at most about 2 s.
+fn wait_for_load(app: &mut App) {
+    for _ in 0..400 {
+        app.tick();
+        if !app.loading {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the load did not finish");
+}
+
 #[test]
 fn external_plugin_settings_follow_the_live_instance_until_removal() {
     use std::sync::atomic::{AtomicBool, AtomicU8};
@@ -1975,6 +2066,9 @@ fn external_plugin_settings_follow_the_live_instance_until_removal() {
     assert!(!plugin.1.load(Ordering::Relaxed));
     act(&mut app, Action::Redo);
     assert_eq!(app.chans[0].s.plugins[0].state, "2a");
+    // The plugin was not live: Redo loads it on the loader thread.
+    assert!(app.loading);
+    wait_for_load(&mut app);
 
     app.chans[0].live[0] = Live::Dev(dev.clone());
     app.checkpoint();
@@ -2181,6 +2275,46 @@ fn repeated_strip_paste_gets_fresh_ids_devices_and_group_membership() {
     assert_eq!(names(&n)[..6], ["G", "N", "x", "y", "N", "x"]);
     assert_eq!(parents(&n)[4..6], [1, 8]);
     assert_eq!((n.cur, n.sel.as_slice()), (4, &[4][..]));
+}
+
+fn util(name: &str) -> PluginDesc {
+    PluginDesc::builtin(BUILTIN_UTILITY, name)
+}
+
+fn selected_names(app: &App) -> Vec<&str> {
+    let list = &app.chans[0].s.plugins;
+    (0..list.len())
+        .filter(|&i| app.selected(top(0, i)))
+        .map(|i| list[i].name.as_str())
+        .collect()
+}
+
+#[test]
+fn a_range_names_the_same_devices_after_an_edit_beside_it() {
+    // Focus at the lower end: the "x" on a device inside the range.
+    let mut a = plugins(&["A", "B", "C", "D", "E"]);
+    range(&mut a, top(0, 2), top(0, 0));
+    exec(&mut a, Cmd::DeleteDev(top(0, 1)));
+    assert_eq!(selected_names(&a), ["A", "C"]);
+    act(&mut a, Action::Delete);
+    assert_eq!(dev_names(&a), ["D", "E"]);
+    // Focus at the upper end: the edit moves the focus, and the range follows it.
+    let mut a = plugins(&["A", "B", "C", "D", "E"]);
+    range(&mut a, top(0, 0), top(0, 2));
+    exec(&mut a, Cmd::DeleteDev(top(0, 1)));
+    assert_eq!(selected_names(&a), ["A", "C"]);
+    // A browser drop at a gap inside the range is not selected, and the range keeps its end.
+    let mut a = plugins(&["A", "B", "C", "D"]);
+    range(&mut a, top(0, 2), top(0, 0));
+    exec(&mut a, Cmd::DropPlugins(top(0, 1), vec![util("New")]));
+    assert_eq!(dev_names(&a), ["A", "New", "B", "C", "D"]);
+    assert!(a.selected(top(0, 3)), "C is still selected");
+    assert!(!a.selected(top(0, 4)), "D was never selected");
+    // A deleted far end leaves the focus alone.
+    let mut a = plugins(&["A", "B", "C"]);
+    range(&mut a, top(0, 0), top(0, 2));
+    exec(&mut a, Cmd::DeleteDev(top(0, 0)));
+    assert_eq!(selected_names(&a), ["C"]);
 }
 
 #[test]
@@ -2529,6 +2663,136 @@ impl device::Processor for OneByte {
     }
 }
 
+/// A stand-in for a plugin at `path` that is live now but cannot be loaded again.
+fn fake_plugin(path: &str, byte: u8) -> DeviceRef {
+    Arc::new(device::Device {
+        path: path.into(),
+        cid: String::new(),
+        name: path.into(),
+        enabled: std::sync::atomic::AtomicBool::new(true),
+        kind: DevKind::Clap,
+        busy_ns: Default::default(),
+        imp: Box::new(OneByte(std::sync::atomic::AtomicU8::new(byte))),
+    })
+}
+
+#[test]
+fn undo_loads_plugins_on_the_loader_thread() {
+    let mut a = abc();
+    let mut rack = PluginDesc::rack();
+    rack.chains.as_mut().unwrap()[0]
+        .plugins
+        .push(PluginDesc::builtin("/missing/b.clap", "b"));
+    a.chans[0].s.plugins = vec![PluginDesc::builtin("/missing/a.clap", "a"), rack, util("U")];
+    let utility = device::load(&util("U"), 48000., 128).unwrap();
+    a.chans[0].live = vec![
+        Live::Dev(fake_plugin("/missing/a.clap", 1)),
+        Live::Rack(vec![vec![Some(fake_plugin("/missing/b.clap", 2))]]),
+        Live::Dev(utility),
+    ];
+    a.touch_structure();
+    a.checkpoint();
+    exec(&mut a, Cmd::DeleteStrip(0));
+    a.flush_engine();
+    a.checkpoint();
+    act(&mut a, Action::Undo);
+    // Nothing was loaded inside the Undo call: the loader thread does it behind the overlay.
+    assert!(a.loading);
+    assert_eq!(dev_names(&a), ["a", "Audio Effect Rack", "U"]);
+    assert!(matches!(&a.chans[0].live[..], [Live::Unloaded, Live::Rack(r), Live::Unloaded] if r[0][0].is_none()));
+    wait_for_load(&mut a);
+    assert!(matches!(&a.chans[0].live[..], [Live::Missing(_), Live::Rack(r), Live::Dev(_)] if r[0][0].is_none()));
+    assert_eq!(a.status, "Undone, could not load: a, b");
+    assert!(a.missing_plugins.contains("/missing/b.clap"));
+    // The load's own checkpoint records nothing: Redo is still there.
+    act(&mut a, Action::Redo);
+    assert_eq!(a.chans[0].s.name, "B");
+}
+
+#[test]
+fn undo_of_built_ins_alone_loads_at_once() {
+    let mut a = plugins(&["A", "B", "C", "D"]);
+    a.checkpoint();
+    exec(&mut a, Cmd::DeleteStrip(0));
+    a.flush_engine();
+    a.checkpoint();
+    act(&mut a, Action::Undo);
+    assert!(!a.loading);
+    assert!(a.chans[0].live.iter().all(|l| matches!(l, Live::Dev(_))));
+}
+
+/// A plugin whose state call waits until `open` is set.
+struct Gated {
+    byte: u8,
+    open: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl device::Processor for Gated {
+    fn prepare(&self, _: f64, _: usize) {}
+    fn process(&self, _: &mut [f32], _: &mut [f32]) {}
+    fn state(&self) -> Vec<u8> {
+        while !self.open.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        vec![self.byte]
+    }
+    fn set_state(&self, _: &[u8]) {}
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// Deleting a plugin reads its state for Undo, and a plugin that never answers must not hold
+/// the window: neither the checkpoint after the delete nor the Undo waits for it for long.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_removed_plugin_state_is_read_off_the_ui_thread() {
+    use std::time::{Duration, Instant};
+    let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gated = |byte| {
+        Arc::new(device::Device {
+            path: "/missing/fx.clap".into(),
+            cid: String::new(),
+            name: "Fx".into(),
+            enabled: std::sync::atomic::AtomicBool::new(true),
+            kind: DevKind::Clap,
+            busy_ns: Default::default(),
+            imp: Box::new(Gated {
+                byte,
+                open: open.clone(),
+            }),
+        })
+    };
+    for answers in [true, false] {
+        let mut a = abc();
+        let mut desc = PluginDesc::builtin("/missing/fx.clap", "Fx");
+        desc.state = "01".into();
+        a.chans[0].s.plugins = vec![desc];
+        a.chans[0].live = vec![Live::Dev(gated(9))];
+        a.touch_structure();
+        a.checkpoint();
+        exec(&mut a, Cmd::DeleteDev(top(0, 0)));
+        let t = Instant::now();
+        a.checkpoint();
+        assert!(
+            t.elapsed() < Duration::from_millis(200),
+            "the checkpoint waited for the plugin"
+        );
+        if answers {
+            // A slow plugin: it answers after the checkpoint, before the Undo needs it.
+            open.store(true, Ordering::Relaxed);
+        }
+        let t = Instant::now();
+        act(&mut a, Action::Undo);
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        let expected = if answers { "09" } else { "01" };
+        assert_eq!(a.chans[0].s.plugins[0].state, expected, "answers: {answers}");
+        open.store(false, Ordering::Relaxed);
+        wait_for_load(&mut a);
+    }
+    open.store(true, Ordering::Relaxed);
+}
+
 #[test]
 fn clipboard_and_undo_carry_vst2_vst3_and_clap_state_alike() {
     for (kind, path) in [
@@ -2572,4 +2836,42 @@ fn clipboard_and_undo_carry_vst2_vst3_and_clap_state_alike() {
         act(&mut app, Action::Undo);
         assert_eq!(app.chans[0].s.plugins[0].state, "09", "{kind:?}: the state at Delete");
     }
+}
+
+#[test]
+fn undo_leaves_a_missing_plugin_missing() {
+    let mut a = abc();
+    a.chans[0].s.plugins = vec![PluginDesc::builtin("/missing/a.clap", "a")];
+    a.chans[0].live = vec![Live::Missing("not found".into())];
+    a.missing_plugins.insert("/missing/a.clap".into());
+    a.touch_structure();
+    a.checkpoint();
+    let vol = a.chans[0].s.vol;
+    a.chans[0].s.vol = vol - 3.;
+    a.touch();
+    a.checkpoint();
+    act(&mut a, Action::Undo);
+    assert_eq!(a.chans[0].s.vol, vol);
+    // Undoing a fader move must not look for the plugin again, behind the overlay.
+    assert!(!a.loading);
+    assert!(a.missing_plugins.contains("/missing/a.clap"));
+    assert_eq!(a.status, "Undone (Ctrl+Y to redo)");
+}
+
+#[test]
+fn a_drop_with_several_failures_counts_them_and_names_the_first() {
+    let bad = |name: &str| PluginDesc::builtin(&format!("builtin:{name}"), name);
+    let mut a = plugins(&["A"]);
+    let drop = vec![bad("w"), util("New"), bad("x"), bad("y"), bad("z")];
+    exec(&mut a, Cmd::DropPlugins(top(0, 1), drop));
+    assert_eq!(dev_names(&a), ["A", "New"]);
+    assert_eq!(a.status, "Could not load 4 plugins: w, x, y and 1 more");
+    let mut a = plugins(&["A"]);
+    exec(&mut a, Cmd::DropPlugins(top(0, 1), vec![bad("w"), bad("x")]));
+    assert_eq!(a.status, "Could not load 2 plugins: w, x");
+    // One failure keeps the loader's own message.
+    let mut a = plugins(&["A"]);
+    exec(&mut a, Cmd::DropPlugins(top(0, 1), vec![bad("w"), util("New")]));
+    let one = a.status.clone();
+    assert!(!one.is_empty() && !one.contains("plugins"), "{one}");
 }

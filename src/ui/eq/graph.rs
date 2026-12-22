@@ -1,20 +1,11 @@
-use super::{Axes, Editor, band_color};
+use super::{Axes, Editor, band_color, spectrum_color};
 use crate::{
     builtin::eq::Eq,
     dsp::eq::{Place, Response, Settings},
     model::{EqAnalyzer, Theme},
-    ui::style::{col, col_a, mono, theme},
+    ui::style::{col, col_a, contrast, mono, theme},
 };
-use eframe::egui::{Align2, Color32, Mesh, Painter, Pos2, Rect, Rgba, Shape, Stroke, Ui, pos2, vec2};
-
-fn contrast(a: Color32, b: Color32) -> f32 {
-    let luminance = |c| {
-        let c = Rgba::from(c);
-        0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
-    };
-    let (a, b) = (luminance(a), luminance(b));
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
-}
+use eframe::egui::{Align2, Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, Ui, pos2, vec2};
 
 pub(super) fn ink(t: &Theme, bg: Color32) -> Color32 {
     if contrast(col(t.text), bg) > contrast(col(t.field), bg) {
@@ -192,8 +183,9 @@ impl Axes {
         };
         if !shown.is_empty() {
             let curve = line(shown);
-            fill(p, &curve, r.bottom(), col_a(t.teal, 89));
-            p.add(Shape::line(curve, Stroke::new(1., col(t.teal))));
+            let c = spectrum_color(&t);
+            fill(p, &curve, r.bottom(), col_a(c, 89));
+            p.add(Shape::line(curve, Stroke::new(1., col(c))));
         }
         if !peaks.is_empty() {
             p.add(Shape::line(line(peaks), Stroke::new(1., col_a(t.text, 178))));
@@ -209,9 +201,13 @@ impl Editor {
         };
         let sr = eq.sample_rate();
         let p = ui.painter_at(rect);
-        // Handles under last frame's bar or box cannot be reached.
-        let covered =
-            |pt: Pos2| self.bar.is_some_and(|r| r.contains(pt)) || self.band_box.is_some_and(|(_, r)| r.contains(pt));
+        // Handles under last frame's bar or box, or under a popup, cannot be reached.
+        let layer = ui.layer_id();
+        let covered = |pt: Pos2| {
+            self.bar.is_some_and(|r| r.contains(pt))
+                || self.band_box.is_some_and(|(_, r)| r.contains(pt))
+                || ui.ctx().layer_id_at(pt).is_some_and(|l| l != layer)
+        };
         let hover = ui
             .input(|i| i.pointer.hover_pos())
             .filter(|&pt| !covered(pt))
@@ -228,6 +224,8 @@ impl Editor {
         a.spectrum(&p, &shown, self.analyzer.peaks(), prefs.range);
         a.curves(&p, s, &hz, &live, |i| self.selection.contains(&i) || hover == Some(i));
         self.mouse(ui, a, s, sr, hover);
+        // The menu's Delete may have moved later bands down.
+        let hover = hover.filter(|_| !self.removed);
         a.handles(&p, s, &self.selection);
         self.choose_box(ui, a, s, hover);
         self.band_bar(ui, a, s, &live);
@@ -278,19 +276,103 @@ mod tests {
         assert_eq!(a.pick(&s, pt + vec2(7., 7.)), None);
     }
 
-    #[test]
-    fn theme_hues_and_handle_ink_contrast() {
-        for t in [Theme::CLASSIC_LIGHT, Theme::CLASSIC_DARK] {
-            for i in 0..13 {
-                let c = band_color(&t, i);
-                assert_eq!(c, band_color(&t, i + 13));
-                for j in 0..i {
-                    assert_ne!(c, band_color(&t, j));
-                }
-                assert!(contrast(c, col(t.field)) >= 4.5, "{i}: {c:?}");
-                assert!(contrast(c, col(t.panel)) >= 3.);
-                assert!(contrast(c, ink(&t, c)) >= 3.);
+    /// CIELAB (D65) of an sRGB colour.
+    fn lab(c: Color32) -> [f64; 3] {
+        let lin = |v: u8| f64::from(eframe::egui::ecolor::linear_f32_from_gamma_u8(v));
+        let (r, g, b) = (lin(c.r()), lin(c.g()), lin(c.b()));
+        let x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047;
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883;
+        let f = |t: f64| if t > 0.008856 { t.cbrt() } else { 7.787 * t + 16. / 116. };
+        [116. * f(y) - 16., 500. * (f(x) - f(y)), 200. * (f(y) - f(z))]
+    }
+
+    /// CIEDE2000 colour difference: about 1 is the smallest a viewer notices side by
+    /// side; small discs and thin curves need far more.
+    fn de2000([l1, a1, b1]: [f64; 3], [l2, a2, b2]: [f64; 3]) -> f64 {
+        let hue = |b: f64, a: f64| b.atan2(a).to_degrees().rem_euclid(360.);
+        let g7 = |c: f64| (c.powi(7) / (c.powi(7) + 25f64.powi(7))).sqrt();
+        let cm = ((a1 * a1 + b1 * b1).sqrt() + (a2 * a2 + b2 * b2).sqrt()) / 2.;
+        let g = 0.5 * (1. - g7(cm));
+        let (a1, a2) = (a1 * (1. + g), a2 * (1. + g));
+        let (c1, c2) = ((a1 * a1 + b1 * b1).sqrt(), (a2 * a2 + b2 * b2).sqrt());
+        let (h1, h2) = (hue(b1, a1), hue(b2, a2));
+        let both = c1 * c2 != 0.;
+        let mut dh = h2 - h1;
+        if both && dh > 180. {
+            dh -= 360.;
+        } else if both && dh < -180. {
+            dh += 360.;
+        }
+        let dhh = 2. * (c1 * c2).sqrt() * (dh.to_radians() / 2.).sin();
+        let (lm, cmp) = ((l1 + l2) / 2., (c1 + c2) / 2.);
+        let mut hm = h1 + h2;
+        if both {
+            if (h1 - h2).abs() > 180. {
+                hm += if h1 + h2 < 360. { 360. } else { -360. };
             }
+            hm /= 2.;
+        }
+        let t = 1. - 0.17 * (hm - 30.).to_radians().cos()
+            + 0.24 * (2. * hm).to_radians().cos()
+            + 0.32 * (3. * hm + 6.).to_radians().cos()
+            - 0.20 * (4. * hm - 63.).to_radians().cos();
+        let dt = 30. * (-((hm - 275.) / 25.).powi(2)).exp();
+        let sl = 1. + 0.015 * (lm - 50.).powi(2) / (20. + (lm - 50.).powi(2)).sqrt();
+        let (sc, sh) = (1. + 0.045 * cmp, 1. + 0.015 * cmp * t);
+        let rt = -(2. * dt.to_radians()).sin() * 2. * g7(cmp);
+        let (dl, dc, dh) = ((l2 - l1) / sl, (c2 - c1) / sc, dhh / sh);
+        (dl * dl + dc * dc + dh * dh + rt * dc * dh).sqrt()
+    }
+
+    #[test]
+    fn colour_difference_matches_published_pairs() {
+        // Sharma, Wu and Dalal (2005), pairs 1, 7 and 17 of the CIEDE2000 test data.
+        for (a, b, d) in [
+            ([50., 2.6772, -79.7751], [50., 0., -82.7485], 2.0425),
+            ([50., 0., 0.], [50., -1., 2.], 2.3669),
+            ([50., 2.5, 0.], [73., 25., -18.], 27.1492),
+        ] {
+            assert!((de2000(a, b) - d).abs() < 1e-3, "{a:?} {b:?}");
+        }
+    }
+
+    /// The smallest CIEDE2000 difference between two of the 13 band colours in any
+    /// built-in theme. The earlier colours came as close as 5.7 (two greens in Classic
+    /// Light), which reads as one colour on a 7 pt handle.
+    const MIN_BAND_DISTANCE: f64 = 12.;
+
+    #[test]
+    fn band_colours_are_distinct_and_readable_in_every_theme() {
+        for (name, t) in crate::ui::style::PRESETS {
+            let colours: Vec<_> = (0..13).map(|i| band_color(&t, i)).collect();
+            for (i, &c) in colours.iter().enumerate() {
+                assert_eq!(c, band_color(&t, i + 13));
+                assert!(contrast(c, col(t.field)) >= 4.5, "{name} {i}: {c:?} on the graph");
+                assert!(contrast(c, col(t.panel)) >= 3., "{name} {i}: {c:?} on the panel");
+                assert!(contrast(c, ink(&t, c)) >= 3., "{name} {i}: number on {c:?}");
+                for (j, &d) in colours[..i].iter().enumerate() {
+                    let distance = de2000(lab(c), lab(d));
+                    assert!(
+                        distance >= MIN_BAND_DISTANCE,
+                        "{name}: bands {} and {} ({c:?}, {d:?}) are {distance:.1} apart",
+                        j + 1,
+                        i + 1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_spectrum_stands_out_on_the_graph_in_every_theme() {
+        for (name, t) in crate::ui::style::PRESETS {
+            let c = spectrum_color(&t);
+            assert!(contrast(col(c), col(t.field)) >= 3., "{name}: {c:?}");
+            // Still the theme's colour: only the lightness moved.
+            let hue = |c| crate::ui::style::ok_hue(c);
+            let turn = (hue(c) - hue(t.teal)).rem_euclid(1.);
+            assert!(turn.min(1. - turn) < 0.03, "{name}: {c:?} from {:?}", t.teal);
         }
     }
 }

@@ -103,6 +103,43 @@ What changed in each version of Bubbleton. The format follows
 - Moving mixer controls no longer waits for a busy CLAP editor to report latency.
 - Rescan retries plugins that failed to open and lists their paths in the status bar.
   A crashed or stalled CLAP or VST3 plugin no longer prevents scanning the next module.
+- Deleting RL-EQ bands from the band bar or the right-click menu no longer crashes while the
+  band box shows another band, and a menu over a band no longer highlights that band.
+- A Shift-selected range of devices keeps naming the same devices when a device inside it is
+  deleted or a plugin is dropped into it, so Delete and Copy never take a device you did not select.
+- Undo and Redo keep the chain each rack shows, and show the chain of the selected device,
+  instead of turning every rack back to its first chain.
+- A rack added from the browser is selected alone, so Delete no longer takes the devices that
+  were Ctrl-selected before it along with it.
+- In the RL-EQ window, an edit made after an Undo that found nothing to change (because the
+  main window had already undone it) can be undone again.
+- One turn of the mouse wheel, on an RL-EQ band or anywhere else, is one step of the
+  main undo instead of one step per notch.
+- Undo and Redo load the plugins they bring back behind "LOADING PLUGINS...", as a preset
+  does, instead of freezing the window until every plugin has loaded.
+- Deleting plugins, or loading a preset, no longer waits on the window for every removed
+  plugin to report its settings for Undo. A plugin that never answers keeps its last saved
+  settings in the undo history.
+- Undoing or redoing a preset load no longer fades the strips it brings back from the
+  levels of the strips they replace, nor keeps their held notes and loudness.
+- Dragging bands of an RL-EQ in Linear Phase no longer slows the windows down: the filters
+  are built in the background while the curve follows the mouse at once.
+- Escape in an RL-EQ text box only cancels the typing; the selected bands stay selected.
+- The RL-EQ window's hint and status messages end with "…" when the window is too narrow,
+  instead of being cut off mid-word at the edge.
+- The RL-EQ top bar keeps its captions at 10 pt or more in one size at any window width,
+  shortening them ("Zero Lat.", "Spec. HQ") instead of shrinking the text.
+- "Click to open" on an RL-EQ tile sits in its own strip under the miniature curve, and is
+  left out when the tile is too short for both, so the curve never runs through it.
+- The RL-EQ Gain Scale and Density fields show their level as a bar along the bottom edge in
+  the theme's accent colour, so the caption is never split across the fill and the level
+  stays visible in the light theme.
+- The 13 RL-EQ band colours are easier to tell apart in every built-in theme, Classic Light
+  above all, and the analyser spectrum is drawn dark or light enough to stand out on the graph.
+- Undo no longer looks again for plugins that could not be found, which showed the loading
+  overlay on every undo in a session with a missing plugin.
+- Dropping several plugins of which more than one fails to load now says how many failed and
+  names the first ones, instead of showing only the last error.
 
 - Send letters now sit beside the knobs in the expanded mixer so the arcs stay clear of the labels.
 - A NaN or infinite sample from a plugin no longer becomes full-scale DC in the Limiter, and

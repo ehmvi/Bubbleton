@@ -5,8 +5,10 @@ use super::{App, DevLoc, PluginDesc, desc_at, dev_exists, split};
 
 #[derive(Default)]
 pub(in crate::ui) struct Selection {
-    /// The range record: the focus it belongs to and the index of its far end.
-    anchor: Option<(DevLoc, usize)>,
+    /// The range record: the uids of the focus it belongs to and of its far end. Uids, like
+    /// the Ctrl set's, so an edit that shifts indices never makes the range cover a device
+    /// nobody selected, or drop one that is still there.
+    anchor: Option<(u64, u64)>,
     /// Ctrl-toggled devices, by device uid: an edit that shifts indices can never make the set
     /// name another device.
     pub(super) extras: Vec<u64>,
@@ -68,16 +70,17 @@ impl App {
     pub(in crate::ui) fn selection(&self) -> Option<Block> {
         let focus = self.devsel?;
         let i = focus.index();
-        let n = focus.list(self)?.len();
-        if i >= n {
+        let list = focus.list(self)?;
+        if i >= list.len() {
             return None;
         }
         let anchor = self
             .dev_ui
             .selection
             .anchor
-            .filter(|&(loc, _)| loc == focus)
-            .map_or(i, |(_, j)| j.min(n - 1));
+            .filter(|&(uid, _)| uid != 0 && uid == list[i].uid)
+            .and_then(|(_, end)| list.iter().position(|d| d.uid == end))
+            .unwrap_or(i);
         Some(Block {
             first: focus.at(i.min(anchor)),
             count: i.abs_diff(anchor) + 1,
@@ -116,8 +119,10 @@ impl App {
     pub(in crate::ui) fn select_block(&mut self, b: Block) {
         let focus = b.first.at(b.end() - 1);
         self.devsel = Some(focus);
+        self.identify_devices();
+        let uid = |loc| desc_at(self, loc).map(|d| d.uid);
         self.dev_ui.selection = Selection {
-            anchor: Some((focus, b.first.index())),
+            anchor: uid(focus).zip(uid(b.first)),
             extras: Vec::new(),
         };
         if let Some((c, _)) = focus.chain
@@ -149,18 +154,25 @@ impl App {
             }
             return;
         }
-        let sel = &mut self.dev_ui.selection;
-        sel.extras.clear();
-        sel.anchor = if shift {
-            old.map(|d| {
-                let anchor = sel
+        self.identify_devices();
+        let uid = |loc| desc_at(self, loc).map(|d| d.uid);
+        let here = uid(loc);
+        let anchor = if shift {
+            // The far end stays where it was; without a range, the old focus is the far end.
+            let far = old.and_then(uid).map(|d| {
+                self.dev_ui
+                    .selection
                     .anchor
                     .filter(|&(focus, _)| focus == d)
-                    .map_or(d.index(), |(_, i)| i);
-                (loc, anchor)
-            })
+                    .map_or(d, |(_, end)| end)
+            });
+            here.zip(far)
         } else {
-            Some((loc, loc.index()))
+            here.map(|u| (u, u))
+        };
+        self.dev_ui.selection = Selection {
+            anchor,
+            extras: Vec::new(),
         };
         self.devsel = Some(loc);
     }

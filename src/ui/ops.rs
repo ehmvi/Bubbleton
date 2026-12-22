@@ -1287,6 +1287,8 @@ fn insert_devices(app: &mut App, t: BrowserTarget, gap: Option<usize>, devices: 
         return;
     }
     let mut at = start;
+    // Names of the plugins that did not load, and the message of a top-level failure.
+    let (mut failed, mut error) = (Vec::new(), None);
     for mut desc in devices {
         if desc.is_rack() && (chain.is_some() || gap.is_some()) {
             continue;
@@ -1294,15 +1296,22 @@ fn insert_devices(app: &mut App, t: BrowserTarget, gap: Option<usize>, devices: 
         if desc.path == model::BUILTIN_GATE && desc.sidechain.is_none() && audio_track {
             desc.sidechain = Some(0);
         }
-        let Some(live) = load_for_insert(app, &mut desc, active) else {
-            continue;
+        let live = match load_for_insert(app, &mut desc, active, &mut failed) {
+            Ok(live) => live,
+            Err(e) => {
+                failed.push(display_name(&desc));
+                error = Some(e);
+                continue;
+            }
         };
         if desc.is_rack() {
+            // The new rack is the whole selection, as after every other insertion.
             app.devsel = Some(DevLoc {
                 strip: t.strip,
                 dev: at,
                 chain: None,
             });
+            app.dev_ui.selection = Default::default();
         }
         let Some((descs, mut ll)) = list_mut(app, t.strip, chain) else {
             break;
@@ -1311,6 +1320,7 @@ fn insert_devices(app: &mut App, t: BrowserTarget, gap: Option<usize>, devices: 
         ll.insert(at, live);
         at += 1;
     }
+    report_failures(app, &failed, error);
     if at == start {
         return;
     }
@@ -1328,25 +1338,27 @@ fn insert_devices(app: &mut App, t: BrowserTarget, gap: Option<usize>, devices: 
     app.touch_structure();
 }
 
-fn load_for_insert(app: &mut App, desc: &mut PluginDesc, active: bool) -> Option<Live> {
+fn load_for_insert(
+    app: &mut App,
+    desc: &mut PluginDesc,
+    active: bool,
+    failed: &mut Vec<String>,
+) -> Result<Live, String> {
     if desc.is_rack() {
         let (sr, block) = rate(app);
         let mut errs = Vec::new();
         let plugins = std::slice::from_ref(desc);
         let live = device::load_chain_active(plugins, active, sr, block, &mut errs);
-        super::app::record_failures(plugins, &live, active, &mut app.missing_plugins, &mut Vec::new());
-        return live.into_iter().next();
+        super::app::record_failures(plugins, &live, active, &mut app.missing_plugins, failed);
+        return live
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("Could not load {}", desc.name));
     }
     if !active || !desc.enabled {
-        return Some(Live::Unloaded);
+        return Ok(Live::Unloaded);
     }
-    let dev = match app.load_device(desc) {
-        Ok(d) => d,
-        Err(e) => {
-            app.status = e;
-            return None;
-        }
-    };
+    let dev = app.load_device(desc)?;
     app.missing_plugins.remove(&desc.path);
     if desc.name.is_empty() {
         desc.name = dev.name.clone();
@@ -1357,7 +1369,38 @@ fn load_for_insert(app: &mut App, desc: &mut PluginDesc, active: bool) -> Option
     if matches!(dev.kind, DevKind::Vst2 | DevKind::Vst3 | DevKind::Clap) {
         dev.imp.open_editor();
     }
-    Some(Live::Dev(dev))
+    Ok(Live::Dev(dev))
+}
+
+/// A plugin's name for a message: its own, else its file name.
+fn display_name(desc: &PluginDesc) -> String {
+    if !desc.name.is_empty() {
+        return desc.name.clone();
+    }
+    let file = desc.path.rsplit(['/', '\\']).next().unwrap_or(&desc.path);
+    file.split('.').next().unwrap_or(file).to_string()
+}
+
+/// The status after an insertion in which some plugins did not load. One failure keeps
+/// its own message; several give their number and the first names, as the status line
+/// has room for only a few.
+fn report_failures(app: &mut App, failed: &[String], error: Option<String>) {
+    const NAMED: usize = 3;
+    app.status = match (failed, error) {
+        ([], _) => return,
+        ([_], Some(e)) => e,
+        ([name], None) => format!("Could not load: {name}"),
+        (names, _) => {
+            let first = names[..names.len().min(NAMED)].join(", ");
+            let more = names.len().saturating_sub(NAMED);
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            format!("Could not load {} plugins: {first}{more}", names.len())
+        }
+    };
 }
 
 // ---- MIDI maps that carry an index (not copied from the original, ARCHITECTURE.md 2.15) -------
