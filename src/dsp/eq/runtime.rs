@@ -184,9 +184,17 @@ impl Engine {
         if self.plan.sr != next.sr {
             return;
         }
-        for (i, state) in self.bands.iter_mut().enumerate() {
-            if !next.settings.bands.get(i).is_some_and(|b| b.on) {
+        let mode_change = self.plan.linear.is_some() != next.linear.is_some();
+        let count = self.plan.settings.bands.len().max(next.settings.bands.len());
+        for (i, state) in self.bands[..count].iter_mut().enumerate() {
+            let Some(b) = next.settings.bands.get(i).filter(|b| b.on) else {
                 *state = Runtime::default();
+                continue;
+            };
+            // A plain dynamic IIR changes from full gain to offset only at
+            // this boundary. Gliding from the old value would double the EQ.
+            if mode_change || (next.linear.is_some() && (!b.is_dynamic() || b.spectral)) {
+                state.cascade = Cascade::default();
             }
         }
         if self.plan.listen != next.listen
@@ -197,7 +205,7 @@ impl Engine {
         if let (Some(a), Some(b)) = (&mut next.linear, &mut self.plan.linear) {
             a.inherit(b);
         }
-        if self.plan.linear.is_some() != next.linear.is_some() {
+        if mode_change {
             self.phase = 0;
         }
         if let (Some(a), Some(b)) = (&mut next.hq, &mut self.plan.hq) {
@@ -222,9 +230,6 @@ impl Engine {
                 let mut f = b.scaled(s.scale);
                 if self.plan.linear.is_some() {
                     f.gain = 0.;
-                    if !b.is_dynamic() || b.spectral {
-                        state.cascade = Cascade::default();
-                    }
                 }
                 state.live = if b.is_dynamic() && !b.spectral {
                     state.env.read(b, self.plan.sr, 1.)
@@ -364,6 +369,20 @@ mod tests {
             },
             48000.,
         )
+    }
+
+    #[test]
+    fn switching_to_linear_removes_static_gain_from_dynamic_iir_immediately() {
+        let mut a = plan(Place::Stereo, 12.);
+        a.settings.bands[0].dynamic = true;
+        a.settings.bands[0].range = -3.;
+        let mut s = a.settings.clone();
+        let mut e = Engine::new(a);
+        e.process(&mut [0.; 17], &mut [0.; 17]);
+        s.mode = Mode::LinearPhase;
+        e.install(&mut Prepared::new(s, 48000.));
+        e.process(&mut [0.], &mut [0.]);
+        assert_eq!(e.bands[0].cascade.filter.unwrap().gain, 0.);
     }
 
     #[test]
