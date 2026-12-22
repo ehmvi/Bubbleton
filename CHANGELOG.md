@@ -6,6 +6,11 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- RL-EQ now plays saved settings for up to 100 bands, including dynamic and spectral processing,
+  Mid/Side routing and linear phase. The device panel shows a placeholder until the editor is ready.
+
 ### Fixed
 
 - Send letters now sit beside the knobs in the expanded mixer so the arcs stay clear of the labels.

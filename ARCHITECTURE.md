@@ -11,8 +11,9 @@ has to keep.
 | `model` | serialised types, palette, theme, id repair, hex |
 | `paths`, `persist` | file locations; reading and writing session, presets, theme, scan cache |
 | `dsp::*` | gain/pan/fader laws, LUFS, limiter, utility, adaptive gate, strobe tuner, WAV, sinc resampler, convolver |
+| `dsp::eq` | RL-EQ filters, dynamics, linear-phase convolution, spectrum, response curves, JSON and Pro-Q import |
 | `device` | the `Device` shared by UI and engine; `Processor` trait; `Live`; loading a chain |
-| `builtin::*` | Limiter, Utility, Adaptive Gate, IR Loader, IR Capture, Strobe Tuner as devices |
+| `builtin::*` | RL-EQ, Limiter, Utility, Adaptive Gate, IR Loader, IR Capture, Strobe Tuner as devices |
 | `engine` | the mixer: routing, sidechain history rings, latency compensation, topological order, ramps, sends, solo, meters, racks, MIDI tracks |
 | `audio` | JACK on Linux, Core Audio and Core MIDI on macOS |
 | `midi` | message routing, mapping thread, mapping rules, texts |
@@ -31,6 +32,10 @@ Shared state between threads:
 - `EngineHandle` = `Arc<parking_lot::Mutex<Engine>>` + CPU load cell. The audio callback holds
   the lock for a whole callback. Others hold it only for `install`, `sync`, `apply_map`.
 - `Arc<Device>`: see the threading contract at the top of `src/device.rs`.
+- `builtin::eq::Eq` builds FIR and spectral plans on the editing thread. The audio thread
+  tries to swap the latest plan at a block boundary, leaving old buffers for the next edit.
+  Both sides of the linear-phase crossfade read the same input history. The UI computes
+  spectra from a post-EQ `MonoRing` and reads atomic band gains and output peaks.
 - `Arc<Meter>` per strip: atomics.
 - `Arc<midi::Shared>`: mapping copy, Map Mode flag, UI queue.
 - `shell::{QUIT, SHOW, HIDE, STUCK}` flags.
