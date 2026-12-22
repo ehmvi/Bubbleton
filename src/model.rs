@@ -59,6 +59,10 @@ pub struct Session {
     pub expanded: bool,
     /// Selected theme label. The colours are stored in theme.json.
     pub theme: String,
+    /// Favourite plugin keys in the form `path|cid`.
+    pub favs: Vec<String>,
+    /// Saved rack file stems hidden from the browser.
+    pub hidden_racks: Vec<String>,
 }
 
 /// Audio settings. The field names are those of the Windows program so that files stay
@@ -493,6 +497,8 @@ impl Default for Session {
             seen_version: String::new(),
             expanded: false,
             theme: String::new(),
+            favs: Vec::new(),
+            hidden_racks: Vec::new(),
         }
     }
 }
