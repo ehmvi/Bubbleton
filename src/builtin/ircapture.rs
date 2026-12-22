@@ -458,7 +458,7 @@ fn save(dir: &Path, ir: &Rendered, float: bool) -> String {
         (wav::Format::Float32, 1.0)
     } else {
         let peak = chans.iter().flat_map(|c| c.iter()).fold(0.0f32, |m, x| m.max(x.abs()));
-        (wav::Format::Pcm24, peak.max(1.0))
+        (wav::Format::Pcm24, peak.clamp(1.0, wav::MAX_GAIN))
     };
     if let Err(e) = wav::write_capture(&path, ir.fs.round() as u32, &chans, fmt, gain) {
         return format!("Couldn't save the IR: {e}");

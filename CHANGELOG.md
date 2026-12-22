@@ -74,6 +74,8 @@ What changed in each version of Bubbleton. The format follows
 
 ### Fixed
 
+- A WAV file with a damaged level mark (zero, negative or absurd) loads as an ordinary file
+  in the IR Loader instead of being silenced, inverted or played far too loud.
 - Incomplete built-in settings no longer restore just some of the controls.
 - MIDI ports whose names carry stray characters at the end, or that are listed twice, show
   once under a clean name, and ports ticked under such names stay ticked.
