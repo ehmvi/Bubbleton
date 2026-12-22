@@ -167,6 +167,17 @@ static bool load(const Plugin *p, const Reader *s) {
     return true;
 }
 static uint32_t param_count(const Plugin *p) { return 1; }
+typedef struct {
+    uint32_t id, flags;
+    void *cookie;
+    char name[256], module[1024];
+    double min, max, initial;
+} Param;
+static bool param_info(const Plugin *p, uint32_t index, Param *out) {
+    if (index) return false;
+    *out = (Param){.name = "Gain", .max = 255, .initial = 1};
+    return true;
+}
 static bool value(const Plugin *p, uint32_t id, double *out) { *out = gain; return id == 0; }
 static void flush(const Plugin *p, const Input *in, const Output *out) {
     Header gesture = {sizeof(Header)+4,0,0,7,0};
@@ -210,7 +221,7 @@ static int32_t process(const Plugin *p, const Process *b) {
 }
 static const void *extension(const Plugin *p, const char *id) {
     static const void *ports[] = {port_count,port}, *state[] = {save,load}, *delay[] = {latency};
-    static const void *params[] = {param_count,NULL,value,NULL,NULL,flush};
+    static const void *params[] = {param_count,param_info,value,NULL,NULL,flush};
     static const void *timer[] = {on_timer}, *fd[] = {on_fd};
     if (!strcmp(id,"clap.audio-ports")) return ports;
     if (!strcmp(id,"clap.state")) return state;

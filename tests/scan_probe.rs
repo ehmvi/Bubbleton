@@ -247,6 +247,38 @@ fn clap_child_recovers_and_caches_all_descriptors() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(target_os = "linux")]
+mod realtime {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    struct Count;
+    #[global_allocator]
+    static ALLOCATOR: Count = Count;
+    thread_local! {
+        // Count only this test's simulated audio callback, excluding other
+        // tests and the plugin thread servicing its timers.
+        static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    // SAFETY: all operations forward the same pointers and layouts to System.
+    unsafe impl GlobalAlloc for Count {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = ALLOCATIONS.try_with(|n| n.set(n.get().map(|count| count + 1)));
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    pub fn without_allocating(f: impl FnOnce()) {
+        ALLOCATIONS.set(Some(0));
+        f();
+        assert_eq!(ALLOCATIONS.replace(None), Some(0));
+    }
+}
+
 // A libtest worker cannot dispatch synchronously to AppKit's main thread.
 #[cfg(target_os = "linux")]
 #[test]
@@ -279,11 +311,13 @@ fn clap_audio_state_and_lifecycle() {
     assert!(dev.imp.has_sidechain());
     assert_eq!(dev.imp.state(), [2, 0xab]);
     dev.imp.set_sidechain_active(true);
-    dev.imp
-        .midi(&[[0x93, 60, 127], [0x83, 60, 42], [0x93, 60, 0], [0xb3, 7, 99]]);
     let (mut l, mut r) = ([1.0; 7], [3.0; 7]);
-    dev.imp
-        .process_with_sidechain(&mut l, &mut r, Some((&[0.25; 7], &[-0.5; 7])));
+    realtime::without_allocating(|| {
+        dev.imp
+            .midi(&[[0x93, 60, 127], [0x83, 60, 42], [0x93, 60, 0], [0xb3, 7, 99]]);
+        dev.imp
+            .process_with_sidechain(&mut l, &mut r, Some((&[0.25; 7], &[-0.5; 7])));
+    });
     assert_eq!(l, [2.25; 7]);
     assert_eq!(r, [5.5; 7]);
     dev.imp.set_sidechain_active(false);
@@ -318,6 +352,11 @@ fn clap_audio_state_and_lifecycle() {
     mono.imp.process(&mut l, &mut r);
     assert_eq!(l, [6.0; 4]);
     assert_eq!(r, l);
+    let mut invalid = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0];
+    let mut silence = [0.0; 4];
+    mono.imp.process(&mut invalid, &mut silence);
+    assert_eq!(invalid, [0.0; 4]);
+    assert_eq!(silence, invalid);
     mono.imp.prepare(48000.0, 4);
     drop(mono);
     assert_eq!(std::fs::read_to_string(trace).unwrap(), "IASMTDASTDX\nIASTDADX\n");
