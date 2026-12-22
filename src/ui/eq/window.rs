@@ -110,6 +110,10 @@ impl Editor {
             ui.painter().rect_filled(r, 0., col(t.strip_bg));
         }
         self.top(ui, top, &mut settings, eq, now);
+        let graph = rect.shrink2(vec2(6., 30.));
+        if graph.width() > 0. && graph.height() >= 16. {
+            self.graph(ui, graph, &mut settings, eq);
+        }
         self.history_request.take();
         if self
             .status

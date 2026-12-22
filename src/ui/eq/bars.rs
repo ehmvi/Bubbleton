@@ -1,4 +1,4 @@
-use super::Editor;
+use super::{Editor, graph::ink};
 use crate::{
     builtin::eq::Eq,
     device::Processor,
@@ -22,7 +22,7 @@ fn button(ui: &Ui, r: Rect, label: &str, active: Option<Color32>) -> Response {
         Align2::CENTER_CENTER,
         label,
         mono(size),
-        col(if active.is_some() { t.field } else { t.text }),
+        active.map_or(col(t.text), |bg| ink(&t,bg)),
     );
     response
 }
