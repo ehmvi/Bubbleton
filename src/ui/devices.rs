@@ -26,6 +26,8 @@ pub const W_FOLDED: f32 = 24.0;
 pub const W_GATE: f32 = 230.0;
 /// Width of the Strobe Tuner panel.
 pub const W_TUNER: f32 = 330.0;
+/// A 420 × 84 dashboard with four points of tile padding on each side.
+pub const W_LEVELER: f32 = 428.0;
 /// Width of the "+ Add to <chain>" zone.
 pub const W_ADD: f32 = 110.0;
 /// Minimum width of the drop zone.
@@ -333,6 +335,7 @@ impl DevView {
         match &self.body {
             Body::Rack => W_RACK,
             Body::Plugin(_) => W_DEV,
+            Body::Builtin(dev) if dev.kind == DevKind::Leveler => W_LEVELER,
             Body::Builtin(dev) if dev.kind == DevKind::Gate => W_GATE,
             Body::Builtin(dev) if dev.kind == DevKind::Tuner => W_TUNER,
             _ => W_SMALL,
@@ -809,6 +812,9 @@ fn device_body(app: &mut App, ui: &mut egui::Ui, id: Id, f: Rect, loc: DevLoc, v
             }
         }
         Body::Builtin(dev) => {
+            if dev.kind == DevKind::Leveler && body.on_hover_text("Click for a bigger window").clicked() {
+                app.panel_ui.levelers.open(ui.ctx(), dev);
+            }
             let mut bui = ui.new_child(UiBuilder::new().id_salt(id.with("panel")).max_rect(f));
             // In the shorter, scrolling row the last gate meter reaches the tile's bottom edge.
             let mut clip = f;

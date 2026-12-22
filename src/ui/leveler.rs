@@ -1,0 +1,410 @@
+//! Shared RL-2A display. Geometry is in design points, with one transform
+//! for hit testing, labels and segments at either aspect ratio.
+use super::{
+    App,
+    style::{col, mono, theme},
+};
+use crate::{
+    builtin::leveler::Leveler,
+    device::{DeviceRef, Param},
+    model::Theme,
+};
+use eframe::egui::{self, Align2, Color32, CursorIcon, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2, vec2};
+use std::f32::consts::PI;
+
+pub(super) fn windows(app: &mut App, ctx: &egui::Context) {
+    if app.panel_ui.levelers.is_empty() {
+        return;
+    }
+    let builder = egui::ViewportBuilder::default()
+        .with_title("RL-2A")
+        .with_inner_size([930.0, 315.0])
+        .with_min_inner_size([496.0, 168.0])
+        .with_resizable(true);
+    app.dirty |= app.panel_ui.levelers.show(ctx, &app.chans, builder, |ui, dev, _| {
+        let rect = ui.max_rect();
+        ui.painter().rect_filled(rect, 0.0, col(theme().panel));
+        dashboard(ui, rect, dev)
+    });
+}
+
+const GAUGE_TIPS: [&str; 4] = [
+    "Peak Reduction: how hard it compresses.\nDrag up or down, Shift for fine steps, double-click to reset.",
+    "Gain: how loud it comes out. It doesn't change the compression.\nDrag up or down, Shift for fine steps, double-click to reset.",
+    "HF: turned up, it reacts more to harsh highs and less to the lows and mids. At 0 it hears everything.\nDrag up or down.",
+    "Mix: turn it down to blend in the sound without compression.\nDrag up or down.",
+];
+const PICKS: [(&str, &str); 5] = [
+    ("GR", "Meter: how much it's turning the sound down"),
+    ("+10", "Meter: output level, for loud signals (0 VU = -6 dBFS)"),
+    ("+4", "Meter: output level (0 VU = -12 dBFS)"),
+    ("COMP", "Compress: the gentler of the two"),
+    ("LIMIT", "Limit: holds peaks back harder"),
+];
+
+struct Layout {
+    area: Rect,
+    scale: f32,
+    wide: bool,
+}
+
+impl Layout {
+    fn new(rect: Rect) -> Self {
+        let wide = rect.width() > 4.0 * rect.height();
+        let size = if wide { vec2(420.0, 84.0) } else { vec2(620.0, 210.0) };
+        let scale = (rect.width() / size.x).min(rect.height() / size.y);
+        Self {
+            area: Rect::from_center_size(rect.center(), size * scale),
+            scale,
+            wide,
+        }
+    }
+
+    fn at(&self, x: f32, y: f32) -> Pos2 {
+        self.area.min + vec2(x, y) * self.scale
+    }
+
+    fn rect(&self, x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect::from_min_size(self.at(x, y), vec2(w, h) * self.scale)
+    }
+
+    fn gauge(&self, i: usize) -> Rect {
+        match (i, self.wide) {
+            (0 | 1, true) => Rect::from_center_size(
+                self.at(if i == 0 { 374.0 } else { 46.0 }, 45.0),
+                Vec2::splat(160.0 * 0.48 * self.scale),
+            ),
+            (0 | 1, false) => Rect::from_center_size(
+                self.at(if i == 0 { 514.0 } else { 106.0 }, 104.0),
+                Vec2::splat(160.0 * self.scale),
+            ),
+            (_, true) => self.rect(if i == 2 { 96.0 } else { 214.0 }, 63.0, 110.0, 14.0),
+            (_, false) => self.rect(if i == 2 { 207.0 } else { 316.0 }, 170.0, 98.0, 28.0),
+        }
+    }
+
+    fn button(&self, i: usize) -> Rect {
+        if self.wide {
+            self.rect(
+                [96.0, 124.0, 152.0, 252.0, 289.0][i],
+                43.0,
+                if i < 3 { 26.0 } else { 35.0 },
+                14.0,
+            )
+        } else {
+            self.rect(
+                [218.0, 249.0, 280.0, 319.0, 362.0][i],
+                138.0,
+                if i < 3 { 29.0 } else { 41.0 },
+                18.0,
+            )
+        }
+    }
+}
+
+fn angle(percent: f32) -> f32 {
+    (0.75 + percent * 0.015) * PI
+}
+
+fn drag(value: f32, dy: f32, shift: bool) -> f32 {
+    let travel = if shift { 1200.0 } else { 240.0 };
+    (value - 100.0 * dy / travel).clamp(0.0, 100.0)
+}
+
+fn meter_db(mode: usize, (gr, output): (f32, f32)) -> f32 {
+    let db = match mode {
+        0 => gr,
+        1 => 20.0 * output.log10() + 6.0,
+        _ => 20.0 * output.log10() + 12.0,
+    };
+    if db.is_nan() {
+        -99.9
+    } else if db.abs() < 0.05 {
+        0.0
+    } else {
+        db.clamp(-99.9, 99.9)
+    }
+}
+
+fn meter_position(mode: usize, db: f32) -> f32 {
+    if mode == 0 {
+        (1.0 + db / 20.0).clamp(0.0, 1.0)
+    } else {
+        // VU scale marks are spaced by linear amplitude, with full scale at +3.
+        ((10.0_f32.powf(db / 20.0) - 0.07) / 1.34254).clamp(0.0, 1.0)
+    }
+}
+
+struct Display {
+    p: Painter,
+    layout: Layout,
+    t: Theme,
+}
+
+impl Display {
+    fn label(&self, at: Pos2, text: &str, size: f32, color: [u8; 3]) {
+        if size >= 5.5 {
+            self.p.text(at, Align2::CENTER_CENTER, text, mono(size), col(color));
+        }
+    }
+
+    fn segment(&self, points: [Pos2; 4], lit: bool, warning: bool) {
+        let fill = if !lit {
+            self.t.off
+        } else if warning {
+            self.t.orange
+        } else {
+            self.t.cyan
+        };
+        self.p
+            .add(Shape::convex_polygon(points.to_vec(), col(fill), Stroke::NONE));
+    }
+
+    fn round(&self, rect: Rect, value: f32, label: &str, active: bool) {
+        let centre = rect.center();
+        let k = if self.layout.wide { 0.48 } else { 1.0 };
+        let scale = k * self.layout.scale;
+        let point = |v, r| centre + Vec2::angled(angle(v)) * (r * scale);
+        for i in 0..40 {
+            let a = (i as f32 + 0.14) * 2.5;
+            let b = (i as f32 + 0.86) * 2.5;
+            let inner = if i % 8 == 0 || i == 39 { 60.0 } else { 64.0 };
+            self.segment(
+                [point(a, inner), point(a, 76.0), point(b, 76.0), point(b, inner)],
+                i as f32 * 2.5 < value,
+                i >= 32,
+            );
+        }
+        if scale > 0.7 {
+            for v in (0..=100).step_by(20) {
+                self.label(point(v as f32, 50.0), &v.to_string(), 8.0 * scale, self.t.dim);
+            }
+        }
+        let color = if active { self.t.text } else { self.t.cyan };
+        digits(
+            &self.p,
+            centre - vec2(0.0, 2.0) * scale,
+            &format!("{value:.0}"),
+            30.0 * scale,
+            col(color),
+        );
+        let size = if self.layout.wide { 8.0 } else { 11.0 };
+        self.label(
+            centre + vec2(0.0, (k + 62.0) * scale),
+            label,
+            size * self.layout.scale,
+            self.t.text,
+        );
+    }
+
+    fn bar(&self, rect: Rect, value: f32, label: &str, active: bool) {
+        let scale = self.layout.scale;
+        let small = self.layout.wide;
+        let width = if small { 25.0 } else { 30.0 } * scale;
+        let color = if active { self.t.cyan } else { self.t.text };
+        self.label(
+            rect.left_center() + vec2(width * 0.45, 0.0),
+            label,
+            if small { 9.0 } else { 12.0 } * scale,
+            color,
+        );
+        let step = (rect.width() - width) / 20.0;
+        for i in 0..20 {
+            let centre = rect.left_center() + vec2(width + (i as f32 + 0.5) * step, 0.0);
+            let block = Rect::from_center_size(centre, vec2(step * 0.72, rect.height() * 0.72));
+            self.p.rect_filled(
+                block,
+                0.0,
+                col(if i as f32 * 5.0 < value {
+                    self.t.cyan
+                } else {
+                    self.t.off
+                }),
+            );
+        }
+    }
+
+    fn meter(&self, mode: usize, db: f32) {
+        let layout = &self.layout;
+        let s = layout.scale;
+        let (x, width, base, rise, height) = if layout.wide {
+            (96.0, 228.0, 30.0, 8.0, 14.3)
+        } else {
+            (212.0, 196.0, 80.0, 28.0, 33.8)
+        };
+        let position = meter_position(mode, db);
+        let top = |t: f32| layout.at(x + t * width, base - height - rise * (1.25 * t).min(1.0).sqrt());
+        for i in 0..36 {
+            let a = (i as f32 + 0.1) / 36.0;
+            let b = (i as f32 + 0.86) / 36.0;
+            let lit = if mode == 0 { b > position } else { a < position };
+            let warn = if mode == 0 { a < 0.2 } else { b > meter_position(1, 0.0) };
+            self.segment(
+                [
+                    top(a),
+                    top(b),
+                    layout.at(x + b * width, base),
+                    layout.at(x + a * width, base),
+                ],
+                lit,
+                warn,
+            );
+        }
+        let marks: &[(f32, &str)] = if mode == 0 {
+            &[(0.0219, "20"), (0.25, "15"), (0.5, "10"), (0.75, "5"), (1.0, "0")]
+        } else {
+            &[
+                (0.0219, "20"),
+                (0.183, "10"),
+                (0.2803, "7"),
+                (0.3664, "5"),
+                (0.4749, "3"),
+                (0.6115, "1"),
+                (0.693, "0"),
+                (1.0, "+3"),
+            ]
+        };
+        for &(t, text) in marks {
+            self.label(layout.at(x + t * width, base + 6.0), text, 8.0 * s, self.t.dim);
+        }
+        let (centre, h) = if layout.wide {
+            (layout.at(214.0, 50.0), 13.0)
+        } else {
+            self.label(layout.at(233.0, 21.0), "RL-2A", 12.0 * s, self.t.text);
+            for i in 0..3 {
+                let y = 17.0 + i as f32 * 3.4;
+                self.p.line_segment(
+                    [layout.at(272.0, y), layout.at(304.0 - 6.0 * i as f32, y)],
+                    Stroke::new(s, col(self.t.off)),
+                );
+            }
+            self.label(
+                layout.at(365.0, 106.0),
+                if mode == 0 { "REDUCTION" } else { "OUTPUT" },
+                9.0 * s,
+                self.t.dim,
+            );
+            self.label(layout.at(365.0, 119.0), "VU", 10.0 * s, self.t.text);
+            (layout.at(274.0, 111.0), 24.0)
+        };
+        digits(&self.p, centre, &format!("{db:.1}"), h * s, col(self.t.text));
+    }
+
+    fn pick(&self, ui: &mut Ui, id: egui::Id, i: usize, param: &Param, value: usize) -> bool {
+        let (label, tip) = PICKS[i];
+        let rect = self.layout.button(i);
+        let response = ui
+            .interact(rect, id.with(("pick", i)), Sense::click())
+            .on_hover_text(tip);
+        let clicked = response.clicked();
+        if clicked {
+            param.set(value as f32);
+        }
+        let selected = param.get().round() as usize == value;
+        let fill = if selected {
+            self.t.cyan
+        } else if response.hovered() {
+            self.t.off
+        } else {
+            self.t.panel
+        };
+        self.p.rect_filled(rect, 2.0, col(fill));
+        self.label(
+            rect.center(),
+            label,
+            if self.layout.wide { 9.0 } else { 10.0 } * self.layout.scale,
+            if selected { self.t.field } else { self.t.text },
+        );
+        clicked
+    }
+}
+
+// Seven strokes in clockwise order from the top, then the middle bar.
+fn digits(p: &Painter, centre: Pos2, text: &str, h: f32, color: Color32) {
+    const MASKS: [u8; 10] = [0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f];
+    let segments = [
+        [(0.08, 0.0), (0.46, 0.0)],
+        [(0.54, 0.08), (0.54, 0.42)],
+        [(0.54, 0.58), (0.54, 0.92)],
+        [(0.46, 1.0), (0.08, 1.0)],
+        [(0.0, 0.92), (0.0, 0.58)],
+        [(0.0, 0.42), (0.0, 0.08)],
+        [(0.08, 0.5), (0.46, 0.5)],
+    ];
+    let advance = |c| if c == b'.' { 0.25 } else { 0.76 };
+    let width = text.bytes().map(advance).sum::<f32>() - 0.22;
+    let mut origin = centre - vec2(width, 1.0) * (h * 0.5);
+    for c in text.bytes() {
+        if c == b'.' {
+            p.circle_filled(origin + vec2(0.0, h * 0.98), 0.065 * h, color);
+        } else {
+            let mask = match c {
+                b'-' => 0x40,
+                b'0'..=b'9' => MASKS[(c - b'0') as usize],
+                _ => continue,
+            };
+            for (i, pair) in segments.iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    p.line_segment(pair.map(|(x, y)| origin + vec2(x, y) * h), Stroke::new(0.1 * h, color));
+                }
+            }
+        }
+        origin.x += advance(c) * h;
+    }
+}
+
+pub(super) fn dashboard(ui: &mut Ui, rect: Rect, dev: &DeviceRef) -> bool {
+    let Some(leveler) = dev.imp.as_any().downcast_ref::<Leveler>() else {
+        return false;
+    };
+    let [peak, gain, hf, mix, limit, meter] = dev.imp.params() else {
+        return false;
+    };
+    if !rect.is_positive() {
+        return false;
+    }
+    let d = Display {
+        p: ui.painter_at(rect),
+        layout: Layout::new(rect),
+        t: theme(),
+    };
+    let id = ui.scope_id().with(std::sync::Arc::as_ptr(dev));
+    let radius = if d.layout.wide { 6.0 } else { 12.0 } * d.layout.scale;
+    d.p.rect_filled(d.layout.area, radius, col(d.t.field));
+    let mut changed = false;
+    let peak_label = if d.layout.wide { "PEAK" } else { "PEAK REDUCTION" };
+    for (i, (param, label)) in [(peak, peak_label), (gain, "GAIN"), (hf, "HF"), (mix, "MIX")]
+        .into_iter()
+        .enumerate()
+    {
+        let area = d.layout.gauge(i);
+        let response = ui
+            .interact(area, id.with(("gauge", i)), Sense::click_and_drag())
+            .on_hover_cursor(CursorIcon::ResizeVertical)
+            .on_hover_text(GAUGE_TIPS[i]);
+        let old = param.get();
+        if response.double_clicked() {
+            param.set(param.default);
+        } else if response.dragged() {
+            let dy = response.drag_delta().y * ui.ctx().zoom_factor();
+            param.set(drag(old, dy, ui.input(|i| i.modifiers.shift)));
+        }
+        let value = param.get();
+        changed |= value != old;
+        let active = response.hovered() || response.dragged();
+        if i < 2 {
+            d.round(area, value, label, active);
+        } else {
+            d.bar(area, value, label, active);
+        }
+    }
+    for i in 0..3 {
+        changed |= d.pick(ui, id, i, meter, i);
+    }
+    for i in 0..2 {
+        changed |= d.pick(ui, id, 3 + i, limit, i);
+    }
+    let mode = meter.get().round() as usize;
+    d.meter(mode, meter_db(mode, leveler.meters()));
+    changed
+}

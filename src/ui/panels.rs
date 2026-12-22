@@ -30,6 +30,7 @@ const HINT_CAPTURE: &str = "Use two: IR Capture, then the plugin to copy, then I
 /// State owned by this module.
 #[derive(Default)]
 pub struct State {
+    pub(super) levelers: super::device_windows::Windows<()>,
     /// Per-gate trigger level in dB and last display time.
     triggers: std::collections::HashMap<usize, (f32, f64)>,
     /// The value bar whose typed entry is open, with its edit buffer and whether it still has to
@@ -48,6 +49,10 @@ pub struct State {
 /// Sets `app.dirty` when a value changes.
 pub fn show(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, dev: &DeviceRef, loc: DevLoc, sidechain: Option<u32>) {
     poll_dialog(app, ui);
+    if dev.kind == DevKind::Leveler {
+        app.dirty |= super::leveler::dashboard(ui, rect, dev);
+        return;
+    }
     let base = ui.scope_id().with(("panel", Arc::as_ptr(dev) as *const () as usize));
     let gate = dev.imp.as_any().downcast_ref::<AdaptiveGate>();
     if gate.is_some_and(|g| g.poll_learn().is_some()) {
