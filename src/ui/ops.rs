@@ -9,6 +9,8 @@ use super::{Action, App, BrowserTarget, Channel, Cmd, DevLoc, dialogs};
 use crate::device::{self, DevKind, DeviceRef, Live};
 use crate::model::{self, ChainDesc, Kind, PluginDesc, Strip, Target};
 
+mod clipboard;
+pub(super) use clipboard::Clipboard;
 mod selection;
 pub(super) use selection::{Block, Selection};
 
@@ -55,6 +57,19 @@ pub fn exec(app: &mut App, cmd: Cmd) {
         Cmd::SelectDev(loc) => app.select_device(loc, false, false),
         Cmd::ExtendDev(loc) => app.select_device(loc, true, false),
         Cmd::ToggleSelection(loc) => app.select_device(loc, false, true),
+        Cmd::Cut => clipboard::copy(app, true),
+        Cmd::CopyDev(loc) | Cmd::PasteDev(loc) => {
+            if dev_exists(app, loc) {
+                if !app.selection().is_some_and(|b| b.contains(loc)) {
+                    app.select_device(loc, false, false);
+                }
+                if matches!(cmd, Cmd::CopyDev(_)) {
+                    clipboard::copy(app, false);
+                } else {
+                    clipboard::paste(app);
+                }
+            }
+        }
         Cmd::ToggleDev(loc) => toggle_dev(app, loc),
         Cmd::ToggleDevFold(loc) => {
             if let Some(desc) = desc_at_mut(app, loc) {
@@ -176,15 +191,17 @@ fn action(app: &mut App, a: Action, p: i32) {
                 // strip-ops 2.11: Del in Map Mode removes the armed control's mappings only.
                 app.sess.maps.retain(|m| m.target != t);
                 app.dirty = true;
-            } else if let Some(loc) = app.devsel {
-                delete_dev(app, loc);
-            } else {
+            } else if let Some(b) = app.selection() {
+                delete_block(app, b, true);
+            } else if app.devsel.is_none() {
                 delete_selected(app);
             }
         }
+        Action::Copy => clipboard::copy(app, false),
+        Action::Paste => clipboard::paste(app),
         Action::Duplicate => match app.devsel {
             Some(loc) => duplicate_dev(app, loc),
-            None => duplicate_selected(app),
+            None => clipboard::duplicate_selected(app),
         },
         Action::Group => match app.devsel {
             Some(loc) if loc.chain.is_none() => group_into_rack(app, loc),
@@ -546,61 +563,6 @@ fn forget_strips(app: &mut App, gone: &[u32]) {
     app.core.retired.extend_from_slice(gone);
 }
 
-// ---- duplicate (strip-ops 2.3) ---------------------------------------------------------------
-
-fn sync_states(app: &mut App) {
-    for ch in &mut app.chans {
-        if live_aligned(ch) {
-            device::sync_states(&mut ch.s.plugins, &ch.live);
-        }
-    }
-}
-
-fn duplicate_selected(app: &mut App) {
-    sync_states(app);
-    let (sr, block) = rate(app);
-    let roots = selected_roots(app);
-    if roots.is_empty() {
-        return;
-    }
-    let mut failed = Vec::new();
-    let mut first = None;
-    for &r in roots.iter().rev() {
-        let e = block_end(&app.chans, r);
-        let ids = fresh_ids(app, e - r);
-        if ids.len() < e - r {
-            continue;
-        }
-        let old: Vec<u32> = app.chans[r..e].iter().map(|c| c.s.id).collect();
-        let copies: Vec<Channel> = app.chans[r..e]
-            .iter()
-            .zip(&ids)
-            .map(|(c, &id)| {
-                let mut s = c.s.clone();
-                s.id = id;
-                if let Some(&p) = old.iter().position(|&o| o == s.parent).and_then(|m| ids.get(m)) {
-                    s.parent = p;
-                }
-                let mut errs = Vec::new();
-                let live = device::load_chain_active(&s.plugins, s.active, sr, block, &mut errs);
-                super::app::record_failures(&s.plugins, &live, s.active, &mut app.missing_plugins, &mut failed);
-                let mut ch = Channel::new(s);
-                ch.live = live;
-                ch
-            })
-            .collect();
-        app.chans.splice(e..e, copies);
-        first = Some(e);
-    }
-    let Some(first) = first else { return };
-    app.sel = vec![first];
-    app.cur = first;
-    if !failed.is_empty() {
-        app.status = format!("Could not load: {}", failed.join(", "));
-    }
-    app.touch_structure();
-}
-
 // ---- move (strip-ops 2.4, 2.12) --------------------------------------------------------------
 
 fn move_strip(app: &mut App, delta: i32) {
@@ -914,6 +876,27 @@ fn toggle_dev(app: &mut App, loc: DevLoc) {
         dev.set_on(d.enabled);
     }
     app.touch();
+}
+
+fn delete_block(app: &mut App, b: Block, include_extras: bool) {
+    let mut indices: Vec<_> = (b.first.index()..b.end()).collect();
+    if include_extras {
+        indices.extend(
+            app.dev_ui
+                .selection
+                .extras
+                .iter()
+                .filter(|&&d| d.same_list(b.first) && dev_exists(app, d))
+                .map(|d| d.index()),
+        );
+        indices.sort_unstable();
+        indices.dedup();
+    }
+    app.devsel = None;
+    app.dev_ui.selection = Selection::default();
+    for i in indices.into_iter().rev() {
+        delete_dev(app, b.first.at(i));
+    }
 }
 
 fn delete_dev(app: &mut App, loc: DevLoc) {

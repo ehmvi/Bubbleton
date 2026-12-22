@@ -22,6 +22,13 @@ What changed in each version of Bubbleton. The format follows
   keep them awake. You can turn off parking in the Performance Monitor.
 - Load CLAP plugins on Linux and macOS, including modules with several effects or
   instruments. Open their editors, route MIDI and sidechains, and save settings in sessions.
+- Undo and Redo (Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z, and the new Edit menu entries) cover the last
+  100 changes to strips, devices, racks, routing and MIDI maps, and loading a preset. A fader
+  or device drag counts as one change. Plugins that stay in the mix keep running, and a
+  deleted plugin comes back with its settings.
+- Copy, Cut and Paste devices or tracks with Ctrl+C, Ctrl+X and Ctrl+V, from the Edit menu,
+  or from the device and track right-click menus. Pasted tracks keep their group members and
+  get send levels for every Return; pasted devices land after the selected ones.
 
 ### Changed
 

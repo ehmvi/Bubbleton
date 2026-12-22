@@ -57,6 +57,7 @@ struct Loader {
 /// State owned by this module (worker thread handles, timers, ...).
 #[derive(Default)]
 pub struct State {
+    pub(super) clipboard: super::ops::Clipboard,
     pub(super) history: super::history::History,
     /// Number of `tick` calls so far (the first load waits for the second one).
     ticks: u64,

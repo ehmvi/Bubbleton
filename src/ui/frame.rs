@@ -137,6 +137,9 @@ pub fn frame(app: &mut App, ui: &mut egui::Ui) {
     strip::map_overlay(app, ui);
     ops::run(app);
     super::leveler::windows(app, ui.ctx());
+    if let Some(label) = app.core.clipboard.label.take() {
+        ui.ctx().copy_text(label);
+    }
     app.flush_engine();
     app.finish_edits(ui.input(|i| i.pointer.any_down() || i.pointer.any_released()));
     super::style::draw_scanlines(ui.ctx());
@@ -227,6 +230,19 @@ fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
     if let Some((a, p)) = hit {
         app.queue(Cmd::Action(a, p));
     }
+    // egui turns Ctrl+C/X/V into these events, never into key presses. The pasted text is
+    // not read: the clipboard is internal, the system clipboard only carries its label. A
+    // copied image arrives as `PasteImage` and still means Paste.
+    ui.input(|i| {
+        for event in &i.events {
+            match event {
+                egui::Event::Copy => app.act(Action::Copy),
+                egui::Event::Cut => app.queue(Cmd::Cut),
+                egui::Event::Paste(_) | egui::Event::PasteImage(_) => app.act(Action::Paste),
+                _ => {}
+            }
+        }
+    });
 }
 
 fn status_bar(app: &mut App, ui: &mut egui::Ui) {
@@ -560,7 +576,38 @@ mod headless {
         assert!(app.map_mode);
     }
 
-    /// Whole frames: idle, a shortcut going through `ops::run`, both windows open, loading.
+    /// Copy sends the label to the system clipboard; Cut without a device does nothing; Paste
+    /// ignores the pasted text, and a focused text field keeps its paste.
+    #[test]
+    fn clipboard_events_send_a_label_and_ignore_paste_text() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        let name = app.chans[0].s.name.clone();
+        let mut out = ctx.run_ui(input(0.0, vec![egui::Event::Copy]), |ui| frame(&mut app, ui));
+        out.textures_delta.clear();
+        assert!(
+            out.platform_output
+                .commands
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == &name))
+        );
+        assert_eq!(app.status, format!("Copied {name}"));
+        let n = app.chans.len();
+        run(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Cut, egui::Event::Paste("other".into())],
+            1,
+            &mut frame,
+        );
+        assert_eq!(app.chans.len(), n + 1);
+        assert_eq!(app.chans[1].s.name, name);
+        run(&mut app, &ctx, vec![key(Key::R, C)], 2, &mut frame);
+        run(&mut app, &ctx, vec![egui::Event::Paste("field".into())], 1, &mut frame);
+        assert_eq!(app.chans.len(), n + 1);
+        assert!(app.rename.as_ref().unwrap().1.contains("field"));
+    }
+
     #[test]
     fn history_keys_use_the_first_match_and_respect_text_focus() {
         let ctx = egui::Context::default();
@@ -581,6 +628,7 @@ mod headless {
         assert!(app.rename.is_some());
     }
 
+    /// Whole frames: idle, a shortcut going through `ops::run`, both windows open, loading.
     #[test]
     fn whole_frame() {
         let ctx = egui::Context::default();

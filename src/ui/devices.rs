@@ -861,6 +861,8 @@ fn context_menu(app: &mut App, resp: &Response, loc: DevLoc, rack: bool) {
         let items = [
             ("Move Left", true, Cmd::MoveDev(loc, -1)),
             ("Move Right", true, Cmd::MoveDev(loc, 1)),
+            ("Copy                   Ctrl+C", true, Cmd::CopyDev(loc)),
+            ("Paste                  Ctrl+V", true, Cmd::PasteDev(loc)),
             ("Duplicate              Ctrl+D", true, Cmd::DuplicateDev(loc)),
             (
                 "Group into Rack        Ctrl+G",

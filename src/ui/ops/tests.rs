@@ -2035,3 +2035,171 @@ fn shift_keeps_anchor_and_command_toggles_only_in_one_list() {
     exec(&mut a, Cmd::Select(2));
     assert!(a.selection().is_none());
 }
+
+fn plugins(names: &[&str]) -> App {
+    let mut a = abc();
+    let ch = &mut a.chans[0];
+    ch.s.plugins = names
+        .iter()
+        .map(|name| PluginDesc::builtin(BUILTIN_UTILITY, name))
+        .collect();
+    ch.live = device::load_chain(&ch.s.plugins, 48000., 128, &mut Vec::new());
+    a
+}
+
+fn range(app: &mut App, from: DevLoc, to: DevLoc) {
+    exec(app, Cmd::SelectDev(from));
+    exec(app, Cmd::ExtendDev(to));
+}
+
+#[test]
+fn copy_cut_and_paste_device_blocks() {
+    let mut a = plugins(&["A", "B", "C", "D"]);
+    dev_of(&a, 1).imp.params()[0].set(-3.);
+    range(&mut a, top(0, 2), top(0, 1));
+    exec(&mut a, Cmd::ToggleSelection(top(0, 0)));
+    exec(&mut a, Cmd::CopyDev(top(0, 2)));
+    assert_eq!(a.status, "Copied 2 devices");
+    dev_of(&a, 1).imp.params()[0].set(-8.);
+    round_trip(&mut a, |a| {
+        act(a, Action::Paste);
+        assert_eq!(
+            a.selection(),
+            Some(Block {
+                first: top(0, 3),
+                count: 2
+            })
+        );
+        assert_eq!(a.devsel, Some(top(0, 4)));
+        assert_eq!(dev_of(a, 3).imp.params()[0].get(), -3.);
+        assert_ne!(a.chans[0].s.plugins[1].uid, a.chans[0].s.plugins[3].uid);
+        assert!(!Arc::ptr_eq(&dev_of(a, 1), &dev_of(a, 3)));
+    });
+    assert_eq!(dev_names(&a), ["A", "B", "C", "B", "C", "D"]);
+    range(&mut a, top(0, 3), top(0, 4));
+    exec(&mut a, Cmd::ToggleSelection(top(0, 0)));
+    round_trip(&mut a, |a| exec(a, Cmd::Cut));
+    assert_eq!(dev_names(&a), ["A", "B", "C", "D"]);
+    exec(&mut a, Cmd::Select(1));
+    exec(&mut a, Cmd::Cut);
+    act(&mut a, Action::Paste);
+    assert_eq!(a.chans[1].s.plugins.len(), 2);
+    exec(&mut a, Cmd::CopyDev(top(0, 3)));
+    assert_eq!(a.status, "Copied D");
+    exec(&mut a, Cmd::PasteDev(top(0, 0)));
+    assert_eq!(dev_names(&a), ["A", "D", "B", "C", "D"]);
+}
+
+#[test]
+fn rack_clipboard_never_nests_racks() {
+    let mut a = with_devices();
+    exec(&mut a, Cmd::GroupIntoRack(top(0, 0)));
+    exec(&mut a, Cmd::CopyDev(top(0, 0)));
+    let child = inside(0, 0, 0);
+    exec(&mut a, Cmd::PasteDev(child));
+    assert_eq!(a.devsel, Some(top(0, 1)));
+    assert_ne!(
+        desc_at(&a, child).unwrap().uid,
+        desc_at(&a, inside(1, 0, 0)).unwrap().uid
+    );
+    exec(&mut a, Cmd::CopyDev(child));
+    exec(&mut a, Cmd::PasteDev(inside(1, 0, 0)));
+    assert_eq!(a.devsel, Some(inside(1, 0, 1)));
+    assert_eq!(desc_at(&a, inside(1, 0, 1)).unwrap().name, "Utility");
+}
+
+#[test]
+fn paste_group_remaps_parents_pads_sends_and_leaves_maps_alone() {
+    let mut a = nested();
+    a.sess.maps.push(map_to(Target::Vol(3), 1));
+    a.sel = vec![0, 1, 2];
+    act(&mut a, Action::Copy);
+    assert_eq!(a.status, "Copied 4 tracks");
+    act(&mut a, Action::InsertReturn);
+    round_trip(&mut a, |a| act(a, Action::Paste));
+    assert_eq!(&names(&a)[5..9], ["G", "N", "x", "y"]);
+    assert_eq!(&ids(&a)[5..9], [9, 10, 11, 12]);
+    assert_eq!(&parents(&a)[5..9], [0, 9, 10, 9]);
+    assert_eq!(a.chans[7].s.sends, [DB_OFF, DB_OFF]);
+    assert_eq!(a.sess.maps.len(), 1);
+    assert_eq!(a.sel, [5]);
+    exec(&mut a, Cmd::Select(4));
+    act(&mut a, Action::Copy);
+    assert_eq!(a.status, "Copied T");
+    exec(&mut a, Cmd::Select(11));
+    act(&mut a, Action::Copy);
+    assert_eq!(a.status, "Return tracks and Main can't be copied");
+    exec(&mut a, Cmd::Select(2));
+    act(&mut a, Action::Paste);
+    assert_eq!((a.cur, a.chans[3].s.parent, a.chans[3].s.name.as_str()), (3, 2, "T"));
+}
+
+#[test]
+fn clipboard_never_retargets_a_recycled_sidechain_id() {
+    let mut a = with_devices();
+    a.chans[0].s.plugins[0].sidechain = Some(2);
+    a.chans[0].s.plugins[1].sidechain = Some(0);
+    act(&mut a, Action::Copy);
+    act(&mut a, Action::Paste);
+    assert_eq!(a.chans[1].s.plugins[0].sidechain, Some(2));
+    let mut replacement = a.chans[2].s.clone();
+    replacement.name = "Unrelated".into();
+    a.chans[2] = Channel::new(replacement);
+    act(&mut a, Action::Paste);
+    assert_eq!(a.chans[2].s.plugins[0].sidechain, None);
+    assert_eq!(a.chans[2].s.plugins[1].sidechain, Some(0));
+}
+
+#[test]
+fn delete_combines_range_and_toggles_once_in_descending_order() {
+    let mut a = plugins(&["A", "B", "C", "D", "E", "F"]);
+    range(&mut a, top(0, 1), top(0, 3));
+    for i in [2, 0, 5] {
+        exec(&mut a, Cmd::ToggleSelection(top(0, i)));
+    }
+    round_trip(&mut a, |a| act(a, Action::Delete));
+    assert_eq!(dev_names(&a), ["E"]);
+    assert_eq!(a.devsel, None);
+}
+
+#[test]
+fn repeated_strip_paste_gets_fresh_ids_devices_and_group_membership() {
+    let mut a = with_devices();
+    // An empty clipboard and stale locations do nothing.
+    act(&mut a, Action::Paste);
+    exec(&mut a, Cmd::CopyDev(top(0, 9)));
+    exec(&mut a, Cmd::PasteDev(top(7, 0)));
+    a.devsel = Some(top(0, 9));
+    act(&mut a, Action::Copy);
+    assert_eq!(a.chans.len(), 6);
+    a.devsel = None;
+    act(&mut a, Action::Copy);
+    assert_eq!(a.status, "Copied A");
+    act(&mut a, Action::Paste);
+    act(&mut a, Action::Paste);
+    assert_eq!(names(&a)[..5], ["A", "A", "A", "B", "C"]);
+    assert_eq!(ids(&a)[..3], [1, 7, 8]);
+    let uids: std::collections::HashSet<u64> = a.chans[..3]
+        .iter()
+        .flat_map(|ch| ch.s.plugins.iter().map(|p| p.uid))
+        .collect();
+    assert_eq!(uids.len(), 6);
+    let first = match &a.chans[1].live[0] {
+        Live::Dev(d) => d.clone(),
+        _ => panic!("pasted device not loaded"),
+    };
+    assert!(!Arc::ptr_eq(&first, &dev_of(&a, 0)));
+
+    // A group pasted after a member of another group lands inside that group, its own
+    // member follows the new group id.
+    let mut n = nested();
+    n.sel = vec![1];
+    n.cur = 1;
+    act(&mut n, Action::Copy);
+    assert_eq!(n.status, "Copied 2 tracks");
+    exec(&mut n, Cmd::Select(3));
+    round_trip(&mut n, |n| act(n, Action::Paste));
+    assert_eq!(names(&n)[..6], ["G", "N", "x", "y", "N", "x"]);
+    assert_eq!(parents(&n)[4..6], [1, 8]);
+    assert_eq!((n.cur, n.sel.as_slice()), (4, &[4][..]));
+}
