@@ -287,6 +287,7 @@ mod tests {
                 "Audio Effect Rack   (parallel chains)",
                 "GuitarRoomMic   (saved rack)",
                 "Microphone   (saved rack)",
+                "RL-2A   (built-in)",
                 "Limiter   (built-in)",
                 "Utility   (built-in)",
                 "Adaptive Gate   (built-in)",
@@ -299,7 +300,8 @@ mod tests {
                 "ZaMaximX2   VST2",
             ]
         );
-        assert!(all[..10].iter().all(|r| r.orange) && all[10..].iter().all(|r| !r.orange));
+        let orange = 3 + crate::model::BUILTINS.len();
+        assert!(all[..orange].iter().all(|r| r.orange) && all[orange..].iter().all(|r| !r.orange));
         // A chain target offers no rack.
         let chain = rows(true, &c, &racks, "");
         assert_eq!(chain, all[3..]);
@@ -351,8 +353,12 @@ mod tests {
     fn descriptions() {
         let c = cat();
         assert_eq!(desc(Item::Rack, &c), Some(PluginDesc::rack()));
+        let capture = crate::model::BUILTINS
+            .iter()
+            .position(|b| b.0 == BUILTIN_IRCAPTURE)
+            .unwrap();
         assert_eq!(
-            desc(Item::Builtin(5), &c),
+            desc(Item::Builtin(capture), &c),
             Some(PluginDesc::builtin(BUILTIN_IRCAPTURE, "IR Capture"))
         );
         let d = desc(Item::Plugin(0), &c).unwrap();

@@ -131,6 +131,7 @@ pub fn frame(app: &mut App, ui: &mut egui::Ui) {
     dialogs::show(app, ui);
     strip::map_overlay(app, ui);
     ops::run(app);
+    super::leveler::windows(app, ui.ctx());
     app.flush_engine();
     super::style::draw_scanlines(ui.ctx());
 }

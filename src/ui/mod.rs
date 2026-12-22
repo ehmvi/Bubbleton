@@ -19,9 +19,11 @@ use std::time::Instant;
 
 pub mod app;
 pub mod browser;
+mod device_windows;
 pub mod devices;
 pub mod dialogs;
 pub mod frame;
+mod leveler;
 pub mod mixer;
 pub mod ops;
 pub mod panels;

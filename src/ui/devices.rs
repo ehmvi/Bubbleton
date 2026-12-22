@@ -28,6 +28,8 @@ pub const W_GATE: f32 = 230.0;
 pub const W_VOICE: f32 = 330.0;
 /// Width of the Strobe Tuner panel.
 pub const W_TUNER: f32 = 330.0;
+/// A 420 × 84 dashboard with four points of tile padding on each side.
+pub const W_LEVELER: f32 = 428.0;
 /// Width of the "+ Add to <chain>" zone.
 pub const W_ADD: f32 = 110.0;
 /// Minimum width of the drop zone.
@@ -335,6 +337,7 @@ impl DevView {
         match &self.body {
             Body::Rack => W_RACK,
             Body::Plugin(_) => W_DEV,
+            Body::Builtin(dev) if dev.kind == DevKind::Leveler => W_LEVELER,
             Body::Builtin(dev) if dev.kind == DevKind::Gate => W_GATE,
             Body::Builtin(dev) if dev.kind == DevKind::Voice => W_VOICE,
             Body::Builtin(dev) if dev.kind == DevKind::Tuner => W_TUNER,
@@ -812,6 +815,9 @@ fn device_body(app: &mut App, ui: &mut egui::Ui, id: Id, f: Rect, loc: DevLoc, v
             }
         }
         Body::Builtin(dev) => {
+            if dev.kind == DevKind::Leveler && body.on_hover_text("Click for a bigger window").clicked() {
+                app.panel_ui.levelers.open(ui.ctx(), dev);
+            }
             let mut bui = ui.new_child(UiBuilder::new().id_salt(id.with("panel")).max_rect(f));
             // In the shorter, scrolling row the last gate meter reaches the tile's bottom edge.
             let mut clip = f;
@@ -1300,6 +1306,29 @@ mod tests {
         // The block (its longer second line) is centred in the zone 22..1100.
         let mid = pos.x + g.rows[0].pos.x + g.size().x / 2.0;
         assert!((mid - 561.0).abs() <= 1.0, "block centre {mid}");
+    }
+
+    #[test]
+    fn leveler_controls_leave_display_clicks_for_the_editor() {
+        let mut app = test_app();
+        let ch = &mut app.chans[app.cur];
+        let desc = PluginDesc::builtin(crate::model::BUILTIN_2A, "RL-2A");
+        let dev = crate::device::load(&desc, 48000.0, 128).unwrap();
+        ch.s.plugins = vec![desc];
+        ch.live = vec![Live::Dev(dev.clone())];
+        let ctx = egui::Context::default();
+        ctx.run_ui(input(0.0, vec![]), |ui| show(&mut app, ui))
+            .textures_delta
+            .clear();
+        let origin = pos2(26.0, 667.0);
+        assert!(click(&mut app, &ctx, 0.2, origin + vec2(306.0, 50.0)).is_empty());
+        assert_eq!(dev.imp.params()[4].get(), 1.0);
+        assert!(app.dirty);
+        assert!(click(&mut app, &ctx, 0.4, origin + vec2(46.0, 45.0)).is_empty());
+        assert!(app.panel_ui.levelers.is_empty());
+        let clicks = click(&mut app, &ctx, 2.0, origin + vec2(208.0, 20.0));
+        assert!(matches!(clicks.as_slice(), [Cmd::SelectDev(_)]));
+        assert!(!app.panel_ui.levelers.is_empty());
     }
 
     #[test]

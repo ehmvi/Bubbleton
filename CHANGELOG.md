@@ -8,6 +8,9 @@ What changed in each version of Bubbleton. The format follows
 
 ### Added
 
+- **RL-2A** is a built-in tube-style leveling compressor with Comp and Limit modes,
+  HF emphasis and a dry/wet mix. Click the gain reduction or output meter
+  to open a larger, resizable window.
 - Voice Cleaner reduces steady hum and background noise on microphone tracks. It can follow
   the room automatically or learn its sound from three seconds of quiet.
 
