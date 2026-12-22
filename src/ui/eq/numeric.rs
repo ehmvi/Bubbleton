@@ -161,21 +161,47 @@ impl Field {
             },
         }
     }
+
+    /// The label without its name or a trailing " dB": what the text box opens with.
+    fn bare(self, v: f64, small: bool) -> String {
+        let label = self.label(v, small);
+        let name = match self {
+            Frequency | Gain => "",
+            Q if small => "Q:",
+            Q => "Q",
+            Threshold => "Thresh",
+            Range => "Range",
+            Attack => "Attack",
+            Release => "Release",
+            Density => "Density",
+            Scale => "Gain Scale",
+            Output => "Output",
+            Pan => "Pan",
+        };
+        let value = label.strip_prefix(name).unwrap_or(&label).trim_start();
+        value.strip_suffix(" dB").unwrap_or(value).to_string()
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Entry {
-    edit: Option<(Id, String)>,
+    /// Field id, text being typed, and the text it opened with.
+    edit: Option<(Id, String, String)>,
     pub(super) in_box: bool,
 }
 
 impl Entry {
+    /// Bar fields use the salt "eqp", band box fields "eqh".
+    pub(super) fn id(ui: &Ui, salt: &str, field: Field) -> Id {
+        ui.scope_id().with((salt, field))
+    }
+
     pub(super) fn open(&mut self, ui: &Ui, id: Id, small: bool, text: String) {
         let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
         state.cursor.set_char_range(Some(CCursorRange::select_all_str(&text)));
         state.store(ui.ctx(), id);
         ui.memory_mut(|m| m.request_focus(id));
-        self.edit = Some((id, text));
+        self.edit = Some((id, text.clone(), text));
         self.in_box = small;
     }
 
@@ -185,11 +211,11 @@ impl Entry {
 
     pub(super) fn field(&mut self, ui: &mut Ui, r: Rect, salt: &str, field: Field, v: f64) -> Option<f64> {
         let small = salt == "eqh";
-        let id = ui.scope_id().with((salt, field));
+        let id = Self::id(ui, salt, field);
         let t = theme();
         let p = ui.painter_at(r);
         p.rect_filled(r, 1., col(t.field));
-        if let Some((_, buf)) = self.edit.as_mut().filter(|(key, _)| *key == id) {
+        if let Some((_, buf, opened)) = self.edit.as_mut().filter(|(key, ..)| *key == id) {
             let (enter, escape, double) = ui.input(|i| {
                 (
                     i.key_pressed(Key::Enter),
@@ -212,7 +238,7 @@ impl Entry {
             if enter || escape || double || !resp.has_focus() {
                 let value = if double {
                     Some(field.reset())
-                } else if escape {
+                } else if escape || buf == opened {
                     None
                 } else {
                     field.typed(buf)
@@ -242,7 +268,7 @@ impl Entry {
             return Some(field.reset());
         }
         if response.clicked() {
-            self.open(ui, id, small, field.displayed(v).to_string());
+            self.open(ui, id, small, field.bare(v, small));
         }
         response
             .dragged()
@@ -324,6 +350,26 @@ mod tests {
             assert_eq!(field.label(v, false), text);
         }
         assert_eq!(Q.label(1., true), "Q: 1.000");
+        for (field, v, small, text) in [
+            (Frequency, 4960., false, "4.96 kHz"),
+            (Gain, 1.832, true, "+1.83"),
+            (Q, 1., false, "1.00"),
+            (Q, 1., true, "1.000"),
+            (Threshold, -30., false, "-30.0"),
+            (Range, -6., false, "-6.0"),
+            (Attack, 50., false, "7.1 ms"),
+            (Release, 50., false, "100 ms"),
+            (Density, 50., false, "50%"),
+            (Scale, 100., false, "100%"),
+            (Output, 0., false, "+0.0"),
+            (Pan, -0.5, false, "25L"),
+            (Pan, 0., false, "C"),
+        ] {
+            assert_eq!(field.bare(v, small), text);
+            // What the box opens with commits back to the value it shows.
+            let back = field.typed(text).unwrap();
+            assert_eq!(field.label(back, small), field.label(v, small));
+        }
     }
     #[test]
     fn logarithmic_linear_and_fine_drag() {
