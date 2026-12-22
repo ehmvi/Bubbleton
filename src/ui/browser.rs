@@ -116,6 +116,7 @@ fn desc(item: Item, plugins: &[Entry]) -> Option<PluginDesc> {
 /// A new device description for a catalogue entry: on, with no stored state.
 fn entry_desc(e: &Entry) -> PluginDesc {
     PluginDesc {
+        uid: 0,
         path: e.path.clone(),
         cid: e.cid.clone(),
         name: e.name.clone(),
@@ -372,6 +373,7 @@ mod tests {
         assert_eq!(
             d,
             PluginDesc {
+                uid: 0,
                 path: "/p/ZamComp.vst3".into(),
                 cid: "AB".into(),
                 name: "ZamComp".into(),

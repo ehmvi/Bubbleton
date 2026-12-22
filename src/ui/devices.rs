@@ -1222,6 +1222,7 @@ mod tests {
             PluginDesc::builtin(crate::model::BUILTIN_UTILITY, "Utility"),
             PluginDesc::builtin(crate::model::BUILTIN_LIMITER, "Limiter"),
             PluginDesc {
+                uid: 0,
                 path: "/nonexistent/Missing.so".into(),
                 cid: String::new(),
                 name: "Missing".into(),

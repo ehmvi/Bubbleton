@@ -160,6 +160,9 @@ pub enum Out {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct PluginDesc {
+    /// Runtime identity across moves and history restores. Copies receive a new identity.
+    #[serde(skip)]
+    pub uid: u64,
     /// `builtin:*`, a `.vst3` bundle path, a CLAP or VST2 plugin path, or "" for a rack.
     pub path: String,
     /// VST3 class id as 32 upper-case hex digits or CLAP descriptor id, otherwise "".
@@ -431,6 +434,7 @@ impl PluginDesc {
 
     pub fn builtin(path: &str, name: &str) -> PluginDesc {
         PluginDesc {
+            uid: 0,
             path: path.to_string(),
             cid: String::new(),
             name: name.to_string(),
@@ -445,6 +449,7 @@ impl PluginDesc {
     /// A new rack with one empty chain called "Chain 1".
     pub fn rack() -> PluginDesc {
         PluginDesc {
+            uid: 0,
             path: String::new(),
             cid: String::new(),
             name: RACK_NAME.to_string(),

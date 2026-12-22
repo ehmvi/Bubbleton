@@ -23,6 +23,7 @@ mod device_windows;
 pub mod devices;
 pub mod dialogs;
 pub mod frame;
+mod history;
 mod leveler;
 pub mod mixer;
 pub mod ops;

@@ -26,6 +26,7 @@ pub fn run(app: &mut App) {
 /// `Cmd::DragDrop(i, x)` takes `x` as the target strip index `t` of strip-ops 2.12 (rounded
 /// down), already computed from the pointer by [`mixer_slot`].
 pub fn exec(app: &mut App, cmd: Cmd) {
+    app.begin_edits();
     let ids_before = strip_ids(app);
     match cmd {
         Cmd::Action(a, p) => action(app, a, p),

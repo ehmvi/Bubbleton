@@ -92,7 +92,8 @@ pub fn status_text(map_mode: bool, midi_open: bool, status: &str) -> String {
 /// Draws one frame into the root `ui` of the window. Called by the eframe wrapper in `shell`.
 pub fn frame(app: &mut App, ui: &mut egui::Ui) {
     app.map_ctrls.clear();
-    app.tick();
+    app.begin_edits();
+    app.tick_before_ui();
 
     let k = decay_factor(ui.input(|i| i.unstable_dt));
     for ch in &mut app.chans {
@@ -134,6 +135,7 @@ pub fn frame(app: &mut App, ui: &mut egui::Ui) {
     ops::run(app);
     super::leveler::windows(app, ui.ctx());
     app.flush_engine();
+    app.finish_edits(ui.input(|i| i.pointer.any_down() || i.pointer.any_released()));
     super::style::draw_scanlines(ui.ctx());
 }
 

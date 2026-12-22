@@ -319,7 +319,7 @@ pub fn sync_states(descs: &mut [PluginDesc], live: &[Live]) {
 
 /// Every live device of a chain with the description it belongs to, devices inside racks
 /// included, in the order [`sync_states`] visits them.
-fn pairs<'a>(descs: &'a mut [PluginDesc], live: &'a [Live]) -> Vec<(&'a mut PluginDesc, &'a DeviceRef)> {
+pub(crate) fn pairs<'a>(descs: &'a mut [PluginDesc], live: &'a [Live]) -> Vec<(&'a mut PluginDesc, &'a DeviceRef)> {
     let mut v = Vec::new();
     for (d, l) in descs.iter_mut().zip(live) {
         match l {
