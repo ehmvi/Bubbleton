@@ -195,7 +195,7 @@ pub(crate) fn learn(mut mono: Vec<f32>, sr: f64) -> Profile {
     for (i, &f) in freqs.iter().enumerate() {
         let mut detector = Detector::new(&Design::band(i, freqs.len(), sr), f, STEP as f64 / sr);
         powers.clear();
-        for (block, samples) in mono.chunks_exact(STEP).enumerate() {
+        for (block, samples) in mono.as_chunks::<STEP>().0.iter().enumerate() {
             for &x in samples {
                 detector.sample(f64::from(x));
             }
@@ -402,7 +402,7 @@ impl Correction {
         for (e, b) in error.iter_mut().zip(bands.iter()) {
             *e = b.gain_db;
         }
-        for (table, b) in self.responses.chunks_exact(GAINS).zip(bands.iter()) {
+        for (table, b) in self.responses.as_chunks::<GAINS>().0.iter().zip(bands.iter()) {
             let u = (b.command_db + 60.).clamp(0., 83.999);
             let k = u as usize;
             let fraction = u - k as f64;
