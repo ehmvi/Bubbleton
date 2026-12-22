@@ -205,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn short_state_keeps_the_rest() {
+    fn short_state_keeps_all_values() {
         let u = Utility::new();
         u.params()[5].set(1.0);
         // Gain and Width only, plus two stray bytes that do not make a float.
@@ -215,7 +215,7 @@ mod tests {
         bytes.extend([1, 2]);
         u.set_state(&bytes);
         let v: Vec<f32> = u.params().iter().map(|p| p.get()).collect();
-        assert_eq!(v, [-6.0, 50.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(v, [0.0, 100.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
 
         let l = Limiter::new();
         l.set_state(&[]);

@@ -129,14 +129,12 @@ fn legacy_and_current_session_fields_round_trip() {
     let file = d.join("session.json");
     persist::save_session_to(&file, &old).unwrap();
     assert!(
-        read(&file).ends_with(
-            r#""seen_version":"0.1.0","expanded":false,"theme":"","eq_analyzer":{"range":90.0,"res":2,"speed":2,"tilt":4.5},"park":true,"favs":[],"hidden_racks":[]}"#
-        )
+        read(&file)
+            .contains(r#""seen_version":"0.1.0","count_me":true,"setup_asked":false,"expanded":false,"theme":"""#)
     );
 
-    legacy["seen_version"] = "0.2.0".into();
+    legacy["seen_version"] = "0.3.10".into();
     legacy["expanded"] = true.into();
-    legacy["park"] = false.into();
     legacy["theme"] = "Warm Dark".into();
     legacy["strips"][0]["plugins"] = serde_json::json!([
         {"path":"builtin:gate","cid":"","name":"Adaptive Gate","enabled":true,"state":"01","sidechain":0},
@@ -146,7 +144,6 @@ fn legacy_and_current_session_fields_round_trip() {
     std::fs::write(&file, legacy.to_string()).unwrap();
     let (session, existed) = persist::load_session_from(&file);
     assert!(existed && session.expanded);
-    assert!(!session.park);
     assert_eq!(session.theme, "Warm Dark");
     let plugins = &session.strips[0].plugins;
     assert_eq!(plugins[0].sidechain, Some(0));
@@ -156,13 +153,50 @@ fn legacy_and_current_session_fields_round_trip() {
     assert!(!plugins[2].folded);
     persist::save_session_to(&file, &session).unwrap();
     let text = read(&file);
+    assert!(session.count_me && !session.setup_asked && session.park);
+    assert_eq!((session.nag_at, session.strips[0].win), (0, 0));
+    assert!(!text.contains(r#""win":"#));
     assert!(text.ends_with(
-        r#""seen_version":"0.2.0","expanded":true,"theme":"Warm Dark","eq_analyzer":{"range":90.0,"res":2,"speed":2,"tilt":4.5},"park":false,"favs":[],"hidden_racks":[]}"#
+        r#""expanded":true,"theme":"Warm Dark","eq_analyzer":{"range":90.0,"res":2,"speed":2,"tilt":4.5},"park":true,"favs":[],"hidden_racks":[],"nag_at":0}"#
     ));
     assert!(text.contains(r#""state":"02","sidechain":3,"folded":true"#));
     assert!(text.contains(r#""name":"Strobe Tuner","enabled":false,"state":""}"#));
     assert_eq!(persist::load_session_from(&file), (session, true));
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn session_053_round_trip() {
+    // Check the wire format independently of platform-specific plugin path migration.
+    let json = r#"{"strips":[{"id":1,"kind":"Track","name":"1 Audio","color":1,"input":{"Stereo":0},"out":"Master","vol":0.0,"pan":0.0,"sends":[-70.0,-70.0],"active":true,"solo":false,"pre":false,"plugins":[{"path":"builtin:tuner","cid":"","name":"Strobe Tuner","enabled":true,"state":"0000dc43"}],"parent":0,"folded":false},
+{"id":2,"kind":"Track","name":"Discord","color":8,"input":{"Stereo":0},"out":"Master","in_dev":"Windows","win":9182736451029384756,"vol":0.0,"pan":0.0,"sends":[-70.0,-70.0],"active":true,"solo":false,"pre":false,"plugins":[],"parent":0,"folded":false},
+{"id":3,"kind":"Return","name":"Return","color":7,"input":"None","out":"Master","vol":0.0,"pan":0.0,"sends":[],"active":true,"solo":false,"pre":false,"plugins":[],"parent":0,"folded":false},
+{"id":4,"kind":"Return","name":"Return","color":10,"input":"None","out":"Master","vol":0.0,"pan":0.0,"sends":[],"active":true,"solo":false,"pre":false,"plugins":[],"parent":0,"folded":false},
+{"id":5,"kind":"Master","name":"Main","color":3,"input":"None","out":{"Ext":{"Stereo":0}},"vol":0.0,"pan":0.0,"sends":[],"active":true,"solo":false,"pre":false,"plugins":[],"parent":0,"folded":false}],
+"audio":{"asio":true,"asio_driver":"Focusrite USB ASIO","wasapi_in":"","wasapi_out":"","sr":48000,"block":128},"plugin_dirs":["C:\\Program Files\\Common Files\\VST3","C:\\Program Files\\VSTPlugins","C:\\Program Files\\Steinberg\\VSTPlugins","C:\\Program Files\\Common Files\\VST2","C:\\Program Files\\Common Files\\CLAP"],
+"plugins":[{"name":"Surge XT","path":"C:\\Program Files\\Common Files\\CLAP\\Surge XT.clap","cid":"org.surge-synth-team.surge-xt","vst3":false}],
+"autostart_set":false,"midi_in":[],"maps":[{"msg":[176,7],"target":{"Vol":1},"min":0.0,"max":1.0}],
+"preset":"","seen_version":"0.5.3","count_me":false,"setup_asked":true,"expanded":false,"theme":"Default",
+"eq_analyzer":{"range":60.0,"res":1,"speed":3,"tilt":2.5},"park":false,"favs":["builtin:eq|"],"hidden_racks":["Old"],"nag_at":123456789}"#;
+    let s: Session = serde_json::from_str(json).unwrap();
+    let encoded = serde_json::to_string(&s).unwrap();
+    assert!(encoded.contains(r#""in_dev":"Windows","win":9182736451029384756,"vol":0.0"#));
+    assert!(encoded.ends_with(r#""nag_at":123456789}"#));
+    let expected: serde_json::Value = serde_json::from_str(json).unwrap();
+    let actual = serde_json::to_value(&s).unwrap();
+    for (key, value) in expected.as_object().unwrap() {
+        // The browser owns its two optional lists.
+        if matches!(key.as_str(), "favs" | "hidden_racks") && actual.get(key).is_none() {
+            continue;
+        }
+        assert_eq!(&actual[key], value, "{key}");
+    }
+    let (loaded, _, dir) = load_value("session-053", &expected);
+    assert_eq!(loaded.strips, s.strips);
+    assert_eq!(loaded.eq_analyzer, s.eq_analyzer);
+    assert!(!loaded.count_me && loaded.setup_asked && !loaded.park);
+    assert_eq!(loaded.nag_at, s.nag_at);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn saved_racks() {
@@ -209,7 +243,8 @@ fn imported_themes(d: &Path) {
         ..Theme::CLASSIC_DARK
     };
     assert_eq!(persist::import_theme_file(&src).unwrap(), ("Studio.2".into(), theme));
-    let dest = dir.join("Studio.2.json");
+    // Copied as it is, under its own file name.
+    let dest = dir.join("Studio.2.JSON");
     assert_eq!(read(&dest), contents);
     assert_eq!(persist::load_theme_file(&dest), Some(theme));
     assert_eq!(persist::import_theme_file(&dest).unwrap().1, theme);
@@ -222,17 +257,43 @@ fn imported_themes(d: &Path) {
     std::fs::write(&old, r#"{"panel":[1,2,3]}"#).unwrap();
     assert_eq!(persist::load_theme_file(&old), Some(Theme { scanlines: 0, ..theme }));
     std::fs::write(dir.join(".json"), "{}").unwrap();
-    std::fs::write(dir.join("skip.JSON"), "{}").unwrap();
+    let upper = dir.join("skip.JSON");
+    std::fs::write(&upper, "{}").unwrap();
+    let live = dir.join("Live.ask");
+    std::fs::write(&live, "").unwrap();
+    std::fs::write(dir.join("other.txt"), "{}").unwrap();
     std::fs::create_dir(dir.join("folder.json")).unwrap();
     assert_eq!(
         persist::list_themes(),
-        vec![("Legacy".into(), old), ("Studio.2".into(), dest.clone())]
+        vec![
+            ("Legacy".into(), old),
+            ("Live".into(), live.clone()),
+            ("Studio.2".into(), dest.clone()),
+            ("skip".into(), upper)
+        ]
     );
     std::fs::write(&src, r#"{"scanlines":256}"#).unwrap();
     assert_eq!(persist::import_theme_file(&src).unwrap_err(), "Not a valid theme file");
     assert_eq!(read(&dest), contents);
     std::fs::remove_file(&src).unwrap();
     assert_eq!(persist::import_theme_file(&src).unwrap_err(), "Not a valid theme file");
+    assert_eq!(persist::import_theme_file(&live).unwrap_err(), persist::ASK_INVALID);
+    assert_eq!(persist::read_theme_file(&live), Err(persist::ASK_INVALID));
+    std::fs::write(&live, b"<SurfaceBackground Value=\"#20\xff\"/>").unwrap();
+    assert_eq!(persist::read_theme_file(&live), Err(persist::ASK_INVALID));
+
+    // A Live theme is converted, and the file is copied as it is.
+    let night = src.with_file_name("Night.ask");
+    let ask = "<Ableton><Theme>\n<SurfaceBackground Value=\"#303030\" />\n\
+               <ControlForeground Value=\"#c0c0c0\" />\n</Theme></Ableton>\n";
+    std::fs::write(&night, ask).unwrap();
+    let (name, converted) = persist::import_theme_file(&night).unwrap();
+    assert_eq!(name, "Night");
+    assert_eq!(converted.strip_bg, [48, 48, 48]);
+    assert_eq!(converted.text, [192, 192, 192]);
+    assert_eq!(converted.scanlines, 0);
+    assert_eq!(read(&dir.join("Night.ask")), ask);
+    assert_eq!(persist::read_theme_file(&dir.join("Night.ask")), Ok(converted));
 }
 
 /// Everything that depends on environment variables, in one function under a lock.

@@ -155,9 +155,14 @@ impl Yin {
     }
 }
 
-/// Nearest MIDI note and signed deviation in cents, referenced to A4 = 440 Hz.
-pub fn hz_to_note_cents(f: f32) -> (i32, f32) {
-    let m = 12.0 * (f / 440.0).log2() + 69.0;
+/// Range and default of the A4 reference control, in Hz.
+pub const A4_MIN: f32 = 380.0;
+pub const A4_MAX: f32 = 480.0;
+pub const A4_DEFAULT: f32 = 440.0;
+
+/// Nearest MIDI note and signed deviation in cents, referenced to `a4` Hz.
+pub fn hz_to_note_cents(f: f32, a4: f32) -> (i32, f32) {
+    let m = 12.0 * (f / a4).log2() + 69.0;
     let note = m.round() as i32;
     (note, (m - note as f32) * 100.0)
 }
@@ -213,6 +218,8 @@ pub struct TunerTracker {
     last_analyzed: u64,
     buf: Vec<f32>,
     yin: Yin,
+    /// Reference of the current frame, in Hz.
+    a4: f32,
 }
 
 impl Default for TunerTracker {
@@ -239,12 +246,15 @@ impl TunerTracker {
             last_analyzed: 0,
             buf: Vec::new(),
             yin: Yin::default(),
+            a4: A4_DEFAULT,
         }
     }
 
     /// Analyse at most one window per repaint, after at least 20 ms of new audio.
-    /// Hold and motion use wall time even when capture has stopped.
-    pub fn update(&mut self, ring: &MonoRing, sr: f64, now: Instant) -> Snapshot {
+    /// Hold and motion use wall time even when capture has stopped. Note, cents and Hz are
+    /// relative to `a4`, so the strobe speed follows the reference as well.
+    pub fn update(&mut self, ring: &MonoRing, sr: f64, a4: f32, now: Instant) -> Snapshot {
+        self.a4 = a4;
         // Expire before matching a fresh pitch, including on frames without analysis.
         if self.has_note && now.saturating_duration_since(self.last_update).as_millis() > HOLD_MS {
             self.has_note = false;
@@ -267,7 +277,7 @@ impl TunerTracker {
             self.buf.resize(n, 0.0);
             ring.copy_ending_at(total, &mut self.buf);
             if let Some(f) = self.yin.detect(&mut self.buf, sr) {
-                let (note, cents) = hz_to_note_cents(f);
+                let (note, cents) = hz_to_note_cents(f, self.a4);
                 self.track(note, cents, now);
             }
         }
@@ -320,7 +330,7 @@ impl TunerTracker {
         sorted[..len].sort_unstable_by(f32::total_cmp);
         let diff = sorted[len / 2] - self.shown_cents;
         self.shown_cents += diff * if diff.abs() > 6.0 { 0.56 } else { 0.29 };
-        self.shown_hz = 440.0 * 2f32.powf((note as f32 - 69.0 + self.shown_cents / 100.0) / 12.0);
+        self.shown_hz = self.a4 * 2f32.powf((note as f32 - 69.0 + self.shown_cents / 100.0) / 12.0);
         self.last_update = now;
     }
 }
@@ -409,11 +419,11 @@ mod tests {
         for (start, end) in [(0, 4095), (4095, 4096), (4096, 5055)] {
             let block = &wave[start..end];
             ring.push_stereo(block, block);
-            assert!(!tracker.update(&ring, SR.into(), now).has_note);
+            assert!(!tracker.update(&ring, SR.into(), A4_DEFAULT, now).has_note);
             assert_eq!(tracker.cand_count, u32::from(end >= 4096));
         }
         ring.push_stereo(&wave[5055..], &wave[5055..]);
-        let reading = tracker.update(&ring, SR.into(), now);
+        let reading = tracker.update(&ring, SR.into(), A4_DEFAULT, now);
         assert!(reading.has_note && reading.in_tune);
         assert_eq!(reading.note, 69);
         assert!((reading.hz - 440.0).abs() < 0.01);
@@ -431,7 +441,7 @@ mod tests {
         assert_eq!(tracker.cur_note, 69);
         let ring = MonoRing::new();
         ring.push_stereo(&[0.0; 4096], &[0.0; 4096]);
-        tracker.update(&ring, SR.into(), now);
+        tracker.update(&ring, SR.into(), A4_DEFAULT, now);
         tracker.track(70, -3.0, now);
         assert_eq!(tracker.cur_note, 70);
         assert_eq!(tracker.shown_cents, -3.0);
@@ -467,9 +477,9 @@ mod tests {
         tracker.track(69, 8.0, now);
         tracker.track(69, 8.0, now);
         tracker.track(70, 0.0, now + Duration::from_millis(250));
-        let held = tracker.update(&ring, SR.into(), now + Duration::from_millis(290));
+        let held = tracker.update(&ring, SR.into(), A4_DEFAULT, now + Duration::from_millis(290));
         assert!(held.has_note && held.phase > 0.0);
-        let expired = tracker.update(&ring, SR.into(), now + Duration::from_millis(291));
+        let expired = tracker.update(&ring, SR.into(), A4_DEFAULT, now + Duration::from_millis(291));
         assert!(!expired.has_note && !expired.in_tune);
         assert_eq!(expired.phase, 0.0);
         assert_eq!((tracker.cand_note, tracker.cand_count), (-1, 0));
@@ -482,7 +492,7 @@ mod tests {
         ring.push_stereo(&wave, &wave);
         assert!(
             !tracker
-                .update(&ring, SR.into(), start + Duration::from_millis(291))
+                .update(&ring, SR.into(), A4_DEFAULT, start + Duration::from_millis(291))
                 .has_note
         );
         assert_eq!((tracker.cand_note, tracker.cand_count), (69, 1));
@@ -499,7 +509,7 @@ mod tests {
             tracker.shown_cents = cents;
             tracker.phase = 0.0;
             tracker.last_frame = now;
-            tracker.update(&ring, SR.into(), now + Duration::from_millis(100))
+            tracker.update(&ring, SR.into(), A4_DEFAULT, now + Duration::from_millis(100))
         };
         for cents in [-0.45, 0.0, 0.45] {
             let reading = advance(cents);
@@ -514,7 +524,7 @@ mod tests {
 
     #[test]
     fn readouts_use_sharps_and_hide_negative_zero() {
-        assert_eq!(hz_to_note_cents(440.0), (69, 0.0));
+        assert_eq!(hz_to_note_cents(440.0, 440.0), (69, 0.0));
         assert_eq!(note_name(60), "C4");
         assert_eq!(note_name(39), "D#2");
         assert_eq!(note_name(-1), "B-2");
@@ -522,5 +532,43 @@ mod tests {
         assert_eq!(format_cents(3.24), "+3.2 c");
         assert_eq!(format_cents(-10.4), "-10.4 c");
         assert_eq!(format_hz(77.31), "77.3 Hz");
+    }
+
+    #[test]
+    fn readings_follow_the_a4_reference() {
+        assert_eq!(hz_to_note_cents(432.0, 432.0), (69, 0.0));
+        let (note, c) = hz_to_note_cents(432.0, 440.0);
+        assert!(note == 69 && (c + 31.767).abs() < 0.01, "{c}");
+        let (note, c) = hz_to_note_cents(440.0, 445.0);
+        assert!(note == 69 && (c + 19.562).abs() < 0.01, "{c}");
+        // E2 against A4 = 432 Hz is 432 * 2^(-29/12) = 80.91 Hz.
+        let (note, c) = hz_to_note_cents(80.91, 432.0);
+        assert!(note == 40 && c.abs() < 0.05, "{c}");
+
+        for (hz, a4) in [
+            (432.0, 432.0),
+            (440.0, 440.0),
+            (445.0, 445.0),
+            (440.0, 432.0),
+            (445.0, 440.0),
+        ] {
+            let ring = MonoRing::new();
+            let mut tracker = TunerTracker::new();
+            let now = Instant::now();
+            let wave = sine(hz, 4096 + 960);
+            ring.push_stereo(&wave[..4096], &wave[..4096]);
+            tracker.update(&ring, SR.into(), a4, now);
+            ring.push_stereo(&wave[4096..], &wave[4096..]);
+            let reading = tracker.update(&ring, SR.into(), a4, now);
+            assert!(reading.has_note && reading.note == 69, "{hz} at {a4}");
+            let expected = 1200.0 * (hz / a4).log2();
+            assert!(
+                (reading.cents - expected).abs() < 0.5,
+                "{hz} at {a4}: {}",
+                reading.cents
+            );
+            assert!((reading.hz - hz).abs() < 0.2, "{hz} at {a4}: {}", reading.hz);
+            assert_eq!(reading.in_tune, hz == a4);
+        }
     }
 }

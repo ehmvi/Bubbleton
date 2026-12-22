@@ -4,6 +4,8 @@ use crate::paths;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+mod ask;
+
 /// Reads `session.json`. Returns `(session, existed)`: a missing or unreadable file gives the
 /// default session, and `existed` says whether the file was there (used for "What's new").
 /// The strips are passed through `model::repair` and the maps through `model::clamp_maps`.
@@ -37,6 +39,14 @@ pub fn load_session_from(path: &Path) -> (Session, bool) {
         }
     };
     from_windows(&mut s);
+    // An overflowing JSON number would otherwise turn into null on save.
+    let defaults = model::EqAnalyzer::default();
+    if !s.eq_analyzer.range.is_finite() {
+        s.eq_analyzer.range = defaults.range;
+    }
+    if !s.eq_analyzer.tilt.is_finite() {
+        s.eq_analyzer.tilt = defaults.tilt;
+    }
     if !s.clap_dirs_added {
         if model::version_newer("0.4.6", &s.seen_version) {
             model::add_clap_dirs(&mut s.plugin_dirs);
@@ -232,12 +242,21 @@ pub fn list_racks() -> Vec<(String, PathBuf)> {
     list_files(&paths::racks_dir(), "bubbletonrack")
 }
 
-/// User theme names and paths in menu order.
+/// User theme names and paths in menu order: Bubbleton themes (`.json`) and Ableton Live
+/// themes (`.ask`), both in any letter case.
 pub fn list_themes() -> Vec<(String, PathBuf)> {
-    list_files(&paths::themes_dir(), "json")
+    list_matching(&paths::themes_dir(), |p| {
+        has_extension(p, "json") || has_extension(p, "ask")
+    })
 }
 
+/// Files of `dir` whose extension is `extension` exactly, sorted by path.
 fn list_files(dir: &Path, extension: &str) -> Vec<(String, PathBuf)> {
+    list_matching(dir, |p| p.extension().is_some_and(|ext| ext == extension))
+}
+
+/// Files of `dir` (created if missing) whose path passes `keep`, with their stems, by path.
+fn list_matching(dir: &Path, keep: impl Fn(&Path) -> bool) -> Vec<(String, PathBuf)> {
     let _ = std::fs::create_dir_all(dir);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -245,7 +264,7 @@ fn list_files(dir: &Path, extension: &str) -> Vec<(String, PathBuf)> {
     let mut files: Vec<_> = entries
         .flatten()
         .map(|entry| entry.path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == extension) && p.is_file())
+        .filter(|p| keep(p) && p.is_file())
         .filter_map(|path| {
             let name = path.file_stem()?.to_string_lossy().into_owned();
             Some((name, path))
@@ -255,17 +274,39 @@ fn list_files(dir: &Path, extension: &str) -> Vec<(String, PathBuf)> {
     files
 }
 
-/// Validate a dropped theme and install the original bytes, preserving unknown fields.
+fn has_extension(path: &Path, extension: &str) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.as_encoded_bytes().eq_ignore_ascii_case(extension.as_bytes()))
+}
+
+/// Error text for a Live theme that cannot be read.
+pub const ASK_INVALID: &str = "Bubbleton can't read this Ableton theme. Themes from Live 10 and newer work.";
+/// Error text for any other theme file that cannot be read.
+pub const THEME_INVALID: &str = "Not a valid theme file";
+
+/// Reads a theme file by its extension: `.ask` is an Ableton Live theme, converted; anything
+/// else is a Bubbleton theme (JSON, missing colours from Classic Dark).
+pub fn read_theme_file(path: &Path) -> Result<Theme, &'static str> {
+    if has_extension(path, "ask") {
+        let text = std::fs::read_to_string(path).map_err(|_| ASK_INVALID)?;
+        ask::convert(&text).ok_or(ASK_INVALID)
+    } else {
+        load_theme_file(path).ok_or(THEME_INVALID)
+    }
+}
+
+/// A dropped theme: read it, then copy the file as it is, under its own name, into the Themes
+/// folder (a failed copy does not stop the theme from being used). Returns the theme's name,
+/// the file stem.
 pub fn import_theme_file(src: &Path) -> Result<(String, Theme), String> {
-    const INVALID: &str = "Not a valid theme file";
-    let bytes = std::fs::read(src).map_err(|_| INVALID)?;
-    let theme = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
-    let stem = src.file_stem().ok_or(INVALID)?.to_string_lossy().into_owned();
-    let dir = paths::themes_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let dest = dir.join(format!("{stem}.json"));
-    if src != dest {
-        write_atomic(&dest, &bytes).map_err(|e| e.to_string())?;
+    let theme = read_theme_file(src)?;
+    let stem = src.file_stem().ok_or(THEME_INVALID)?.to_string_lossy().into_owned();
+    if let Some(name) = src.file_name() {
+        let dir = paths::themes_dir();
+        let dest = dir.join(name);
+        if src != dest && std::fs::create_dir_all(&dir).is_ok() {
+            let _ = std::fs::read(src).map(|bytes| write_atomic(&dest, &bytes));
+        }
     }
     Ok((stem, theme))
 }

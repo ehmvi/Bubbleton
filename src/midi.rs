@@ -301,6 +301,26 @@ pub fn apply_to_strip(strip: &mut Strip, map: &Map, status: u8, d2: u8) -> Appli
     Applied::Strip
 }
 
+/// A MIDI input name as listed and matched: cut at the first NUL. Drivers that fill a
+/// fixed-size name buffer can leave stray bytes after it.
+pub fn clean_port_name(name: &str) -> &str {
+    name.split('\0').next().unwrap_or_default()
+}
+
+/// Cleans the ticked input names saved by older versions the same way and removes repeats,
+/// keeping the first and the order. True when the list changed.
+pub fn clean_port_names(names: &mut Vec<String>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let cleaned: Vec<String> = names
+        .iter()
+        .map(|n| clean_port_name(n).to_string())
+        .filter(|n| seen.insert(n.clone()))
+        .collect();
+    let changed = cleaned != *names;
+    *names = cleaned;
+    changed
+}
+
 const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 
 /// "C3" for note 60, "C#3" for 61, ... (middle C = C3).
@@ -420,6 +440,23 @@ mod tests {
     use super::*;
     use crate::model::PluginDesc;
     use std::time::Instant;
+
+    #[test]
+    fn port_names_are_cut_at_the_first_nul_and_deduplicated() {
+        assert_eq!(clean_port_name("nanoKONTROL2\0\u{1}garbage"), "nanoKONTROL2");
+        assert_eq!(clean_port_name("Launchpad X"), "Launchpad X");
+        assert_eq!(clean_port_name("\0x"), "");
+        let mut names = vec![
+            "B\0junk".to_string(),
+            "A".to_string(),
+            "B".to_string(),
+            "A\0\0".to_string(),
+            "b".to_string(),
+        ];
+        assert!(clean_port_names(&mut names));
+        assert_eq!(names, ["B", "A", "b"]);
+        assert!(!clean_port_names(&mut names));
+    }
 
     fn map(msg: [u8; 2], target: Target, min: f32, max: f32) -> Map {
         Map { msg, target, min, max }

@@ -124,7 +124,9 @@ pub fn midi_inputs() -> Vec<String> {
     let Ok(client) = MidiInput::new(CLIENT_NAME) else {
         return Vec::new();
     };
-    client.ports().iter().filter_map(|p| client.port_name(p).ok()).collect()
+    let mut names: Vec<String> = client.ports().iter().filter_map(|p| client.port_name(p).ok()).collect();
+    crate::midi::clean_port_names(&mut names);
+    names
 }
 
 fn error_callback(restart: Arc<AtomicBool>) -> impl FnMut(cpal::Error) {
@@ -395,11 +397,11 @@ impl Backend {
                 errors.push(format!("{name} (unavailable)"));
                 continue;
             };
-            let Some(port) = client
-                .ports()
-                .into_iter()
-                .find(|p| client.port_name(p).is_ok_and(|n| n == *name))
-            else {
+            let Some(port) = client.ports().into_iter().find(|p| {
+                client
+                    .port_name(p)
+                    .is_ok_and(|n| crate::midi::clean_port_name(&n) == name.as_str())
+            }) else {
                 errors.push(format!("{name} (not connected)"));
                 continue;
             };

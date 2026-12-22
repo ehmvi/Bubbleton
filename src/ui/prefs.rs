@@ -22,6 +22,12 @@ const GRID_MARGIN: egui::Margin = egui::Margin {
     top: 3,
     bottom: 3,
 };
+/// Audio device rows and the texts of their empty choice. The empty output is the default
+/// device of the system.
+const INPUT_ROW: &str = "Microphone";
+const NO_INPUT: &str = "None";
+const OUTPUT_ROW: &str = "Headphones or Speakers";
+const DEFAULT_OUTPUT: &str = "System default";
 const FALLBACK_RATES: [u32; 3] = [44100, 48000, 96000];
 const FALLBACK_BLOCKS: [usize; 4] = [64, 128, 256, 512];
 
@@ -133,12 +139,12 @@ fn audio_section(app: &mut App, ui: &mut egui::Ui) {
     // Cell margins 6/6/3/3 (stored as one constant in the original): 22 px row pitch and the
     // controls at x 172 in screen 06.
     egui::Grid::new("prefs_audio").cell_margin(GRID_MARGIN).show(ui, |ui| {
-        ui.label("Audio Input Device");
-        device_combo(ui, "prefs_in", &mut cfg.wasapi_in, "No Device", &st.inputs);
+        ui.label(INPUT_ROW);
+        device_combo(ui, "prefs_in", &mut cfg.wasapi_in, NO_INPUT, &st.inputs);
         ui.end_row();
 
-        ui.label("Audio Output Device");
-        device_combo(ui, "prefs_out", &mut cfg.wasapi_out, "Default", &st.outputs);
+        ui.label(OUTPUT_ROW);
+        device_combo(ui, "prefs_out", &mut cfg.wasapi_out, DEFAULT_OUTPUT, &st.outputs);
         ui.end_row();
 
         let rates = info.as_ref().map_or(FALLBACK_RATES.to_vec(), |i| i.rates.clone());
@@ -388,7 +394,7 @@ fn appearance_section(app: &mut App, ui: &mut egui::Ui) {
                 }
                 for (stem, path) in persist::list_themes() {
                     if ui.selectable_label(selected == stem, stem.as_str()).clicked() {
-                        picked = Some((stem, persist::load_theme_file(&path)));
+                        picked = Some((stem, persist::read_theme_file(&path).ok()));
                     }
                 }
             });
@@ -409,7 +415,7 @@ fn appearance_section(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     ui.label(style::dim_text(
-        "Make your own: Export Theme, edit the R,G,B values, then Reload. Drop a theme .json onto the window to add it.",
+        "Make your own: Export Theme, edit the R,G,B values, then Reload. Drop a Bubbleton theme (.json) or an Ableton Live theme (.ask) onto the window to add it.",
     ));
     ui.horizontal(|ui| {
         if ui

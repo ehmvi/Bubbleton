@@ -66,10 +66,15 @@ pub struct Session {
     /// Name of the current preset, or "".
     pub preset: String,
     pub seen_version: String,
+    /// Kept only for file compatibility.
+    pub count_me: bool,
+    /// Kept only for file compatibility.
+    pub setup_asked: bool,
     /// Show knobs for sends and pan on all strips.
     pub expanded: bool,
     /// Selected theme label. The colours are stored in theme.json.
     pub theme: String,
+    /// Spectrum settings shared by the RL-EQ windows.
     pub eq_analyzer: EqAnalyzer,
     /// Pause device chains after 30 seconds of silence.
     pub park: bool,
@@ -77,9 +82,11 @@ pub struct Session {
     pub favs: Vec<String>,
     /// Saved rack file stems hidden from the browser.
     pub hidden_racks: Vec<String>,
+    /// Kept only for file compatibility.
+    pub nag_at: u64,
 }
 
-/// Spectrum display preferences shared by all RL-EQ editors.
+/// Spectrum display settings shared by all RL-EQ windows.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(default)]
 pub struct EqAnalyzer {
@@ -103,8 +110,8 @@ impl Default for EqAnalyzer {
 /// Audio settings. The field names are those of the Windows program so that files stay
 /// compatible.
 /// - `asio`, `asio_driver`: unused, kept as read.
-/// - `wasapi_in`: input device name, "" = "No Device".
-/// - `wasapi_out`: output device name, "" = "Default".
+/// - `wasapi_in`: input device name, "" = none.
+/// - `wasapi_out`: output device name, "" = the system default.
 /// - `sr`: requested sample rate, 0 = use the server rate. `block`: requested buffer size.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct AudioCfg {
@@ -139,6 +146,9 @@ pub struct Strip {
     /// "Audio To" device name. "" = the main device.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub out_dev: String,
+    /// Kept only for file compatibility.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub win: u64,
     /// Fader in dB. `<= -70.0` is silence.
     pub vol: f32,
     /// -1.0 (left) ..= 1.0 (right).
@@ -205,6 +215,10 @@ pub struct PluginDesc {
     /// Collapse this device in the device panel.
     #[serde(default, skip_serializing_if = "is_false")]
     pub folded: bool,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 fn is_false(value: &bool) -> bool {
@@ -432,6 +446,7 @@ impl Strip {
             },
             in_dev: String::new(),
             out_dev: String::new(),
+            win: 0,
             vol: 0.0,
             pan: 0.0,
             sends: match kind {
@@ -536,12 +551,15 @@ impl Default for Session {
             maps: Vec::new(),
             preset: String::new(),
             seen_version: String::new(),
+            count_me: true,
+            setup_asked: false,
             expanded: false,
             theme: String::new(),
             eq_analyzer: EqAnalyzer::default(),
             park: true,
             favs: Vec::new(),
             hidden_racks: Vec::new(),
+            nag_at: 0,
         }
     }
 }
@@ -775,19 +793,15 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
-/// Accepts both cases. Stops at the first character that is not a hex digit and ignores an
-/// odd trailing digit.
+/// Decode each byte pair independently. Ignore malformed pairs and an odd final byte.
+/// Splitting bytes first keeps damaged non-ASCII states safe to read.
 pub fn hex_decode(s: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len() / 2);
-    let mut hi: Option<u8> = None;
-    for c in s.bytes() {
-        let Some(v) = (c as char).to_digit(16) else { break };
-        match hi.take() {
-            Some(h) => out.push((h << 4) | v as u8),
-            None => hi = Some(v as u8),
-        }
-    }
-    out
+    s.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .filter_map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect()
 }
 
 #[cfg(test)]
@@ -851,6 +865,7 @@ mod tests {
         assert_eq!(hex_encode(&[1, 0xab, 0]), "01ab00");
         assert_eq!(hex_decode("01AB00"), vec![1, 0xab, 0]);
         assert_eq!(hex_decode("01a"), vec![1]);
+        assert_eq!(hex_decode("0Fzz+d€x01b"), vec![15, 13, 1]);
     }
 
     #[test]

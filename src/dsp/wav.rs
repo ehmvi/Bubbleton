@@ -10,6 +10,37 @@ pub struct Wav {
     pub file_channels: usize,
     /// Frames in the file's data chunk; more than `frames()` when [`read_max`] cut the read.
     pub total_frames: usize,
+    /// Gain of the file's [`GAIN_CHUNK_ID`] chunk, already applied to `channels`; 1 without one.
+    pub gain: f32,
+}
+
+/// Id of the chunk in which IR Capture records how far it turned a 24-bit capture down to fit:
+/// four bytes, the gain as a little-endian f32, which the reader multiplies every sample by. The
+/// id is fixed by the captures that already exist, so files stay interchangeable.
+pub const GAIN_CHUNK_ID: [u8; 4] = *b"rsty";
+
+/// Whether the file ends with a gain chunk, the mark of a file IR Capture wrote: at least
+/// 13 bytes, with the chunk id 12 bytes before the end. Only the tail is read.
+pub fn is_capture(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let tail = || -> std::io::Result<[u8; 4]> {
+        let mut f = std::fs::File::open(path)?;
+        let len = f.metadata()?.len();
+        if len < 13 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        f.seek(SeekFrom::Start(len - 12))?;
+        let mut id = [0; 4];
+        f.read_exact(&mut id)?;
+        Ok(id)
+    };
+    tail().is_ok_and(|id| id == GAIN_CHUNK_ID)
+}
+
+/// The gain a gain chunk body holds: a finite f32 in exactly four bytes, else none.
+fn chunk_gain(body: &[u8]) -> Option<f32> {
+    let g = f32::from_le_bytes(body.try_into().ok()?);
+    g.is_finite().then_some(g)
 }
 
 /// Lowest and highest sample rate accepted. Choice (the original only refuses 0): a WAV that
@@ -57,6 +88,7 @@ pub fn read_max(path: &Path, max_frames: impl Fn(u32) -> usize) -> Result<Wav, S
     }
     let mut fmt: Option<Vec<u8>> = None;
     let mut data: Option<(usize, usize)> = None;
+    let mut gain: Option<Vec<u8>> = None;
     let mut pos = 12usize;
     loop {
         let h = at(pos, 8)?;
@@ -67,6 +99,7 @@ pub fn read_max(path: &Path, max_frames: impl Fn(u32) -> usize) -> Result<Wav, S
             // Only the first 40 bytes of a fmt body are ever looked at.
             b"fmt " => fmt = Some(at(start, (end - start).min(40))?),
             b"data" => data = Some((start, end - start)),
+            id if id == GAIN_CHUNK_ID => gain = Some(at(start, (end - start).min(5))?),
             _ => {}
         }
         let next = start.saturating_add(size).saturating_add(size & 1);
@@ -111,6 +144,14 @@ pub fn read_max(path: &Path, max_frames: impl Fn(u32) -> usize) -> Result<Wav, S
         b.extend_from_slice(b"data");
         b.extend_from_slice(&(keep as u32).to_le_bytes());
         b.extend_from_slice(&at(start, keep)?);
+        if keep & 1 == 1 {
+            b.push(0);
+        }
+    }
+    if let Some(g) = gain {
+        b.extend_from_slice(&GAIN_CHUNK_ID);
+        b.extend_from_slice(&(g.len() as u32).to_le_bytes());
+        b.extend_from_slice(&g);
     }
     let mut w = parse(&b)?;
     w.total_frames = total;
@@ -193,6 +234,7 @@ pub fn parse(b: &[u8]) -> Result<Wav, String> {
     let mut fmt: Option<&[u8]> = None;
     let mut data: Option<&[u8]> = None;
     let mut pos = 12usize;
+    let mut gain = 1.0f32;
     loop {
         let id = &b[pos..pos + 4];
         let size = u32_at(b, pos + 4) as usize;
@@ -201,6 +243,7 @@ pub fn parse(b: &[u8]) -> Result<Wav, String> {
         match id {
             b"fmt " => fmt = Some(body),
             b"data" => data = Some(body),
+            id if id == GAIN_CHUNK_ID => gain = chunk_gain(body).unwrap_or(1.0),
             _ => {}
         }
         let next = start.saturating_add(size).saturating_add(size & 1);
@@ -246,11 +289,19 @@ pub fn parse(b: &[u8]) -> Result<Wav, String> {
             _ => return Err(format_error(tag, bits)),
         }
     }
+    if gain != 1.0 {
+        // A huge gain on a float sample could overflow; such a sample reads as silence.
+        for x in out.iter_mut().flatten() {
+            let v = *x * gain;
+            *x = if v.is_finite() { v } else { 0.0 };
+        }
+    }
     Ok(Wav {
         rate,
         channels: out,
         file_channels: channels,
         total_frames: frames,
+        gain,
     })
 }
 
@@ -285,6 +336,22 @@ pub fn write(path: &Path, rate: u32, channels: &[&[f32]], fmt: Format) -> std::i
 
 /// The bytes [`write`] puts in the file: a canonical 44-byte header and interleaved samples.
 pub fn encode(rate: u32, channels: &[&[f32]], fmt: Format) -> std::io::Result<Vec<u8>> {
+    encode_with(rate, channels, fmt, None)
+}
+
+/// Writes an IR Capture file: the samples divided by `gain`, then a [`GAIN_CHUNK_ID`] chunk
+/// holding `gain`, so that [`read`] gives the samples back at their level.
+pub fn write_capture(path: &Path, rate: u32, channels: &[&[f32]], fmt: Format, gain: f32) -> std::io::Result<()> {
+    std::fs::write(path, encode_capture(rate, channels, fmt, gain)?)
+}
+
+/// The bytes [`write_capture`] puts in the file: the 44-byte header, the samples, a pad byte if
+/// the data is odd, and the 12-byte gain chunk. The RIFF size is data + pad + 48.
+pub fn encode_capture(rate: u32, channels: &[&[f32]], fmt: Format, gain: f32) -> std::io::Result<Vec<u8>> {
+    encode_with(rate, channels, fmt, Some(gain))
+}
+
+fn encode_with(rate: u32, channels: &[&[f32]], fmt: Format, gain: Option<f32>) -> std::io::Result<Vec<u8>> {
     if channels.is_empty() || channels.len() > 2 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -311,12 +378,14 @@ pub fn encode(rate: u32, channels: &[&[f32]], fmt: Format) -> std::io::Result<Ve
     let data_len = frames
         .checked_mul(block as usize)
         .and_then(|n| u32::try_from(n).ok())
-        .filter(|n| n.checked_add(36).is_some())
+        .filter(|n| n.checked_add(36 + 13).is_some())
         .ok_or_else(|| too_big("audio"))?;
     let data_bytes = data_len as usize;
+    // The gain chunk and the pad byte before it.
+    let extra = if gain.is_some() { 12 + (data_len & 1) } else { 0 };
     let mut v = Vec::with_capacity(44 + data_bytes);
     v.extend_from_slice(b"RIFF");
-    v.extend_from_slice(&(36 + data_len).to_le_bytes());
+    v.extend_from_slice(&(36 + data_len + extra).to_le_bytes());
     v.extend_from_slice(b"WAVEfmt ");
     v.extend_from_slice(&16u32.to_le_bytes());
     v.extend_from_slice(&tag.to_le_bytes());
@@ -329,6 +398,8 @@ pub fn encode(rate: u32, channels: &[&[f32]], fmt: Format) -> std::io::Result<Ve
     v.extend_from_slice(&data_len.to_le_bytes());
     v.resize(44 + data_bytes, 0);
     let body = &mut v[44..];
+    // Dividing by 1 leaves every sample as it is.
+    let g = gain.unwrap_or(1.0);
     #[inline]
     fn to_pcm24(x: f32) -> [u8; 3] {
         let s = x.clamp(-1.0, 1.0) as f64 * 8_388_607.0;
@@ -339,7 +410,7 @@ pub fn encode(rate: u32, channels: &[&[f32]], fmt: Format) -> std::io::Result<Ve
     match (fmt, channels) {
         (Format::Pcm24, [c0]) => {
             for (dst, &x) in body.as_chunks_mut::<3>().0.iter_mut().zip(&c0[..frames]) {
-                *dst = to_pcm24(x);
+                *dst = to_pcm24(x / g);
             }
         }
         (Format::Pcm24, [c0, c1]) => {
@@ -349,15 +420,15 @@ pub fn encode(rate: u32, channels: &[&[f32]], fmt: Format) -> std::io::Result<Ve
                 .iter_mut()
                 .zip(c0[..frames].iter().zip(&c1[..frames]))
             {
-                let b0 = to_pcm24(x0);
-                let b1 = to_pcm24(x1);
+                let b0 = to_pcm24(x0 / g);
+                let b1 = to_pcm24(x1 / g);
                 dst[0..3].copy_from_slice(&b0);
                 dst[3..6].copy_from_slice(&b1);
             }
         }
         (Format::Float32, [c0]) => {
             for (dst, &x) in body.as_chunks_mut::<4>().0.iter_mut().zip(&c0[..frames]) {
-                *dst = x.to_le_bytes();
+                *dst = (x / g).to_le_bytes();
             }
         }
         (Format::Float32, [c0, c1]) => {
@@ -367,11 +438,19 @@ pub fn encode(rate: u32, channels: &[&[f32]], fmt: Format) -> std::io::Result<Ve
                 .iter_mut()
                 .zip(c0[..frames].iter().zip(&c1[..frames]))
             {
-                dst[0..4].copy_from_slice(&x0.to_le_bytes());
-                dst[4..8].copy_from_slice(&x1.to_le_bytes());
+                dst[0..4].copy_from_slice(&(x0 / g).to_le_bytes());
+                dst[4..8].copy_from_slice(&(x1 / g).to_le_bytes());
             }
         }
         _ => {}
+    }
+    if let Some(g) = gain {
+        if data_len & 1 == 1 {
+            v.push(0);
+        }
+        v.extend_from_slice(&GAIN_CHUNK_ID);
+        v.extend_from_slice(&4u32.to_le_bytes());
+        v.extend_from_slice(&g.to_le_bytes());
     }
     Ok(v)
 }
@@ -451,6 +530,74 @@ mod tests {
         for (a, b) in l.iter().zip(&w.channels[0]) {
             assert!((a - b).abs() <= 1.0 / 8_388_607.0 + 1e-9, "{a} {b}");
         }
+    }
+
+    #[test]
+    fn capture_gain_chunk_round_trip() {
+        // 24-bit mono, odd data size: a pad byte, then the chunk; turned down 4x to fit.
+        let x = [3.0f32, -4.0, 0.5];
+        let v = encode_capture(48000, &[&x], Format::Pcm24, 4.0).unwrap();
+        assert_eq!(v.len(), 44 + 9 + 1 + 12);
+        assert_eq!(u32_at(&v, 4), 9 + 1 + 48);
+        assert_eq!(u32_at(&v, 40), 9);
+        assert_eq!(v[53], 0);
+        assert_eq!(&v[54..58], &GAIN_CHUNK_ID);
+        assert_eq!(u32_at(&v, 58), 4);
+        assert_eq!(&v[62..66], &4.0f32.to_le_bytes());
+        // round(clamp(x / g) * 8388607): 0.75, -1.0, 0.125.
+        assert_eq!(&v[44..47], &6291455i32.to_le_bytes()[..3]);
+        assert_eq!(&v[47..50], &(-8388607i32).to_le_bytes()[..3]);
+        assert_eq!(&v[50..53], &1048576i32.to_le_bytes()[..3]);
+        let w = parse(&v).unwrap();
+        assert_eq!(w.gain, 4.0);
+        for (a, b) in x.iter().zip(&w.channels[0]) {
+            assert!((a - b).abs() <= 4.0 / 8_388_607.0, "{a} {b}");
+        }
+        let p = tmp("capture");
+        std::fs::write(&p, &v).unwrap();
+        assert!(is_capture(&p));
+        let w = read_max(&p, |_| 2).unwrap();
+        assert_eq!((w.gain, w.channels[0].len(), w.total_frames), (4.0, 2, 3));
+        assert!((w.channels[0][0] - 3.0).abs() < 1e-5);
+
+        // Float stereo with gain 1: even data, no pad, samples bit-exact.
+        let f = encode_capture(44100, &[&[0.25], &[-0.5]], Format::Float32, 1.0).unwrap();
+        assert_eq!((f.len(), u32_at(&f, 4)), (44 + 8 + 12, 8 + 48));
+        assert_eq!(&f[52..56], &GAIN_CHUNK_ID);
+        let w = parse(&f).unwrap();
+        assert_eq!((w.gain, w.channels[0][0], w.channels[1][0]), (1.0, 0.25, -0.5));
+
+        // A plain file is no capture, and neither is one too short to hold a chunk.
+        std::fs::write(&p, encode(48000, &[&x], Format::Pcm24).unwrap()).unwrap();
+        assert!(!is_capture(&p));
+        assert_eq!(read(&p).unwrap().gain, 1.0);
+        std::fs::write(&p, &v[v.len() - 12..]).unwrap();
+        assert!(!is_capture(&p));
+        assert!(!is_capture(Path::new("/nonexistent/x.wav")));
+        let _ = std::fs::remove_file(&p);
+
+        // A chunk that is not the last still applies; a bad gain or size gives 1.
+        let mut mid = build(&fmt_body(3, 1, 48000, 32), &0.5f32.to_le_bytes());
+        mid.extend_from_slice(&GAIN_CHUNK_ID);
+        mid.extend_from_slice(&4u32.to_le_bytes());
+        mid.extend_from_slice(&2.0f32.to_le_bytes());
+        let mut tail = mid.clone();
+        tail.extend_from_slice(b"LIST\x02\0\0\0ab");
+        assert_eq!(parse(&tail).unwrap().channels[0], [1.0]);
+        let mut bad = mid.clone();
+        bad[mid.len() - 4..].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert_eq!(parse(&bad).unwrap().channels[0], [0.5]);
+        let mut long = build(&fmt_body(3, 1, 48000, 32), &0.5f32.to_le_bytes());
+        long.extend_from_slice(&GAIN_CHUNK_ID);
+        long.extend_from_slice(&6u32.to_le_bytes());
+        long.extend_from_slice(&[0, 0, 0, 0x40, 0, 0]);
+        assert_eq!(parse(&long).unwrap().gain, 1.0);
+        // A gain that overflows a float sample reads it as silence.
+        let mut huge = build(&fmt_body(3, 1, 48000, 32), &3e38f32.to_le_bytes());
+        huge.extend_from_slice(&GAIN_CHUNK_ID);
+        huge.extend_from_slice(&4u32.to_le_bytes());
+        huge.extend_from_slice(&10.0f32.to_le_bytes());
+        assert_eq!(parse(&huge).unwrap().channels[0], [0.0]);
     }
 
     #[test]

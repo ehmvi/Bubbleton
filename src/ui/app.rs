@@ -571,7 +571,11 @@ impl App {
     }
 
     /// Reconnects the ticked MIDI inputs; sets "MIDI input unavailable: ..." on errors.
+    /// Ticked names saved with stray bytes after a NUL are cleaned first and saved back.
     pub fn reopen_midi(&mut self) {
+        if crate::midi::clean_port_names(&mut self.sess.midi_in) {
+            self.dirty = true;
+        }
         // The audio backend owns MIDI input connections.
         let Some(b) = self.audio.as_mut() else { return };
         let errs = b.set_midi_inputs(&self.sess.midi_in);
@@ -1112,6 +1116,20 @@ pub(super) fn isolated_home() -> Option<std::path::PathBuf> {
 mod tests {
     use super::*;
     use crate::model::{Kind, Session};
+
+    #[test]
+    fn reopening_midi_cleans_the_ticked_names() {
+        let mut app = App::blank(Session {
+            midi_in: vec!["Pad\0junk".into(), "Keys".into(), "Pad".into()],
+            ..Session::default()
+        });
+        app.reopen_midi();
+        assert_eq!(app.sess.midi_in, ["Pad", "Keys"]);
+        assert!(app.dirty);
+        app.dirty = false;
+        app.reopen_midi();
+        assert!(!app.dirty);
+    }
 
     fn default_app() -> App {
         App::blank(Session::default())

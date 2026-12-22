@@ -83,6 +83,11 @@ pub fn decay(new_peak: f32, shown: f32, k: f32) -> f32 {
     new_peak.max(shown * k)
 }
 
+/// Version label at the right end of the status bar: "v" and Bubbleton's version.
+pub fn version_text() -> String {
+    format!("v{}", crate::model::VERSION)
+}
+
 /// Status bar text: the status message, or in Map Mode the help text in front of it.
 pub fn status_text(map_mode: bool, midi_open: bool, status: &str) -> String {
     if !map_mode {
@@ -150,17 +155,21 @@ pub fn frame(app: &mut App, ui: &mut egui::Ui) {
     super::style::draw_scanlines(ui.ctx());
 }
 
+/// One dropped file (main-window-misc 2.2), by its lower-cased name: a theme (`.json`, `.ask`),
+/// a rack, a WAV (a Bubbleton addition: an IR Loader with that file), or else a plugin, which the
+/// loader recognises as CLAP, VST3 or VST2. Each file sets the status, so after a drop of
+/// several files the last one's text stays.
 pub(super) fn dropped_file(app: &mut App, ctx: &egui::Context, path: &std::path::Path) {
     use crate::model::{self, PluginDesc};
     let p = path.to_string_lossy().to_lowercase();
-    if p.ends_with(".json") {
+    if (p.len() > 4 && p.ends_with(".json")) || p.ends_with(".ask") {
         match crate::persist::import_theme_file(path) {
             Ok((stem, theme)) => {
                 app.status = super::style::apply_theme(ctx, &stem, theme);
                 app.sess.theme = stem;
                 app.dirty = true;
             }
-            Err(_) => app.status = "Not a valid theme file".into(),
+            Err(e) => app.status = e,
         }
     } else if p.ends_with(".bubbletonrack") {
         app.load_rack(app.cur, path);
@@ -172,10 +181,9 @@ pub(super) fn dropped_file(app: &mut App, ctx: &egui::Context, path: &std::path:
             state.extend_from_slice(path.to_string_lossy().as_bytes());
             desc.state = model::hex_encode(&state);
             desc
-        } else if p.ends_with(".clap") || p.ends_with(".vst3") || p.ends_with(".so") || p.ends_with(".vst") {
-            PluginDesc::builtin(&path.to_string_lossy(), "")
         } else {
-            return;
+            // A file that is not a plugin fails to load and reports "Could not load {path}".
+            PluginDesc::builtin(&path.to_string_lossy(), "")
         };
         let target = super::BrowserTarget {
             strip: app.cur,
@@ -271,12 +279,22 @@ fn status_bar(app: &mut App, ui: &mut egui::Ui) {
         .show_separator_line(true)
         .frame(frame)
         .show(ui, |ui| {
+            // The version sits at the right end, in `dim` even in Map Mode; it is not clickable.
+            let rect = ui.max_rect();
+            let version = ui
+                .painter()
+                .layout_no_wrap(version_text(), egui::FontId::proportional(11.0), col(t.dim));
+            let at = egui::pos2(
+                rect.right() - version.size().x,
+                rect.center().y - version.size().y / 2.0,
+            );
+            let status_w = (rect.width() - version.size().x - 8.0).max(0.0);
+            ui.painter().galley(at, version, col(t.dim));
             // Long texts wrap and the second line is clipped by the bar, as in the original: the
             // text is painted, not allocated, so it cannot make the bar taller.
-            let rect = ui.max_rect();
             let galley = ui
                 .painter()
-                .layout(text, egui::FontId::monospace(11.0), colour, rect.width());
+                .layout(text, egui::FontId::monospace(11.0), colour, status_w);
             ui.painter()
                 .with_clip_rect(rect.expand2(egui::vec2(8.0, 2.0)))
                 .galley(rect.min, galley, colour);
@@ -556,7 +574,7 @@ mod headless {
         assert_eq!(theme().scanlines, 7);
         assert_eq!(crate::persist::load_theme(), Some(theme()));
         assert_eq!(
-            std::fs::read(crate::paths::themes_dir().join("Blue.json")).unwrap(),
+            std::fs::read(crate::paths::themes_dir().join("Blue.JSON")).unwrap(),
             bytes
         );
         std::fs::write(&theme_path, b"{").unwrap();
@@ -568,6 +586,82 @@ mod headless {
         assert!(app.chans[0].s.plugins.is_empty());
         assert_eq!(app.chans[1].s.plugins.len(), 1);
         assert!(app.chans[1].s.plugins[0].is_rack());
+
+        // Anything else is tried as a plugin; a file that is not one says so.
+        let text = dir.join("notes.txt");
+        std::fs::write(&text, b"hello").unwrap();
+        drop(&mut app, text.clone(), 0.4);
+        assert_eq!(app.status, format!("Could not load {}", text.display()));
+        assert_eq!(app.chans[1].s.plugins.len(), 1);
+        // A Live theme that cannot be read.
+        let ask = dir.join("Broken.ask");
+        std::fs::write(&ask, b"<Ableton></Ableton>").unwrap();
+        drop(&mut app, ask, 0.5);
+        assert_eq!(app.status, crate::persist::ASK_INVALID);
+        assert_eq!(app.sess.theme, "Blue");
+        // A WAV makes an IR Loader with that file.
+        let wav = dir.join("Room.wav");
+        crate::dsp::wav::write(&wav, 48000, &[&[0.5]], crate::dsp::wav::Format::Float32).unwrap();
+        drop(&mut app, wav.clone(), 0.6);
+        let ir = &app.chans[1].s.plugins[1];
+        assert_eq!(ir.path, crate::model::BUILTIN_IRLOADER);
+        assert!(crate::model::hex_decode(&ir.state).ends_with(wav.to_string_lossy().as_bytes()));
+
+        // Several files in one frame: handled in order, the last status stays.
+        let green = dir.join("Green.json");
+        std::fs::write(&green, br#"{"panel":[1,2,3]}"#).unwrap();
+        let mut raw = input(0.7, vec![]);
+        for p in [green, text.clone()] {
+            raw.dropped_files.push(std::sync::Arc::new(DropPath(p)));
+        }
+        let mut out = ctx.run_ui(raw, |ui| frame(&mut app, ui));
+        out.textures_delta.clear();
+        assert_eq!(app.sess.theme, "Green");
+        assert_eq!(app.status, format!("Could not load {}", text.display()));
+        assert!(crate::paths::themes_dir().join("Green.json").is_file());
+    }
+
+    /// "v" and the version, 11 pt, `dim`, at the right end of the status bar, in Map Mode too;
+    /// a long status wraps before it.
+    #[test]
+    fn status_bar_shows_the_version_at_the_right_end() {
+        assert_eq!(version_text(), format!("v{}", env!("CARGO_PKG_VERSION")));
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        app.status = "x".repeat(400);
+        for map_mode in [false, true] {
+            app.map_mode = map_mode;
+            let mut found = None;
+            let mut longest = 0.0f32;
+            for k in 0..2 {
+                let mut out = ctx.run_ui(input(0.1 + 0.05 * k as f64, vec![]), |ui| frame(&mut app, ui));
+                out.textures_delta.clear();
+                for s in out.shapes {
+                    if let egui::epaint::Shape::Text(ts) = s.shape {
+                        if ts.galley.text() == version_text() {
+                            found = Some((
+                                ts.pos,
+                                ts.galley.rect,
+                                ts.fallback_color,
+                                ts.galley.job.sections[0].format.font_id.clone(),
+                            ));
+                        } else if ts.galley.text().contains("xxx") {
+                            longest = ts.galley.rect.width();
+                        }
+                    }
+                }
+            }
+            let (pos, rect, colour, font) = found.expect("version label");
+            assert_eq!(font, egui::FontId::proportional(11.0));
+            assert_eq!(colour, col(theme().dim));
+            // The bar's inner rect ends 8 px before the 1100 px window edge.
+            assert!((pos.x + rect.width() - 1092.0).abs() < 0.5, "{pos:?} {rect:?}");
+            assert!(pos.y > 740.0 - 1.0, "{pos:?}");
+            assert!(
+                longest > 0.0 && longest <= 1084.0 - rect.width() - 8.0 + 0.5,
+                "{longest}"
+            );
+        }
     }
 
     #[test]

@@ -22,6 +22,14 @@ What changed in each version of Bubbleton. The format follows
   Alt: dynamic range), drag across empty space to select several, and right-click a band
   for more. Values can be dragged or typed with units ("1.2k", "-3 dB", "20L").
   The window keeps its own undo history (Ctrl+Z, Ctrl+Y).
+- Sessions preserve EQ analyzer settings, strip device IDs and additional compatibility fields.
+- The Strobe Tuner has an A4 reference from 380 to 480 Hz in 0.1 Hz steps. Drag or type it,
+  double-click for 440 Hz. Tuners in older sessions keep 440 Hz.
+- The File menu also opens the Racks and Impulse Responses folders.
+- The status bar shows Bubbleton's version at its right end.
+- Drop an Ableton Live theme (.ask, Live 10 and newer) onto the window to use its colours.
+  Text and accents are adjusted where needed to stay readable. The theme is kept in the
+  Themes folder and listed with the other themes.
 - **RL-2A** is a built-in tube-style leveling compressor with Comp and Limit modes,
   HF emphasis and a dry/wet mix. Click the gain reduction or output meter
   to open a larger, resizable window.
@@ -49,8 +57,23 @@ What changed in each version of Bubbleton. The format follows
 
 - The mixer draws at most about 60 frames per second and wakes less often in the tray.
 - The RL-2A window title names the strip the device sits on.
+- IR Capture measures with a steady noise at -20 dB instead of a single click, which gives
+  cleaner impulse responses. A capture takes three times its Length, at least about 1 s,
+  and the status shows how long. The strip stays silent meanwhile.
+- A 24-bit capture louder than full scale is turned down to fit instead of clipping. The
+  IR Loader turns it back up. "Load IR..." switches Normalize off for a capture and back on
+  for the next ordinary file.
+- A dropped theme is kept in the Themes folder under its own file name. Any other dropped
+  file is tried as a plugin, and the status bar says when it can't be loaded. When several
+  files are dropped at once, the last one's message stays.
+- Preferences call the audio devices "Microphone" and "Headphones or Speakers". An empty
+  output means the system default.
 
 ### Fixed
+
+- Incomplete built-in settings no longer restore just some of the controls.
+- MIDI ports whose names carry stray characters at the end, or that are listed twice, show
+  once under a clean name, and ports ticked under such names stay ticked.
 
 - Rescan retries plugins that failed to open and lists their paths in the status bar.
   A crashed or stalled CLAP or VST3 plugin no longer prevents scanning the next module.
