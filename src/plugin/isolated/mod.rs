@@ -215,6 +215,8 @@ struct Shared {
     next: Mutex<Option<Arc<Process>>>,
     retired: Mutex<Option<Arc<Process>>>,
     health: Mutex<Health>,
+    /// How the plugin ended before its last restart, until the user was told.
+    ended: Mutex<Option<String>>,
     /// Automatic restarts left. A reload by the user allows one again.
     restarts: AtomicU32,
     /// The last call to the plugin was not answered.
@@ -256,6 +258,7 @@ pub fn load(desc: &PluginDesc, kind: DevKind, rate: f64, block: usize) -> Result
         next: Mutex::new(None),
         retired: Mutex::new(None),
         health: Mutex::new(Health::Loading),
+        ended: Mutex::new(None),
         restarts: AtomicU32::new(1),
         mute: AtomicBool::new(false),
         closed: AtomicBool::new(false),
@@ -410,6 +413,7 @@ impl Shared {
         self.editor_open.store(false, Relaxed);
         eprintln!("bubbleton: {} {how}", self.name);
         let again = self.restarts.try_update(AcqRel, Acquire, |n| n.checked_sub(1)).is_ok();
+        *self.ended.lock() = again.then(|| how.clone());
         self.set_health(if again {
             Health::Restarting(how)
         } else {
@@ -619,6 +623,11 @@ impl Processor for Isolated {
             return Health::NotAnswering;
         }
         h
+    }
+
+    fn take_restart(&self) -> Option<String> {
+        let running = *self.0.health.lock() == Health::Running;
+        running.then(|| self.0.ended.lock().take()).flatten()
     }
 
     fn reload(&self) {

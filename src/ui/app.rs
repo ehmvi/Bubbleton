@@ -552,8 +552,14 @@ impl App {
                 self.core.trouble = Some(who);
             }
             None => {
-                if let Some(who) = self.core.trouble.take() {
-                    self.status = format!("{who} runs again");
+                let told = self.core.trouble.take();
+                // A restart can be over before a tick sees it.
+                let restarted = self.chans.iter().find_map(|c| {
+                    let (plugin, how) = device::restarted(&c.live)?;
+                    Some(format!("{plugin} on {} {how} and runs again", c.s.name))
+                });
+                if let Some(s) = restarted.or(told.map(|who| format!("{who} runs again"))) {
+                    self.status = s;
                 }
             }
         }

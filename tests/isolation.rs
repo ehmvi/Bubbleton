@@ -155,6 +155,9 @@ fn an_effect_that_fails_in_audio_passes_its_input_on_and_comes_back() {
         let back = play_until(&dev, 0.25);
         assert_no_click(1.0, &back, 0.25, 1.0);
         assert_eq!(dev.imp.health(), Health::Running, "fault {fault}");
+        // Told once, however quick the restart was.
+        assert!(dev.imp.take_restart().is_some(), "fault {fault}");
+        assert_eq!(dev.imp.take_restart(), None);
         assert_eq!(dev.imp.state(), [0x40]);
     }
 }

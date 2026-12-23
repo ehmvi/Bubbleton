@@ -150,6 +150,10 @@ pub trait Processor: Send + Sync {
     fn health(&self) -> Health {
         Health::Running
     }
+    /// How the plugin ended, once, after it was started again and runs.
+    fn take_restart(&self) -> Option<String> {
+        None
+    }
     /// Starts a plugin again that crashed or does not answer, with its last known state.
     fn reload(&self) {}
     /// For built-in panels that need access beyond the parameter list.
@@ -503,6 +507,18 @@ pub fn trouble(live: &[Live]) -> Option<(String, String)> {
     for_each(live, &mut |d| {
         if found.is_none() {
             found = d.imp.health().trouble().map(|what| (d.name.clone(), what));
+        }
+    });
+    found
+}
+
+/// The first plugin of a chain that was started again since the last call, and how it ended.
+#[cfg(target_os = "linux")]
+pub fn restarted(live: &[Live]) -> Option<(String, String)> {
+    let mut found = None;
+    for_each(live, &mut |d| {
+        if found.is_none() {
+            found = d.imp.take_restart().map(|how| (d.name.clone(), how));
         }
     });
     found
