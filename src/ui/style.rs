@@ -91,6 +91,11 @@ pub fn col_a(c: [u8; 3], a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], a)
 }
 
+/// `a` with a share `f` of `b`.
+pub fn mix(a: [u8; 3], b: [u8; 3], f: f32) -> [u8; 3] {
+    std::array::from_fn(|i| egui::lerp(f32::from(a[i])..=f32::from(b[i]), f).round() as u8)
+}
+
 /// WCAG contrast ratio of two opaque colours, 1 to 21.
 pub fn contrast(a: Color32, b: Color32) -> f32 {
     let luminance = |c| {

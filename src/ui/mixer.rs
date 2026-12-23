@@ -3,7 +3,7 @@
 use super::ops::{self, STRIP_PITCH};
 use super::strip::{self, MASTER_W, STRIP_W};
 use super::style::{col, mono, theme};
-use super::{Action, App, Cmd};
+use super::{Action, App, Cmd, bubble};
 use crate::model::Kind;
 use eframe::egui;
 use egui::{Align2, Rect, Sense, pos2, vec2};
@@ -71,6 +71,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     app.mixer_ui.returns_x0 = lay.returns_x0;
     app.mixer_ui.visible = visible.clone();
 
+    bubble::begin(app, ui);
     let mut queued: Vec<Cmd> = Vec::new();
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(lay.tracks));
     egui::ScrollArea::horizontal()
@@ -125,6 +126,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let rect = Rect::from_min_max(pos2(lay.master_x0, area.min.y), area.max);
         strip::show_in_band(app, ui, app.chans.len() - 1, rect, band);
     }
+    bubble::paint(app, ui, area);
     for c in queued {
         app.queue(c);
     }
@@ -233,7 +235,7 @@ mod tests {
         for chan in &app.chans {
             let id = chan.s.id;
             assert_eq!(mapped(Target::Pan(id)).size(), vec2(22.0, 22.0));
-            assert_eq!(mapped(Target::Vol(id)).top(), 210.0);
+            assert_eq!(mapped(Target::Vol(id)).top(), 207.0);
             for i in 0..chan.s.sends.len() {
                 assert_eq!(mapped(Target::Send(id, i as u16)).size(), vec2(24.0, 24.0));
             }

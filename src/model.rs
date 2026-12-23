@@ -299,7 +299,7 @@ impl Target {
 }
 
 /// UI colours as `[r, g, b]`. Written to `theme.json` as pretty JSON, 2-space indent.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(default)]
 pub struct Theme {
     pub win_bg: [u8; 3],
