@@ -948,6 +948,11 @@ impl Processor for Vst3 {
         self.s.latency.load(Ordering::Relaxed)
     }
 
+    /// Nothing to pass on.
+    fn is_instrument(&self) -> bool {
+        self.s.audio.lock().in_ch.first().is_none_or(|&n| n == 0)
+    }
+
     fn set_sidechain_active(&self, active: bool) {
         if self.has_sidechain() && self.s.sc_on.load(Ordering::Relaxed) != active {
             let s = Arc::clone(&self.s);

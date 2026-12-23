@@ -1,7 +1,7 @@
 //! Bottom device panel: strip tab, device tiles, rack tile and chain rows, drop zones, drag
 //! reorder, context menus. Spec: `ui-devices`.
 use super::{App, BrowserTarget, Channel, Cmd, DevLoc, panels, style, widgets};
-use crate::device::{DevKind, DeviceRef, Live};
+use crate::device::{DevKind, DeviceRef, Health, Live};
 use crate::dsp::gain::{FADER_UNITY, fader_db, fader_pos};
 use crate::model::{PALETTE, Target};
 use eframe::egui::{
@@ -40,6 +40,7 @@ pub const GAP: f32 = 6.0;
 /// Colour of the "Plugin not found" text. Not a theme colour in the original.
 const MISSING_RED: Color32 = Color32::from_rgb(230, 90, 80);
 const MISSING_TEXT: &str = "Plugin not found\n(right-click to delete)";
+const LOADING_TEXT: &str = "Loading...";
 const UNLOADED_TEXT: &str = "Off: unloaded to free memory\n(switch on to load it)";
 const DROP_TEXT: &str = "Drop Audio Effects Here\n(click to browse plugins or add a Rack)";
 
@@ -223,6 +224,16 @@ pub fn dot_rect(t: Rect) -> Rect {
 /// Hit rectangle of the "x" delete button.
 pub fn x_rect(t: Rect) -> Rect {
     Rect::from_min_max(pos2(t.max.x - 17.0, t.min.y + 3.0), pos2(t.max.x - 3.0, t.min.y + 17.0))
+}
+
+/// Hit rectangle of the crash warning: left of the "x", or under the dot of a folded tile.
+pub fn warning_rect(t: Rect) -> Rect {
+    let centre = if t.width() == W_FOLDED {
+        pos2(t.center().x, t.min.y + 27.0)
+    } else {
+        pos2(t.max.x - 26.0, t.min.y + 10.0)
+    };
+    Rect::from_center_size(centre, vec2(15.0, 14.0))
 }
 
 /// Clip rectangle of the tile name.
@@ -782,22 +793,31 @@ fn device_tile(app: &mut App, ui: &mut egui::Ui, ctx: &RowCtx, r: Rect, loc: Dev
     }
     let painter = ui.painter().clone();
     painter.rect_filled(r, 3.0, style::col(t.strip_bg));
-    let is_rack = matches!(v.body, Body::Rack);
     if resp.double_clicked() {
         app.queue(Cmd::ToggleDevFold(loc));
     } else if resp.clicked() {
         app.queue(click_command(ui, loc));
     }
-    context_menu(app, &resp, loc, is_rack);
+    context_menu(app, &resp, loc, &v.body);
+    let plugin = match &v.body {
+        Body::Plugin(dev) => Some(dev),
+        _ => None,
+    };
+    let warning = plugin.and_then(|dev| dev.imp.warning());
     if v.folded {
-        let clip = Rect::from_min_max(pos2(r.left(), r.top() + 20.0), r.max);
+        let top = if warning.is_some() { 36.0 } else { 20.0 };
+        let clip = Rect::from_min_max(pos2(r.left(), r.top() + top), r.max);
         let galley = painter.layout(v.name.clone(), style::mono(11.5), style::col(t.text), 140.0);
         let pos = pos2(r.center().x - galley.size().y / 2.0, r.bottom() - 4.0);
         painter.with_clip_rect(clip.intersect(ui.clip_rect())).add(
             egui::epaint::TextShape::new(pos, galley, style::col(t.text)).with_angle(-std::f32::consts::FRAC_PI_2),
         );
     } else {
-        painter.with_clip_rect(name_clip(r).intersect(ui.clip_rect())).text(
+        let mut clip = name_clip(r);
+        if warning.is_some() {
+            clip.max.x = warning_rect(r).min.x - 2.0;
+        }
+        painter.with_clip_rect(clip.intersect(ui.clip_rect())).text(
             pos2(r.min.x + 22.0, r.min.y + 10.0),
             egui::Align2::LEFT_CENTER,
             &v.name,
@@ -824,6 +844,9 @@ fn device_tile(app: &mut App, ui: &mut egui::Ui, ctx: &RowCtx, r: Rect, loc: Dev
     if app.selected(loc) {
         painter.rect_stroke(r, 3.0, Stroke::new(1.0, style::col(t.amber)), StrokeKind::Inside);
     }
+    if let (Some(dev), Some(what)) = (plugin, warning) {
+        crash_warning(ui, id.with("warning"), r, dev, &what);
+    }
 
     let dr = dot_rect(r);
     let dot = ui.interact(dr, id.with("on"), Sense::click_and_drag());
@@ -846,6 +869,30 @@ fn device_tile(app: &mut App, ui: &mut egui::Ui, ctx: &RowCtx, r: Rect, loc: Dev
     resp
 }
 
+/// Shows that a plugin crashed: a red frame while it is out of the mix, and a red sign that
+/// stays once it runs again, until it is clicked.
+fn crash_warning(ui: &egui::Ui, id: Id, tile: Rect, dev: &DeviceRef, what: &str) {
+    let painter = ui.painter();
+    let health = dev.imp.health();
+    if matches!(health, Health::Restarting(_) | Health::Crashed(_)) {
+        painter.rect_stroke(tile, 3.0, Stroke::new(2.0, MISSING_RED), StrokeKind::Inside);
+    }
+    let r = warning_rect(tile);
+    let c = r.center();
+    let sign = vec![c + vec2(0.0, -6.0), c + vec2(6.5, 5.5), c + vec2(-6.5, 5.5)];
+    painter.add(egui::Shape::convex_polygon(sign, MISSING_RED, Stroke::NONE));
+    let mark = Stroke::new(1.5, Color32::BLACK);
+    painter.line_segment([c + vec2(0.0, -2.5), c + vec2(0.0, 1.5)], mark);
+    painter.circle_filled(c + vec2(0.0, 3.8), 0.9, Color32::BLACK);
+
+    let past = health.trouble().is_none();
+    let hint = if past { "\nClick to dismiss" } else { "" };
+    let sign = ui.interact(r, id, Sense::click());
+    if sign.on_hover_text(format!("{} {what}{hint}", dev.name)).clicked() && past {
+        dev.imp.dismiss_crash();
+    }
+}
+
 fn device_body(app: &mut App, ui: &mut egui::Ui, id: Id, f: Rect, loc: DevLoc, v: &DevView) {
     let t = style::theme();
     let mut area = f;
@@ -862,7 +909,7 @@ fn device_body(app: &mut App, ui: &mut egui::Ui, id: Id, f: Rect, loc: DevLoc, v
         }
     }
     let body = ui.interact(area, id.with("body"), Sense::click());
-    context_menu(app, &body, loc, matches!(v.body, Body::Rack));
+    context_menu(app, &body, loc, &v.body);
     if body.clicked() {
         app.queue(click_command(ui, loc));
     }
@@ -871,6 +918,21 @@ fn device_body(app: &mut App, ui: &mut egui::Ui, id: Id, f: Rect, loc: DevLoc, v
         Body::Rack => {}
         Body::Unloaded => centred_lines(&ui.painter_at(f), f.center(), UNLOADED_TEXT, 9.5, style::col(t.dim)),
         Body::Missing => centred_lines(&ui.painter_at(f), f.center(), MISSING_TEXT, 10.5, MISSING_RED),
+        Body::Plugin(dev) if dev.imp.health() != Health::Running => {
+            let health = dev.imp.health();
+            let (text, colour) = match health.trouble() {
+                None => (LOADING_TEXT.into(), style::col(t.dim)),
+                Some(what) if matches!(health, Health::Restarting(_)) => (what.replacen(", ", "\n", 1), MISSING_RED),
+                Some(what) => (
+                    format!("{}\n(click to reload)", what.replacen(", ", "\n", 1)),
+                    MISSING_RED,
+                ),
+            };
+            centred_lines(&ui.painter_at(area), area.center(), &text, 10.5, colour);
+            if body.clicked() && matches!(health, Health::Crashed(_) | Health::NotAnswering) {
+                dev.imp.reload();
+            }
+        }
         Body::Plugin(dev) => {
             let open = dev.imp.editor_open();
             let text = if open {
@@ -906,8 +968,16 @@ fn device_body(app: &mut App, ui: &mut egui::Ui, id: Id, f: Rect, loc: DevLoc, v
     }
 }
 
-fn context_menu(app: &mut App, resp: &Response, loc: DevLoc, rack: bool) {
+fn context_menu(app: &mut App, resp: &Response, loc: DevLoc, body: &Body) {
+    let rack = matches!(body, Body::Rack);
     resp.context_menu(|ui| {
+        if let Body::Plugin(dev) = body
+            && dev.imp.health().trouble().is_some()
+            && ui.button("Reload").clicked()
+        {
+            dev.imp.reload();
+            ui.close();
+        }
         let items = [
             ("Move Left", true, Cmd::MoveDev(loc, -1)),
             ("Move Right", true, Cmd::MoveDev(loc, 1)),

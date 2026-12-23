@@ -19,6 +19,7 @@ use super::{CLIENT_NAME, Dev, Info, MAX_CH, MAX_EVENTS, channel_msg, denormals_o
 use crate::engine::{EngineHandle, Ports};
 use crate::midi::Shared;
 use crate::model::AudioCfg;
+use crate::plugin::isolated;
 use jack::{
     AsyncClient, AudioIn, AudioOut, Client, ClientOptions, ClientStatus, Control, Frames, MidiIn, NotificationHandler,
     Port, PortFlags, PortId, ProcessHandler, ProcessScope, Unowned,
@@ -286,7 +287,7 @@ fn recycle_out(mut v: Vec<&mut [f32]>) -> Vec<&'static mut [f32]> {
 }
 
 impl ProcessHandler for Proc {
-    fn process(&mut self, _: &Client, ps: &ProcessScope) -> Control {
+    fn process(&mut self, client: &Client, ps: &ProcessScope) -> Control {
         denormals_off();
         if let Some(mut s) = self.st.slots.try_lock()
             && s.retired.is_none()
@@ -349,7 +350,9 @@ impl ProcessHandler for Proc {
         }
 
         // `process` clears every output first, so ports the engine does not write are silent.
+        isolated::callback_begin(ps.frames_since_cycle_start(), frames, client.sample_rate() as f64);
         self.engine.engine.lock().process(&ins, &mut outs, frames, &self.events);
+        isolated::callback_end();
 
         self.ins = recycle_in(ins);
         self.outs = recycle_out(outs);

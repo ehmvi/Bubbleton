@@ -479,6 +479,7 @@ struct Shared {
     sidechain: AtomicBool,
     routed: AtomicBool,
     has_editor: bool,
+    instrument: bool,
     service: AtomicU64,
 }
 
@@ -818,6 +819,9 @@ impl Processor for Clap {
     fn has_editor(&self) -> bool {
         self.0.has_editor
     }
+    fn is_instrument(&self) -> bool {
+        self.0.instrument
+    }
     fn is_busy(&self) -> bool {
         self.0.data.wake.swap(false, Acquire)
     }
@@ -836,6 +840,18 @@ impl Processor for Clap {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+}
+
+/// Whether the descriptor lists the feature "instrument".
+fn is_instrument(d: &Descriptor) -> bool {
+    if d.features.is_null() {
+        return false;
+    }
+    // SAFETY: a null-terminated array of C strings, bounded against a missing end.
+    (0..64)
+        .map(|i| unsafe { *d.features.add(i) })
+        .take_while(|f| !f.is_null())
+        .any(|f| text(f) == "instrument")
 }
 
 /// Instantiate the requested descriptor, falling back to the first for old
@@ -883,6 +899,7 @@ fn load_here(path: &str, cid: &str) -> Result<Loaded, String> {
         sidechain: AtomicBool::new(false),
         routed: AtomicBool::new(false),
         has_editor: p.gui().is_some(),
+        instrument: is_instrument(desc),
         service: AtomicU64::new(0),
     });
     let weak = Arc::downgrade(&s);

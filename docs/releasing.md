@@ -2,6 +2,23 @@
 
 Changes reach users when a maintainer pushes a new version tag. A push to `main` runs CI. Contributors can merge fixes and test the mixer between releases.
 
+## Choose the number and the moment
+
+Bubbleton follows [Semantic Versioning](https://semver.org/). The notes under **Unreleased** decide the number:
+
+| Notes | Next version after 0.2.0 |
+| --- | --- |
+| Only **Fixed** or **Security** | `0.2.1` |
+| Anything **Added**, **Changed**, **Deprecated** or **Removed** | `0.3.0` |
+| The first version whose features and session format are declared stable | `1.0.0` |
+
+- Release small and often: one feature that is finished, tested and merged is enough for a version. Don't collect several.
+- Release a fix for a crash, lost settings or broken sound on its own, as soon as CI passes. Smaller fixes can wait for the next version.
+- Publish a pre-release such as `0.3.0-rc.1` first when a change needs testing on other people's machines.
+- Never skip a number, and never add one after the fact.
+
+`tools/release.sh` refuses a number that doesn't follow the last version or its notes.
+
 ## Prepare a version
 
 1. Review **Unreleased** in [CHANGELOG.md](../CHANGELOG.md). For in-app highlights, prepend versioned entries to `CHANGELOG` in [dialogs.rs](../src/ui/dialogs.rs). Keep older entries for users who skip versions.
