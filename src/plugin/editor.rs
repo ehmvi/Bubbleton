@@ -468,6 +468,7 @@ pub fn raise(win: WinId) {
 /// for the plugin thread without waiting, so a busy plugin cannot block the caller. Does
 /// nothing before the plugin thread or the X connection exists.
 pub fn hide_all() {
+    super::isolated::show_editors(false);
     if host_thread::started() {
         host_thread::post(|| {
             with_x(hide_all_here);
@@ -479,6 +480,7 @@ pub fn hide_all() {
 /// not the ones closed since (they are gone), nor ones opened since (their own `show` mapped
 /// them). Any thread, like [`hide_all`].
 pub fn show_all() {
+    super::isolated::show_editors(true);
     if host_thread::started() {
         host_thread::post(|| {
             with_x(show_all_here);

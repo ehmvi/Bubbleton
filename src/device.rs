@@ -74,6 +74,32 @@ pub enum DevKind {
     Clap,
 }
 
+/// How a device is doing. Only a plugin in a process of its own is ever not `Running`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Health {
+    Running,
+    /// Its plugin takes long to load. The device is bypassed until then.
+    Loading,
+    /// Its plugin ended, as described, and is being started again.
+    Restarting(String),
+    /// Its plugin ended again. The device stays bypassed until [`Processor::reload`].
+    Crashed(String),
+    /// Sound still passes, but the rest of the plugin does not react.
+    NotAnswering,
+}
+
+impl Health {
+    /// What to tell the user, if anything.
+    pub fn trouble(&self) -> Option<String> {
+        match self {
+            Health::Running | Health::Loading => None,
+            Health::Restarting(how) => Some(format!("{how}, starting it again")),
+            Health::Crashed(how) => Some(how.clone()),
+            Health::NotAnswering => Some("does not respond, but its sound goes on".into()),
+        }
+    }
+}
+
 pub trait Processor: Send + Sync {
     /// Sets the sample rate and the largest block `process` will be given, and resets the
     /// audio state. See the module docs for when this may be called.
@@ -117,6 +143,15 @@ pub trait Processor: Send + Sync {
     fn editor_open(&self) -> bool {
         false
     }
+    /// Makes sound of its own from MIDI, instead of changing its input.
+    fn is_instrument(&self) -> bool {
+        false
+    }
+    fn health(&self) -> Health {
+        Health::Running
+    }
+    /// Starts a plugin again that crashed or does not answer, with its last known state.
+    fn reload(&self) {}
     /// For built-in panels that need access beyond the parameter list.
     fn as_any(&self) -> &dyn Any;
 }
@@ -198,6 +233,16 @@ pub fn is_vst3_path(path: &str) -> bool {
     b.len() >= 5 && b[b.len() - 5..].eq_ignore_ascii_case(b".vst3")
 }
 
+fn plugin_kind(path: &str) -> DevKind {
+    if is_clap_path(path) {
+        DevKind::Clap
+    } else if is_vst3_path(path) {
+        DevKind::Vst3
+    } else {
+        DevKind::Vst2
+    }
+}
+
 /// Creates a built-in or hosted plugin, preserving the saved name when present.
 /// VST and built-ins restore state before prepare. CLAP restores it after
 /// activation. Rack descriptions must be handled by the chain loader.
@@ -220,12 +265,18 @@ pub fn load(desc: &PluginDesc, sr: f64, max_block: usize) -> Result<DeviceRef, S
                 imp,
             },
         )
-    } else if is_clap_path(path) {
-        (DevKind::Clap, crate::plugin::clap::load(path, &desc.cid)?)
-    } else if is_vst3_path(path) {
-        (DevKind::Vst3, crate::plugin::vst3::load(path, &desc.cid)?)
     } else {
-        (DevKind::Vst2, crate::plugin::vst2::load(path)?)
+        let kind = plugin_kind(path);
+        #[cfg(target_os = "linux")]
+        if crate::plugin::isolated::enabled() {
+            return crate::plugin::isolated::load(desc, kind, sr, max_block);
+        }
+        let loaded = match kind {
+            DevKind::Clap => crate::plugin::clap::load(path, &desc.cid)?,
+            DevKind::Vst3 => crate::plugin::vst3::load(path, &desc.cid)?,
+            _ => crate::plugin::vst2::load(path)?,
+        };
+        (kind, loaded)
     };
     let dev = Device {
         path: desc.path.clone(),
@@ -444,6 +495,17 @@ pub fn for_each(live: &[Live], f: &mut dyn FnMut(&DeviceRef)) {
             Live::Rack(chains) => chains.iter().flatten().flatten().for_each(&mut *f),
         }
     }
+}
+
+/// The first plugin of a chain that is in trouble: its name and what happened.
+pub fn trouble(live: &[Live]) -> Option<(String, String)> {
+    let mut found = None;
+    for_each(live, &mut |d| {
+        if found.is_none() {
+            found = d.imp.health().trouble().map(|what| (d.name.clone(), what));
+        }
+    });
+    found
 }
 
 /// Closes every open editor of a chain.

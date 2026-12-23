@@ -1,7 +1,7 @@
 //! Bottom device panel: strip tab, device tiles, rack tile and chain rows, drop zones, drag
 //! reorder, context menus. Spec: `ui-devices`.
 use super::{App, BrowserTarget, Channel, Cmd, DevLoc, panels, style, widgets};
-use crate::device::{DevKind, DeviceRef, Live};
+use crate::device::{DevKind, DeviceRef, Health, Live};
 use crate::dsp::gain::{FADER_UNITY, fader_db, fader_pos};
 use crate::model::{PALETTE, Target};
 use eframe::egui::{
@@ -40,6 +40,7 @@ pub const GAP: f32 = 6.0;
 /// Colour of the "Plugin not found" text. Not a theme colour in the original.
 const MISSING_RED: Color32 = Color32::from_rgb(230, 90, 80);
 const MISSING_TEXT: &str = "Plugin not found\n(right-click to delete)";
+const LOADING_TEXT: &str = "Loading...";
 const UNLOADED_TEXT: &str = "Off: unloaded to free memory\n(switch on to load it)";
 const DROP_TEXT: &str = "Drop Audio Effects Here\n(click to browse plugins or add a Rack)";
 
@@ -782,13 +783,12 @@ fn device_tile(app: &mut App, ui: &mut egui::Ui, ctx: &RowCtx, r: Rect, loc: Dev
     }
     let painter = ui.painter().clone();
     painter.rect_filled(r, 3.0, style::col(t.strip_bg));
-    let is_rack = matches!(v.body, Body::Rack);
     if resp.double_clicked() {
         app.queue(Cmd::ToggleDevFold(loc));
     } else if resp.clicked() {
         app.queue(click_command(ui, loc));
     }
-    context_menu(app, &resp, loc, is_rack);
+    context_menu(app, &resp, loc, &v.body);
     if v.folded {
         let clip = Rect::from_min_max(pos2(r.left(), r.top() + 20.0), r.max);
         let galley = painter.layout(v.name.clone(), style::mono(11.5), style::col(t.text), 140.0);
@@ -862,7 +862,7 @@ fn device_body(app: &mut App, ui: &mut egui::Ui, id: Id, f: Rect, loc: DevLoc, v
         }
     }
     let body = ui.interact(area, id.with("body"), Sense::click());
-    context_menu(app, &body, loc, matches!(v.body, Body::Rack));
+    context_menu(app, &body, loc, &v.body);
     if body.clicked() {
         app.queue(click_command(ui, loc));
     }
@@ -871,6 +871,21 @@ fn device_body(app: &mut App, ui: &mut egui::Ui, id: Id, f: Rect, loc: DevLoc, v
         Body::Rack => {}
         Body::Unloaded => centred_lines(&ui.painter_at(f), f.center(), UNLOADED_TEXT, 9.5, style::col(t.dim)),
         Body::Missing => centred_lines(&ui.painter_at(f), f.center(), MISSING_TEXT, 10.5, MISSING_RED),
+        Body::Plugin(dev) if dev.imp.health() != Health::Running => {
+            let health = dev.imp.health();
+            let (text, colour) = match health.trouble() {
+                None => (LOADING_TEXT.into(), style::col(t.dim)),
+                Some(what) if matches!(health, Health::Restarting(_)) => (what.replacen(", ", "\n", 1), MISSING_RED),
+                Some(what) => (
+                    format!("{}\n(click to reload)", what.replacen(", ", "\n", 1)),
+                    MISSING_RED,
+                ),
+            };
+            centred_lines(&ui.painter_at(area), area.center(), &text, 10.5, colour);
+            if body.clicked() && matches!(health, Health::Crashed(_) | Health::NotAnswering) {
+                dev.imp.reload();
+            }
+        }
         Body::Plugin(dev) => {
             let open = dev.imp.editor_open();
             let text = if open {
@@ -906,8 +921,16 @@ fn device_body(app: &mut App, ui: &mut egui::Ui, id: Id, f: Rect, loc: DevLoc, v
     }
 }
 
-fn context_menu(app: &mut App, resp: &Response, loc: DevLoc, rack: bool) {
+fn context_menu(app: &mut App, resp: &Response, loc: DevLoc, body: &Body) {
+    let rack = matches!(body, Body::Rack);
     resp.context_menu(|ui| {
+        if let Body::Plugin(dev) = body
+            && dev.imp.health().trouble().is_some()
+            && ui.button("Reload").clicked()
+        {
+            dev.imp.reload();
+            ui.close();
+        }
         let items = [
             ("Move Left", true, Cmd::MoveDev(loc, -1)),
             ("Move Right", true, Cmd::MoveDev(loc, 1)),

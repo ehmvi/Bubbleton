@@ -13,6 +13,14 @@ fn run() {
     if mode.as_ref().is_some_and(|a| a == bubbleton::plugin::scan::SCAN_ARG) {
         bubbleton::plugin::scan::scan_child_main();
     }
+    // A plugin's own process (see `plugin::isolated`).
+    #[cfg(target_os = "linux")]
+    if mode
+        .as_ref()
+        .is_some_and(|a| a == bubbleton::plugin::isolated::HOST_ARG)
+    {
+        bubbleton::plugin::isolated::child::main();
+    }
     if mode.is_some_and(|a| a == bubbleton::plugin::scan::PROBE_ARG) {
         bubbleton::plugin::scan::probe_child_main(args.next());
     }
@@ -22,5 +30,7 @@ fn run() {
     unsafe {
         libc::pthread_setname_np(libc::pthread_self(), c"Bubbleton".as_ptr());
     }
+    #[cfg(target_os = "linux")]
+    bubbleton::plugin::isolated::enable(None);
     bubbleton::shell::run();
 }

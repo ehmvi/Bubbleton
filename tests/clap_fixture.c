@@ -1,10 +1,17 @@
 // Minimal independent C peer for the CLAP ABI tests. One live instance at a time.
+// A copy whose path contains "Hostile" is a different plugin, which crashes or freezes on
+// command (see the end of this file).
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <signal.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <sys/mman.h>
 
 typedef struct Host Host;
 typedef struct Plugin Plugin;
@@ -261,15 +268,148 @@ static const Plugin *create(const Factory *f, const Host *h, const char *id) {
     plugin.desc = &descriptors[!mono];
     return &plugin;
 }
+
+// The hostile plugin. `<path>.cmd` is a file of three little-endian uint32: the place, the
+// fault, and a count of faults that fired. An outside program maps it and writes the fault
+// first, then the place, so a fault starts at an exact block. A copy named "HostileSynth" is
+// an instrument (no input, a steady tone). The effect halves its input, 64 samples late.
+enum { P_NONE, P_PROCESS, P_MAIN, P_EDITOR, P_LOAD, P_THREAD, P_STATE, P_ACTIVATE, P_RESET };
+enum { F_NONE, F_SEGV, F_ABORT, F_EXIT, F_HEAP, F_LOOP, F_SLOW, F_BLOCK };
+enum { DELAY = 64 };
+static volatile uint32_t *hostile;
+static bool hostile_synth, shown;
+static double hostile_rate, phase;
+static float line[2][DELAY];
+static unsigned line_at;
+static uint8_t hostile_gain = 128;
+
+static void fault(uint32_t place) {
+    if (!hostile || hostile[0] != place) return;
+    uint32_t what = hostile[1];
+    // One shot, so a reloaded plugin works again. A fault of 0x100 and above stays armed.
+    if (what < 0x100) hostile[0] = P_NONE;
+    hostile[2]++;
+    __sync_synchronize();
+    switch (what & 0xff) {
+      case F_SEGV: *(volatile int *)8 = 1; break;
+      case F_ABORT: abort();
+      case F_EXIT: exit(3);
+      case F_HEAP: {
+          // Overrun a small block far into its neighbours, then keep using the heap.
+          char *block = malloc(24);
+          for (volatile char *c = block; c < block + 16384; c++) *c = 0x5a;
+          for (int i = 0; i < 4096; i++) free(malloc(16 + i));
+          free(block);
+          break;
+      }
+      case F_LOOP: for (volatile unsigned i = 0;; i++) {}
+      case F_SLOW: usleep(20000); break;
+      case F_BLOCK: for (;;) pause();
+    }
+}
+static void *own_thread(void *arg) {
+    for (;;) { usleep(2000); fault(P_THREAD); }
+}
+static bool h_init(const Plugin *p) {
+    fault(P_LOAD);
+    timers = host->extension(host,"clap.timer-support");
+    uint32_t id;
+    pthread_t t;
+    return timers && timers->add(host,20,&id) && !pthread_create(&t,NULL,own_thread,NULL);
+}
+static void h_destroy(const Plugin *p) {}
+static void h_timer(const Plugin *p, uint32_t id) { fault(P_MAIN); }
+static bool h_activate(const Plugin *p, double rate, uint32_t min, uint32_t max) {
+    fault(P_ACTIVATE);
+    hostile_rate = rate;
+    memset(line,0,sizeof(line));
+    return true;
+}
+static void h_deactivate(const Plugin *p) {}
+static bool h_start(const Plugin *p) { return true; }
+static void h_stop(const Plugin *p) {}
+static uint32_t h_latency(const Plugin *p) { return hostile_synth ? 0 : DELAY; }
+static uint32_t h_ports(const Plugin *p, bool input) { return !(input && hostile_synth); }
+static bool h_port(const Plugin *p, uint32_t i, bool input, Port *out) { out->channels = 2; return true; }
+static bool h_save(const Plugin *p, const Writer *s) { fault(P_STATE); return s->write(s,&hostile_gain,1) == 1; }
+static bool h_load(const Plugin *p, const Reader *s) { return s->read(s,&hostile_gain,1) == 1; }
+static int32_t h_process(const Plugin *p, const Process *b) {
+    if (hostile && hostile[0] == P_RESET) { hostile[0] = P_NONE; phase = 0; }
+    fault(P_PROCESS);
+    float g = hostile_gain / 256.0f, **out = b->out->data;
+    for (uint32_t i = 0; i < b->frames; i++) {
+        if (hostile_synth) {
+            out[0][i] = out[1][i] = g * (float)sin(phase);
+            phase = fmod(phase + 6.283185307179586 * 440 / hostile_rate, 6.283185307179586);
+            continue;
+        }
+        for (int c = 0; c < 2; c++) {
+            float in = b->in->data[c][i];
+            out[c][i] = g * line[c][line_at];
+            line[c][line_at] = in;
+        }
+        line_at = (line_at + 1) % DELAY;
+    }
+    return 1;
+}
+// clap.gui, with an empty window: the host's own frame is enough to be closed or to freeze.
+static bool g_api(const Plugin *p, const char *api, bool floating) { return !floating; }
+static bool g_preferred(const Plugin *p, const char **api, bool *floating) { return false; }
+static bool g_create(const Plugin *p, const char *api, bool floating) { return true; }
+static void g_destroy(const Plugin *p) { shown = false; }
+static bool g_scale(const Plugin *p, double scale) { return false; }
+static bool g_size(const Plugin *p, uint32_t *w, uint32_t *h) { *w = 320; *h = 200; return true; }
+static bool g_no(const Plugin *p) { return false; }
+static bool g_parent(const Plugin *p, const void *window) { return true; }
+static void g_title(const Plugin *p, const char *title) {}
+static bool g_show(const Plugin *p) { shown = true; fault(P_EDITOR); return true; }
+static bool g_hide(const Plugin *p) { shown = false; return true; }
+
+static const void *h_extension(const Plugin *p, const char *id) {
+    static const void *ports[] = {h_ports,h_port}, *state[] = {h_save,h_load}, *delay[] = {h_latency};
+    static const void *timer[] = {h_timer};
+    static const void *gui[] = {g_api,g_preferred,g_create,g_destroy,g_scale,g_size,g_no,g_no,g_no,g_no,
+                                g_parent,g_no,g_title,g_show,g_hide};
+    if (!strcmp(id,"clap.audio-ports")) return ports;
+    if (!strcmp(id,"clap.state")) return state;
+    if (!strcmp(id,"clap.latency")) return delay;
+    if (!strcmp(id,"clap.timer-support")) return timer;
+    if (!strcmp(id,"clap.gui")) return gui;
+    return NULL;
+}
+static const char *effect_features[] = {"audio-effect",NULL}, *synth_features[] = {"instrument",NULL};
+static Descriptor hostile_descriptor = {{1,2,0}, "org.example.hostile", "Hostile"};
+static uint32_t h_count(const Factory *f) { return 1; }
+static const Descriptor *h_get(const Factory *f, uint32_t i) { return i ? NULL : &hostile_descriptor; }
+static const Plugin *h_create(const Factory *f, const Host *h, const char *id) {
+    static Plugin plugin = {&hostile_descriptor,NULL,h_init,h_destroy,h_activate,h_deactivate,h_start,h_stop,
+                            NULL,h_process,h_extension,NULL};
+    host = h;
+    return &plugin;
+}
+static bool enter_hostile(const char *path) {
+    char cmd[4200];
+    snprintf(cmd,sizeof(cmd),"%s.cmd",path);
+    int fd = open(cmd,O_RDWR);
+    void *map = fd < 0 ? MAP_FAILED : mmap(NULL,12,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+    if (map != MAP_FAILED) hostile = map;
+    hostile_synth = strstr(path,"HostileSynth") != NULL;
+    hostile_descriptor.features = hostile_synth ? synth_features : effect_features;
+    return true;
+}
+
+static bool is_hostile;
 static bool enter(const char *path) {
+    is_hostile = strstr(path,"Hostile") != NULL;
+    if (is_hostile) return enter_hostile(path);
     if (strstr(path,"Crash.clap")) raise(SIGKILL);
     if (log_path[0] || !strstr(path,"Gain.CLAP")) return false;
     snprintf(log_path,sizeof(log_path),"%s.events",path);
     return true;
 }
 static const void *factory(const char *id) {
-    static const Factory f = {count,get,create};
-    return strcmp(id,"clap.plugin-factory") ? NULL : &f;
+    static const Factory f = {count,get,create}, h = {h_count,h_get,h_create};
+    return strcmp(id,"clap.plugin-factory") ? NULL : is_hostile ? &h : &f;
 }
 const struct {
     uint32_t version[3];

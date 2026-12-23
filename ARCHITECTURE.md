@@ -24,6 +24,7 @@ has to keep.
 | `plugin::vst3`, `vst3_host` | VST3 hosting |
 | `plugin::clap`, `clap_abi`, `clap_host` | CLAP 1.2 devices, C interface and host callbacks |
 | `plugin::scan` | plugin scan and cache |
+| `plugin::isolated` | Linux: each plugin in a process of its own, behind the `Processor` trait. `shared` is the memory and the messages, `child` the plugin's process, `rt` the audio thread's side |
 | `shell::*` | single instance, `--tray`, tray icon, show/hide loop, autostart, icon |
 | `ui::*` | everything drawn, and the application state `ui::App` |
 | `ui::device_windows` | immediate egui viewports for built-in editors, one per live device |
@@ -34,7 +35,7 @@ has to keep.
 | `ui::ops::clipboard`, `ui::ops::selection` | internal copy, cut and paste of devices and strips; device focus, Shift range and Ctrl set |
 
 Threads: main/UI thread (egui, `ui::App`), audio callback (engine), MIDI mapping thread,
-Linux plugin and tray threads, instance-socket thread, short-lived workers (plugin loader for
+Linux plugin, plugin watcher and tray threads, instance-socket thread, short-lived workers (plugin loader for
 every external plugin: start-up, presets, undo, switching on, inserting, pasting, duplicating
 and racks, built-ins still load at once; scan; RL-EQ plan builds; on Linux the reader of removed
 plugins' states for undo).
@@ -121,6 +122,7 @@ Shared state between threads:
    thread. VST3 gets an `IRunLoop`. CLAP gets the X11 parent, timer and file descriptor
    support. The plugin thread services CLAP callbacks, restarts and parameter flushes
    even with the editor closed.
+   All of this runs inside the plugin's own process.
 7. **Hide to tray** closes the window; "Show" creates it again (`eframe::run_native` is
    re-entered). The app state lives outside eframe and keeps ticking while hidden. The window
    close button and "Hide to Tray" both hide; only "Quit Bubbleton" quits. Minimising is left
@@ -172,7 +174,25 @@ Shared state between threads:
 16. **Look**: Bubbleton defaults to `Classic Dark` with `scanlines: 0` (built-in presets draw no
     CRT scanline overlay; imported theme files with `scanlines > 0` render them), and no donation
     link in the top bar.
-17. **Version**: Bubbleton has its own version number (`Cargo.toml`), stored in
+17. **Linux plugin isolation**: `main` calls `plugin::isolated::enable`, after which `device::load`
+    starts `bubbleton --host-plugin` for each plugin and returns a stand-in. The child calls
+    the same `device::load`, so VST2, VST3 and CLAP need no code of their own.
+    - A block crosses in shared memory and comes back within the same callback, with one futex
+      each way. The child's audio thread takes the priority of the mixer's, from RealtimeKit
+      where the user has no realtime limit.
+    - The wait ends at 90 % of the period, less the time the devices after it need. Past that,
+      or once the process is dead, an effect passes its input on, delayed by its latency, and an
+      instrument is silent. Every change is faded over 5 ms.
+    - A plugin that ended, or held a block for 2 s, is started again once with its last known
+      state. After a second failure it stays bypassed until Reload.
+    - A plugin whose main thread hangs keeps its sound. Calls to it wait 3 s once, then its last
+      known state is used.
+    - Processes start through `posix_spawn`. `fork` would make the mixer's pages copy on write,
+      and the audio thread would pay for it.
+    - Not covered: damage outside the process (the X server, the GPU driver, files) and
+      plugins whose instances share data inside one process.
+    - Library tests load plugins in the test process. `tests/isolation.rs` covers this module.
+18. **Version**: Bubbleton has its own version number (`Cargo.toml`), stored in
     `Session::seen_version`. On startup with an existing session, the "What's new" window shows
     only entries newer than `seen_version`.
 

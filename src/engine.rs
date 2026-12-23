@@ -1341,7 +1341,7 @@ fn run_slots(slots: &mut [RtSlot], l: &mut [f32], r: &mut [f32], taps: &[Taps]) 
 
 /// Sets FTZ (bit 15) and DAZ (bit 6) in MXCSR for the calling thread.
 #[cfg(target_arch = "x86_64")]
-fn set_ftz_daz() {
+pub(crate) fn set_ftz_daz() {
     let mut csr: u32 = 0;
     // SAFETY: stmxcsr/ldmxcsr only read/write the 4-byte local and the MXCSR register; setting
     // FTZ and DAZ changes denormal handling only.
@@ -1355,7 +1355,7 @@ fn set_ftz_daz() {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn set_ftz_daz() {}
+pub(crate) fn set_ftz_daz() {}
 
 impl Built {
     fn empty() -> Built {

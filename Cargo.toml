@@ -36,6 +36,7 @@ directories = "6"
 jack = "0.14"
 x11rb = "0.14"
 ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cpal = "0.18.2"

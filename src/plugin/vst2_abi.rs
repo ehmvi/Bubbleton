@@ -69,6 +69,7 @@ pub struct AEffect {
 pub const FLAG_HAS_EDITOR: i32 = 1 << 0;
 pub const FLAG_CAN_REPLACING: i32 = 1 << 4;
 pub const FLAG_PROGRAM_CHUNKS: i32 = 1 << 5;
+pub const FLAG_IS_SYNTH: i32 = 1 << 8;
 
 // Dispatcher opcodes (host to plugin).
 pub const EFF_OPEN: i32 = 0;

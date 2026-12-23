@@ -586,6 +586,10 @@ impl Processor for Vst2 {
         self.latency.load(Ordering::Relaxed)
     }
 
+    fn is_instrument(&self) -> bool {
+        self.flags & FLAG_IS_SYNTH != 0
+    }
+
     fn process_with_sidechain(&self, l: &mut [f32], r: &mut [f32], sc: Option<(&[f32], &[f32])>) {
         let Some(mut guard) = self.audio.try_lock() else { return };
         let a = &mut *guard;

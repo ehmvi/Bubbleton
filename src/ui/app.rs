@@ -111,6 +111,9 @@ pub struct State {
     pub(super) programs: programs::Programs,
     /// egui context of the current window, for re-styling after a dropped theme.
     ctx: Option<eframe::egui::Context>,
+    /// The plugin and strip the status last told about, while it is in trouble.
+    #[cfg(target_os = "linux")]
+    trouble: Option<String>,
     /// Where `save_session` writes; `None` = `paths::session_file()`. Set by tests.
     session_path: Option<std::path::PathBuf>,
     /// The last audio start failed for want of a server: when it was last looked for.
@@ -522,12 +525,37 @@ impl App {
             self.sync_sidechains();
         }
         crate::builtin::ircapture::ui_tick();
+        #[cfg(target_os = "linux")]
+        self.plugin_tick();
         self.flush_engine();
         // After the flush: a rebuild may have pruned maps of deleted strips.
         self.midi.set_maps(&self.sess.maps);
         self.core.history.pending |= self.dirty;
         if !self.loading && save_due(self.dirty, plugin_edited(), self.last_save.elapsed()) {
             self.save_session(false);
+        }
+    }
+
+    /// Tells when a plugin's process ended, and when the plugin runs again.
+    #[cfg(target_os = "linux")]
+    fn plugin_tick(&mut self) {
+        if !crate::plugin::isolated::poll() {
+            return;
+        }
+        let trouble = self.chans.iter().find_map(|c| {
+            let (plugin, what) = device::trouble(&c.live)?;
+            Some((format!("{plugin} on {}", c.s.name), what))
+        });
+        match trouble {
+            Some((who, what)) => {
+                self.status = format!("{who} {what}");
+                self.core.trouble = Some(who);
+            }
+            None => {
+                if let Some(who) = self.core.trouble.take() {
+                    self.status = format!("{who} runs again");
+                }
+            }
         }
     }
 
@@ -989,6 +1017,8 @@ impl App {
                 device::close_editors(l);
             }
             drop(lives);
+            #[cfg(target_os = "linux")]
+            crate::plugin::isolated::wait_closed();
         };
         #[cfg(target_os = "macos")]
         release();
