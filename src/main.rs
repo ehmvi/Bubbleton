@@ -21,8 +21,13 @@ fn run() {
     {
         bubbleton::plugin::isolated::child::main();
     }
-    if mode.is_some_and(|a| a == bubbleton::plugin::scan::PROBE_ARG) {
+    if mode.as_ref().is_some_and(|a| a == bubbleton::plugin::scan::PROBE_ARG) {
         bubbleton::plugin::scan::probe_child_main(args.next());
+    }
+    // Answered here, so that asking never opens a window or raises a running copy.
+    if mode.is_some_and(|a| a == "--version" || a == "-V") {
+        println!("bubbleton {}", bubbleton::model::VERSION);
+        return;
     }
     // Keep the lowercase launcher while showing the app name in Linux process monitors.
     #[cfg(target_os = "linux")]

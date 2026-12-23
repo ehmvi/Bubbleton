@@ -70,6 +70,7 @@ in `CLAP_PATH`.
 
 - `bubbleton` starts the mixer. If another copy is already running, it brings that window forward.
 - `bubbleton --tray` starts hidden in the tray on Linux (or minimized if no tray host exists).
+- `bubbleton --version` (or `-V`) prints the installed version and exits, even while another copy is running.
 - To run a second independent instance, give it a separate instance name and config/cache dirs:
 
 ```sh
