@@ -12,7 +12,7 @@ use crate::audio::{
 use crate::device::{self, DeviceRef, Live};
 use crate::engine::{Chain, Ports, RackSlot, Slot, StripCfg};
 use crate::midi;
-use crate::model::{self, Input, Map, Out, PluginDesc, Preset, Strip, Target};
+use crate::model::{self, Input, Map, Out, PluginDesc, Preset, Session, Strip, Target, Theme};
 use crate::persist;
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
@@ -432,6 +432,22 @@ fn wanted_extra(strips: &[&Strip], main_in: &str, main_out: &str) -> Vec<(String
     v
 }
 
+/// Sets the saved theme. A new install starts with Night, and saves it like a theme picked in
+/// Preferences; a session from an older version keeps the look it had. True when it set Night.
+fn start_theme(sess: &mut Session, existed: bool) -> bool {
+    if let Some(t) = persist::load_theme() {
+        super::style::set_theme(t);
+        return false;
+    }
+    if existed || crate::paths::theme_file().exists() {
+        return false;
+    }
+    super::style::set_theme(Theme::NIGHT);
+    let _ = persist::save_theme(&Theme::NIGHT);
+    sess.theme = "Night".to_string();
+    true
+}
+
 impl App {
     /// Start-up, without a window: theme, session, What's new decision, autostart first run,
     /// MIDI thread, plugin scan if the catalogue is empty. Plugins are loaded on a worker
@@ -441,15 +457,13 @@ impl App {
     // side-effect-free constructor.
     #[allow(clippy::new_without_default)]
     pub fn new() -> App {
-        if let Some(t) = persist::load_theme() {
-            super::style::set_theme(t);
-        }
-        let (sess, existed) = persist::load_session();
+        let (mut sess, existed) = persist::load_session();
+        let new_look = start_theme(&mut sess, existed);
         // Native Login Items are opt-in. Only Linux manages an autostart file.
-        let dirty = cfg!(target_os = "linux") && !sess.autostart_set;
+        let first_run = cfg!(target_os = "linux") && !sess.autostart_set;
         let mut app = App::blank(sess);
         #[cfg(target_os = "linux")]
-        if dirty {
+        if first_run {
             crate::shell::autostart::set(true);
             app.sess.autostart_set = true;
         } else if crate::shell::autostart::enabled() {
@@ -457,7 +471,7 @@ impl App {
             crate::shell::autostart::set(true);
         }
         app.init_whats_new(existed);
-        app.dirty = dirty;
+        app.dirty = first_run || new_look;
         midi::spawn(app.midi.clone(), app.engine.clone());
         // MIDI inputs are opened by `restart_audio` once audio runs.
         if app.sess.plugins.is_empty() {
@@ -1598,7 +1612,30 @@ pub(super) fn isolated_home() -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Kind, Session};
+    use crate::model::Kind;
+
+    #[test]
+    fn only_a_new_install_gets_night() {
+        if isolated_home().is_none() {
+            return;
+        }
+        let theme = super::super::style::theme;
+        // An older session that never picked a theme keeps the look it had.
+        let mut sess = Session::default();
+        assert!(!start_theme(&mut sess, true));
+        assert_eq!((theme(), sess.theme.as_str()), (Theme::CLASSIC_DARK, ""));
+        assert!(!crate::paths::theme_file().exists());
+        // A new install gets Night, and still has it at the next start.
+        assert!(start_theme(&mut sess, false));
+        assert_eq!((theme(), sess.theme.as_str()), (Theme::NIGHT, "Night"));
+        super::super::style::set_theme(Theme::DEFAULT);
+        assert!(!start_theme(&mut sess, true));
+        assert_eq!(theme(), Theme::NIGHT);
+        // A saved theme always wins.
+        persist::save_theme(&Theme::WARM_DARK).unwrap();
+        assert!(!start_theme(&mut Session::default(), false));
+        assert_eq!(theme(), Theme::WARM_DARK);
+    }
 
     #[test]
     fn reopening_midi_cleans_the_ticked_names() {

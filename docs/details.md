@@ -23,8 +23,8 @@ This page covers platform details, file locations, Nix setup, and known limits.
   freezes leaves the rest of the mix playing. It is started again once with its last settings,
   then stays bypassed until you click its tile. A red sign on the tile marks a plugin that crashed.
 - **Offline by design**: Bubbleton makes no network requests and has no automatic update check.
-- **Themes**: Bubbleton ships with `Classic Dark` (default), `Classic Light`, `Cool Dark`, and
-  `Warm Dark`, all with `scanlines: 0`. Custom `.json` theme files and Ableton Live `.ask` themes (Live 10
+- **Themes**: Bubbleton ships with `Night` (default for new installs), `Pearl`, `Classic Dark`,
+  `Classic Light`, `Cool Dark`, and `Warm Dark`, all with `scanlines: 0`. Custom `.json` theme files and Ableton Live `.ask` themes (Live 10
   and newer) can be dropped onto the window or placed in `Documents/Bubbleton/Themes`.
 
 ## Where files live

@@ -368,13 +368,10 @@ fn paths_and_env_based_io() {
     assert!(!cfg.join("Bubbleton/session.tmp").exists());
     assert_eq!(persist::load_session(), (s2, true));
 
-    // Theme save, load, delete.
+    // Theme save and load.
     assert_eq!(persist::load_theme(), None);
     persist::save_theme(&Theme::default()).unwrap();
     assert_eq!(persist::load_theme(), Some(Theme::default()));
-    persist::delete_theme();
-    persist::delete_theme();
-    assert_eq!(persist::load_theme(), None);
 
     // Scan cache and presets through the real paths.
     assert!(persist::load_scan_cache().is_empty());

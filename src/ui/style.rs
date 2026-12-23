@@ -8,7 +8,9 @@ use std::sync::RwLock;
 static THEME: RwLock<Theme> = RwLock::new(Theme::DEFAULT);
 
 /// Built-in theme presets offered in Preferences.
-pub const PRESETS: [(&str, Theme); 4] = [
+pub const PRESETS: [(&str, Theme); 6] = [
+    ("Night", Theme::NIGHT),
+    ("Pearl", Theme::PEARL),
     ("Classic Dark", Theme::CLASSIC_DARK),
     ("Classic Light", Theme::CLASSIC_LIGHT),
     ("Cool Dark", Theme::COOL_DARK),
@@ -324,7 +326,7 @@ mod tests {
 
     #[test]
     fn panel_brightness_selects_base_visuals() {
-        for ((name, preset), light) in PRESETS.into_iter().zip([false, true, false, false]) {
+        for ((name, preset), light) in PRESETS.into_iter().zip([false, true, false, true, false, false]) {
             assert_eq!(preset_name(&preset), name);
             assert_eq!(is_light(&preset), light, "{name}");
             assert_eq!(visuals(&preset).dark_mode, !light, "{name}");
