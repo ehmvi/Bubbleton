@@ -10,7 +10,7 @@ pub const MAX_FRAMES: usize = 8192;
 /// As many as `Processor::midi` takes.
 pub const MAX_MIDI: usize = 256;
 /// Largest message, a guard against a length made up by a damaged plugin process.
-const MAX_MESSAGE: usize = 1 << 30;
+const MAX_MESSAGE: usize = 1 << 28;
 
 /// The memory both processes map. The mixer trusts nothing in it: a plugin that writes over it
 /// can only spoil its own sound.
@@ -54,13 +54,21 @@ impl Map {
     pub fn create() -> std::io::Result<(Map, OwnedFd)> {
         // SAFETY: plain syscalls with checked results.
         let fd = unsafe {
-            let fd = libc::memfd_create(c"bubbleton-plugin".as_ptr(), libc::MFD_CLOEXEC);
+            let fd = libc::memfd_create(
+                c"bubbleton-plugin".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            );
             if fd < 0 {
                 return Err(Error::last_os_error());
             }
             OwnedFd::from_raw_fd(fd)
         };
         if unsafe { libc::ftruncate(fd.as_raw_fd(), size_of::<Block>() as libc::off_t) } < 0 {
+            return Err(Error::last_os_error());
+        }
+        // Memory cut short by the plugin's process would crash the mixer.
+        let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
             return Err(Error::last_os_error());
         }
         Ok((Map::open(&fd)?, fd))
@@ -268,6 +276,8 @@ mod tests {
         unsafe { *a.channel(3).add(MAX_FRAMES - 1) = 0.5 };
         assert_eq!(b.latency.load(Ordering::Relaxed), 7);
         assert_eq!(unsafe { *b.channel(3).add(MAX_FRAMES - 1) }, 0.5);
+        // The other process cannot take the memory away.
+        assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 0) }, -1);
     }
 
     fn soon() -> Option<Instant> {

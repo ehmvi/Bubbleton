@@ -23,6 +23,13 @@ pub fn main() -> ! {
     // SAFETY: a plain syscall, made before any thread starts. The mixer's watcher thread is
     // the parent, and lives as long as the mixer.
     unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+    // A logout sends these to every process at once. The mixer then still asks for the plugin's
+    // state, and closes it. A handler, unlike SIG_IGN, is not inherited by what a plugin starts.
+    extern "C" fn stay(_: libc::c_int) {}
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: a handler that does nothing.
+        unsafe { libc::signal(signal, stay as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+    }
     let code = match take_descriptors() {
         Ok((socket, memory)) => i32::from(serve(socket, memory).is_err()),
         Err(e) => {
@@ -231,8 +238,13 @@ fn follow_priority(priority: u32) {
     // since the answer comes over D-Bus.
     let _ = std::thread::Builder::new().name("rtkit".into()).spawn(move || {
         limit_rt(RTKIT_LIMIT);
-        if let Err(e) = ask_rtkit(tid) {
-            eprintln!("bubbleton: a plugin runs without realtime priority: {e}");
+        // It takes 25 requests in 20 s, and a session may have more plugins.
+        for _ in 0..5 {
+            match ask_rtkit(tid) {
+                Ok(()) => return,
+                Err(e) => eprintln!("bubbleton: a plugin has no realtime priority yet: {e}"),
+            }
+            std::thread::sleep(Duration::from_secs(20));
         }
     });
 }

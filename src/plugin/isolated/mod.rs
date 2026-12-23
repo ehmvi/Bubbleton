@@ -5,8 +5,8 @@
 //! for the plugin. Audio crosses in shared memory with one futex each way, inside the same
 //! callback, so it adds no latency. Everything else crosses on a socket ([`shared`]).
 //!
-//! The audio thread never waits past the time the callback has left ([`callback_begin`]). When
-//! a block does not come back in time the device passes its input on, delayed by the plugin's
+//! The audio thread waits no longer than the callback can afford ([`callback_begin`]). When a
+//! block does not come back in time the device passes its input on, delayed by the plugin's
 //! latency so that nothing jumps; an instrument falls silent. A plugin that died, or did not
 //! finish a block within [`FREEZE`], is started again once with its last known state. If it
 //! fails again it stays bypassed until [`Processor::reload`].
@@ -68,7 +68,7 @@ pub fn enabled() -> bool {
 }
 
 /// What a plugin's process is given to load.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Request {
     desc: PluginDesc,
     rate: f64,
@@ -152,15 +152,17 @@ impl Process {
         self.answer(&mut calls, end)
     }
 
-    /// The answer to the last request. Those to calls given up earlier are skipped.
+    /// The answer to the last request. Those to calls given up earlier are skipped, up to a
+    /// number no working plugin reaches.
     fn answer(&self, calls: &mut Calls, end: Instant) -> Result<Vec<u8>, NoAnswer> {
-        loop {
+        for _ in 0..1000 {
             let m = calls.reader.next(self.socket.as_fd(), Some(end));
             let m = m.map_err(|e| self.failure(e))?;
             if m.id == calls.last_id {
                 return Ok(m.bytes);
             }
         }
+        Err(NoAnswer::Late)
     }
 
     /// Whether the plugin has answered a call that was given up.
@@ -213,8 +215,8 @@ struct Shared {
     next: Mutex<Option<Arc<Process>>>,
     retired: Mutex<Option<Arc<Process>>>,
     health: Mutex<Health>,
-    /// The automatic restart was used. A reload by the user allows another.
-    retried: AtomicBool,
+    /// Automatic restarts left. A reload by the user allows one again.
+    restarts: AtomicU32,
     /// The last call to the plugin was not answered.
     mute: AtomicBool,
     /// The device was dropped.
@@ -223,6 +225,7 @@ struct Shared {
     late: AtomicU32,
     latency: AtomicUsize,
     has_editor: AtomicBool,
+    editor_open: AtomicBool,
     instrument: AtomicBool,
     sidechain: AtomicBool,
 }
@@ -253,12 +256,13 @@ pub fn load(desc: &PluginDesc, kind: DevKind, rate: f64, block: usize) -> Result
         next: Mutex::new(None),
         retired: Mutex::new(None),
         health: Mutex::new(Health::Loading),
-        retried: AtomicBool::new(false),
+        restarts: AtomicU32::new(1),
         mute: AtomicBool::new(false),
         closed: AtomicBool::new(false),
         late: AtomicU32::new(0),
         latency: AtomicUsize::new(0),
         has_editor: AtomicBool::new(false),
+        editor_open: AtomicBool::new(false),
         instrument: AtomicBool::new(false),
         sidechain: AtomicBool::new(false),
     });
@@ -316,13 +320,7 @@ impl Shared {
     /// Starts a process, loads the plugin with the last known state and hands it to the audio
     /// thread. Runs on a thread of its own.
     fn start(self: &Arc<Self>) -> Result<Loaded, Failure> {
-        let request = {
-            let w = self.want.lock();
-            Request {
-                desc: w.desc.clone(),
-                ..*w
-            }
-        };
+        let request = self.want.lock().clone();
         let process = match watcher().start(self) {
             Ok(p) => p,
             Err(e) => {
@@ -350,51 +348,75 @@ impl Shared {
             self.process.lock().take();
             return Err(Failure::Refused(e));
         }
-        // Settings changed while the plugin was loading.
-        let w = self.want.lock();
-        if (w.rate, w.block) != (request.rate, request.block) {
-            let bytes = serde_json::to_vec(&(w.rate, w.block)).unwrap_or_default();
-            let _ = process.ask(op::PREPARE, &bytes, CALL_LIMIT);
-        }
-        if w.desc.state != request.desc.state {
-            let bytes = crate::model::hex_decode(&w.desc.state);
-            let _ = process.ask(op::SET_STATE, &bytes, CALL_LIMIT);
-        }
-        if w.sidechain != request.sidechain {
-            process.tell(op::SIDECHAIN, &[w.sidechain.into()]);
-        }
-        process.loaded.store(true, Release);
-        drop(w);
         self.has_editor.store(loaded.has_editor, Relaxed);
         self.instrument.store(loaded.instrument, Relaxed);
+        self.catch_up(&process, request);
         if self.take_flags(&process) {
             super::clap::LATENCY_CHANGED.store(true, Release);
         }
-        self.mute.store(false, Relaxed);
-        // The audio thread only takes a process when it can give the old one back.
-        drop(self.retired.lock().take());
-        *self.next.lock() = Some(process);
-        self.set_health(Health::Running);
+        {
+            // The process may have ended meanwhile, and `failed` been here before.
+            let current = self.process.lock();
+            if !current.as_ref().is_some_and(|p| Arc::ptr_eq(p, &process)) {
+                return Err(Failure::Died);
+            }
+            self.mute.store(false, Relaxed);
+            // The audio thread only takes a process when it can give the old one back.
+            drop(self.retired.lock().take());
+            *self.next.lock() = Some(process);
+            self.set_health(Health::Running);
+        }
         if self.closed.load(Acquire) {
             self.close();
         }
         Ok(loaded)
     }
 
+    /// Sends what changed while the plugin was loading, then opens it to calls. `want` is not
+    /// held while the plugin works: the interface needs it.
+    fn catch_up(&self, process: &Process, mut has: Request) {
+        loop {
+            let want = {
+                let w = self.want.lock();
+                let same = (w.rate, w.block, w.sidechain) == (has.rate, has.block, has.sidechain);
+                if same && w.desc.state == has.desc.state {
+                    process.loaded.store(true, Release);
+                    return;
+                }
+                w.clone()
+            };
+            if (want.rate, want.block) != (has.rate, has.block) {
+                let bytes = serde_json::to_vec(&(want.rate, want.block)).unwrap_or_default();
+                let _ = process.ask(op::PREPARE, &bytes, CALL_LIMIT);
+            }
+            if want.desc.state != has.desc.state {
+                let bytes = crate::model::hex_decode(&want.desc.state);
+                let _ = process.ask(op::SET_STATE, &bytes, CALL_LIMIT);
+            }
+            if want.sidechain != has.sidechain {
+                process.tell(op::SIDECHAIN, &[want.sidechain.into()]);
+            }
+            has = want;
+        }
+    }
+
     /// A process of this device ended or froze. Called by the watcher.
     fn failed(self: &Arc<Self>, process: &Arc<Process>, how: String) {
-        {
-            let mut current = self.process.lock();
-            if self.closed.load(Acquire) || !current.as_ref().is_some_and(|p| Arc::ptr_eq(p, process)) {
-                return;
-            }
-            *current = None;
+        let mut current = self.process.lock();
+        if self.closed.load(Acquire) || !current.as_ref().is_some_and(|p| Arc::ptr_eq(p, process)) {
+            return;
         }
+        *current = None;
+        self.editor_open.store(false, Relaxed);
         eprintln!("bubbleton: {} {how}", self.name);
-        if self.retried.swap(true, AcqRel) {
-            self.set_health(Health::Crashed(how));
+        let again = self.restarts.try_update(AcqRel, Acquire, |n| n.checked_sub(1)).is_ok();
+        self.set_health(if again {
+            Health::Restarting(how)
         } else {
-            self.set_health(Health::Restarting(how));
+            Health::Crashed(how)
+        });
+        drop(current);
+        if again {
             self.restart();
         }
     }
@@ -425,6 +447,10 @@ impl Shared {
         let process = self.current()?;
         // Do not hold the window up again for a plugin that has not answered the last call.
         if self.mute.load(Relaxed) && !process.caught_up() {
+            if op != op::STATE {
+                // It follows once it reacts again.
+                process.tell(op, bytes);
+            }
             return None;
         }
         let answer = process.ask(op, bytes, CALL_LIMIT);
@@ -440,6 +466,8 @@ impl Shared {
 
     /// Copies what the plugin's process published. True when the latency changed.
     fn take_flags(&self, process: &Process) -> bool {
+        self.editor_open
+            .store(process.map.editor_open.load(Relaxed) != 0, Relaxed);
         let latency = (process.map.latency.load(Relaxed) as usize).min(MAX_LATENCY);
         self.sidechain
             .store(process.map.has_sidechain.load(Relaxed) != 0, Relaxed);
@@ -578,7 +606,7 @@ impl Processor for Isolated {
     }
 
     fn editor_open(&self) -> bool {
-        self.0.current().is_some_and(|p| p.map.editor_open.load(Relaxed) != 0)
+        self.0.editor_open.load(Relaxed)
     }
 
     fn is_instrument(&self) -> bool {
@@ -595,13 +623,14 @@ impl Processor for Isolated {
 
     fn reload(&self) {
         let s = &self.0;
-        s.retried.store(false, Release);
         let running = s.process.lock().clone();
         if let Some(p) = running {
-            // Not answering: the watcher sees it die and starts it again.
+            // The watcher sees it die and starts it again, which is one restart more.
+            s.restarts.store(2, Release);
             *p.end.lock() = "was reloaded".into();
             p.kill();
         } else if matches!(s.health.lock().clone(), Health::Crashed(_)) {
+            s.restarts.store(1, Release);
             s.set_health(Health::Loading);
             s.restart();
         }
@@ -782,6 +811,10 @@ fn reap(p: &Process) -> Option<String> {
     let mut status = 0;
     // SAFETY: our own child, reaped only here.
     let r = unsafe { libc::waitpid(p.pid, &mut status, libc::WNOHANG) };
+    if r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+        // The mixer was started with SIGCHLD ignored, and the kernel reaped it.
+        return Some("ended".into());
+    }
     if r != p.pid {
         return None;
     }

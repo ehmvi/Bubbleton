@@ -189,6 +189,47 @@ fn a_second_failure_leaves_it_bypassed_until_reload() {
 }
 
 #[test]
+fn a_reload_by_hand_leaves_the_automatic_restart() {
+    let Some(rig) = Rig::new("Hostile.clap") else { return };
+    let dev = rig.load("40");
+    play_until(&dev, 0.25);
+    dev.imp.reload();
+    play_until(&dev, 1.0);
+    play_until(&dev, 0.25);
+    rig.fail(PROCESS, SEGV);
+    play_until(&dev, 1.0);
+    play_until(&dev, 0.25);
+}
+
+/// A logout sends SIGTERM to all processes. The mixer must still get the plugins' last edits.
+#[test]
+fn a_plugin_outlives_the_signals_of_a_logout() {
+    let Some(rig) = Rig::new("Hostile.clap") else { return };
+    let dev = rig.load("40");
+    play_until(&dev, 0.25);
+    let me = std::process::id().to_string();
+    let mut told = 0;
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let stat = std::fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
+        // "pid (name) state parent ..."
+        let parent = stat.rsplit(") ").next().and_then(|s| s.split(' ').nth(1));
+        if parent == Some(me.as_str()) {
+            for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                // SAFETY: a child of this test.
+                unsafe { libc::kill(name.parse().unwrap(), signal) };
+            }
+            told += 1;
+        }
+    }
+    assert!(told > 0);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(block(&dev), [0.25; BLOCK]);
+    assert_eq!(dev.imp.state(), [0x40]);
+    assert_eq!(dev.imp.health(), Health::Running);
+}
+
+#[test]
 fn a_dead_instrument_is_silent() {
     let Some(rig) = Rig::new("HostileSynth.clap") else {
         return;
