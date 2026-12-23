@@ -19,6 +19,7 @@ done
 install -Dm644 README.md "$D/share/doc/bubbleton/README.md"
 install -Dm644 CHANGELOG.md "$D/share/doc/bubbleton/CHANGELOG.md"
 install -Dm644 docs/details.md "$D/share/doc/bubbleton/docs/details.md"
+install -Dm644 assets/fonts/LICENSE.md "$D/share/doc/bubbleton/SourceSans3-LICENSE.md"
 install -Dm644 docs/screenshot.png "$D/share/doc/bubbleton/docs/screenshot.png"
 tar -C dist --owner=0 --group=0 --numeric-owner --sort=name -czf "dist/$NAME.tar.gz" "$NAME"
 (cd dist && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256")

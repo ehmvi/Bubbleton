@@ -357,8 +357,8 @@ pub(super) fn unlit(t: &Theme) -> Color32 {
 /// counters of "0" and "8" stay about 6 pt wide. Below it, digits use the ordinary font.
 pub(super) const SEGMENT_MIN_H: f32 = 18.0;
 
-/// Height of a digit in the ordinary (Hack) font, as a share of its size.
-const DIGIT_EM: f32 = 0.73;
+/// Height of a digit in the ordinary font, as a share of its size (see `style::fonts`).
+const DIGIT_EM: f32 = 0.75;
 
 // Seven strokes in clockwise order from the top, then the middle bar.
 fn digits(p: &Painter, centre: Pos2, text: &str, h: f32, color: Color32) {
