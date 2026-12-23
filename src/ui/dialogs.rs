@@ -29,6 +29,12 @@ pub const WHATS_NEW_TITLE: &str = concat!("What's new in Bubbleton ", env!("CARG
 
 /// Bubbleton release notes, newest first. Keep older entries for users who skip releases.
 pub const CHANGELOG: &[(&str, &str, &str)] = &[
+    #[cfg(target_os = "linux")]
+    (
+        "0.3.0",
+        "Plugins that crash no longer stop the sound",
+        "Each plugin runs in a process of its own and is started again once if it crashes or freezes. A red sign on its tile tells you. Click the tile to reload a plugin that stays bypassed.",
+    ),
     (
         "0.2.0",
         "RL-EQ",
