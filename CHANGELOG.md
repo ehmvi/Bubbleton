@@ -6,6 +6,8 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-23
+
 ### Fixed
 
 - `bubbleton --version` (or `-V`) prints the installed version in the terminal instead of opening
