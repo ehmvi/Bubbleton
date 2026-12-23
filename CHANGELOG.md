@@ -12,6 +12,10 @@ What changed in each version of Bubbleton. The format follows
   shows the full-size icon while Bubbleton runs.
 - Two new themes, Night and Pearl. A new install starts with Night; yours keeps its colours. Reset
   to Default in Preferences now sets Night.
+- Text is set in Source Sans 3, included under the SIL Open Font License. Longer names fit in the
+  strips.
+- Quieter strips: the name in bold instead of a full-width colour header, fields without borders,
+  and meters in one neutral colour that turns amber above -6 dB and red on clip.
 
 ## [0.3.1] - 2026-12-23
 

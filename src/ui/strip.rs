@@ -1,6 +1,6 @@
 //! One mixer strip of any kind, and the MIDI Map Mode overlay.
 //! Spec: `ui-strip`, `midi` section 2.6.
-use super::style::{col, col_a, elide, mono, theme};
+use super::style::{bold, col, col_a, elide, is_light, mono, theme};
 use super::topbar::menu_item;
 use super::widgets::{self, BoxOut, TEXT_PT};
 use super::{Action, App, Cmd, ops};
@@ -22,12 +22,25 @@ pub const STRIP_W: f32 = 74.0;
 /// Width of the Master strip.
 pub const MASTER_W: f32 = 92.0;
 
-/// Normal VU meter fill colour (below -6 dB).
-const METER_GREEN: Color32 = Color32::from_rgb(76, 209, 128);
 /// Clip mark colour.
 const CLIP_RED: Color32 = Color32::from_rgb(255, 60, 40);
-/// Combo arrow colour is in `widgets::combo_frame`; header text is black.
-const HEADER_TEXT: Color32 = Color32::BLACK;
+/// Size of the strip name (14 pt in Source Sans 3).
+const NAME_PT: f32 = 12.25;
+/// Size of the loudness value (12 pt), and of its unit.
+const LUFS_PT: f32 = 10.5;
+const LUFS_UNIT_PT: f32 = 8.75;
+
+/// Meter colour below -6 dB: neutral, because colours name the sources.
+fn meter_colour(t: &crate::model::Theme) -> Color32 {
+    if is_light(t) {
+        Color32::from_rgb(122, 106, 148)
+    } else {
+        Color32::from_rgb(207, 196, 230)
+    }
+}
+
+/// Corner radius of the meter bars.
+const METER_ROUND: f32 = 2.0;
 
 /// Shared by all strips in one frame, including the Master and Returns.
 #[derive(Clone, Copy)]
@@ -66,10 +79,8 @@ pub struct Geo {
     pub cap_out: Pos2,
     pub out1: Rect,
     pub out2: Rect,
-    pub line1: f32,
     pub s0: f32,
     pub b: f32,
-    pub line2: f32,
     pub vol: Rect,
     pub pan: Rect,
     pub lufs: Rect,
@@ -81,7 +92,6 @@ pub struct Geo {
     pub h: f32,
     pub power: Rect,
     pub solo: Rect,
-    pub under: Rect,
 }
 
 impl Geo {
@@ -119,10 +129,8 @@ impl Geo {
             cap_out: pos2(x0 + 4.0, yy + 52.0),
             out1: r(x0 + 3.0, yy + 65.0, x1 - 3.0, yy + 81.0),
             out2: r(x0 + 3.0, yy + 83.0, x1 - 3.0, yy + 99.0),
-            line1: y0 + 125.0,
             s0,
             b,
-            line2: b - 3.0,
             vol,
             pan: if band.expanded {
                 Rect::from_center_size(pan.center(), vec2(22.0, 22.0))
@@ -137,7 +145,6 @@ impl Geo {
             h: fb - top,
             power: r(px, fb - 36.0, px + 14.0, fb - 22.0),
             solo: r(px, fb - 16.0, px + 14.0, fb - 2.0),
-            under: r(x0, y1 - 6.0, x1, y1),
         }
     }
 
@@ -245,7 +252,7 @@ pub fn frac_db(frac: f32) -> f32 {
 }
 
 /// Meter fill for a linear peak: `None` when at or below -70 dB, else
-/// `(fill_top, knee)` where green runs from `max(fill_top, knee)` to `fb` and amber from
+/// `(fill_top, knee)` where the neutral colour runs from `max(fill_top, knee)` to `fb` and amber from
 /// `fill_top` to `knee` when the level is above -6 dB.
 pub fn meter_fill(peak: f32, top: f32, fb: f32) -> Option<(f32, f32)> {
     if peak <= 0.0 {
@@ -291,6 +298,11 @@ fn header_colour(app: &App, i: usize) -> [u8; 3] {
         s.color
     };
     PALETTE[c % PALETTE.len()]
+}
+
+/// Where a caption is drawn: Source Sans 3 has more room above its letters than Hack had.
+fn caption(at: Pos2) -> Pos2 {
+    at - vec2(0.0, 2.5)
 }
 
 /// Letter of a Return: 'A' + index among the Returns.
@@ -484,7 +496,6 @@ pub(super) fn show_in_band(app: &mut App, ui: &mut egui::Ui, i: usize, rect: Rec
     let old = (selected && app.sel.len() >= 2).then(|| Snap::of(&app.chans[i].s));
     let sid = app.chans[i].s.id;
     let kind = app.chans[i].s.kind;
-    let hc = header_colour(app, i);
     let map_mode = app.map_mode;
     let edit = !map_mode;
     let id = |salt: &'static str| Id::unique(("strip", sid, salt));
@@ -511,20 +522,18 @@ pub(super) fn show_in_band(app: &mut App, ui: &mut egui::Ui, i: usize, rect: Rec
     }
     painter.rect_filled(rect, 0.0, col(if selected { t.strip_sel } else { t.strip_bg }));
 
-    draw_header(app, ui, i, &g, hc);
+    draw_header(app, ui, i, &g);
     draw_routing(app, ui, i, &g, edit, App::strip_sources);
     if let Some((plugin, what)) = crate::device::warning(&app.chans[i].live) {
         // The caption above the input is the one line a strip can spare.
         let line = Rect::from_min_max(pos2(g.x0, g.header.max.y), pos2(g.x1, g.in1.min.y));
         painter.rect_filled(line, 0.0, col(if selected { t.strip_sel } else { t.strip_bg }));
-        painter.text(g.cap_in, Align2::LEFT_TOP, &plugin, mono(TEXT_PT), CLIP_RED);
+        painter.text(caption(g.cap_in), Align2::LEFT_TOP, &plugin, mono(TEXT_PT), CLIP_RED);
         ui.interact(line, id("warning"), Sense::hover())
             .on_hover_text(format!("{plugin} {what}"));
     }
 
-    // Lines and send band.
-    painter.hline(g.x0..=g.x1, g.line1 + 0.5, Stroke::new(1.0, col(t.win_bg)));
-    painter.hline(g.x0..=g.x1, g.line2 + 0.5, Stroke::new(1.0, col(t.win_bg)));
+    // Send band.
     match kind {
         Kind::Track | Kind::Group => {
             let n = app.chans[i].s.sends.len().min(band.returns);
@@ -613,7 +622,6 @@ pub(super) fn show_in_band(app: &mut App, ui: &mut egui::Ui, i: usize, rect: Rec
         draw_solo(app, ui, i, &g, edit);
     }
 
-    painter.rect_filled(g.under, 0.0, col(hc));
     if let Some(old) = old {
         propagate(app, i, &old);
     }
@@ -694,15 +702,15 @@ fn pan_edit(pan: f32, o: &BoxOut) -> Option<f32> {
 /// Room for the name in a strip header: from its left inset (after a group's fold arrow) to
 /// the same inset on the right.
 fn header_name_width(g: &Geo, kind: Kind) -> f32 {
-    let left = if kind == Kind::Group { 15.0 } else { 3.0 };
+    let left = if kind == Kind::Group { 15.0 } else { 4.0 };
     (g.header.width() - left - 3.0).max(0.0)
 }
 
-fn draw_header(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, hc: [u8; 3]) {
+fn draw_header(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo) {
+    let ink = col(theme().text);
     let (sid, kind) = (app.chans[i].s.id, app.chans[i].s.kind);
     let clip = ui.clip_rect();
     let hp = ui.painter().with_clip_rect(clip.intersect(g.header));
-    hp.rect_filled(g.header, 0.0, col(hc));
     let resp = ui.interact(g.header, Id::unique(("strip", sid, "hdr")), Sense::click_and_drag());
     if super::browser::drag_pointer(ui, g.header).is_some() {
         hp.rect_stroke(g.header, 0.0, Stroke::new(2.0, col(theme().orange)), StrokeKind::Inside);
@@ -717,9 +725,9 @@ fn draw_header(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, hc: [u8; 3])
         Kind::Return => format!("{} {}", return_letter(app, i), app.chans[i].s.name),
         _ => app.chans[i].s.name.clone(),
     };
-    let name_x = if kind == Kind::Group { g.x0 + 15.0 } else { g.x0 + 3.0 };
+    let name_x = if kind == Kind::Group { g.x0 + 15.0 } else { g.x0 + 4.0 };
     // A name longer than the header ends with an ellipsis; the full name shows while renaming.
-    let name = elide(ui, &name, mono(11.0), header_name_width(g, kind));
+    let name = elide(ui, &name, bold(NAME_PT), header_name_width(g, kind));
     let renaming = matches!(app.rename, Some((r, _)) if r == i);
     if renaming {
         rename_field(app, ui, i, g);
@@ -728,8 +736,8 @@ fn draw_header(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, hc: [u8; 3])
             pos2(name_x, g.y0 + 10.0),
             Align2::LEFT_CENTER,
             &name,
-            mono(11.0),
-            HEADER_TEXT,
+            bold(NAME_PT),
+            ink,
         );
     }
     if resp.double_clicked() {
@@ -741,19 +749,14 @@ fn draw_header(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, hc: [u8; 3])
             let ghost = Rect::from_center_size(p, g.header.size());
             let layer = egui::LayerId::new(egui::Order::Tooltip, Id::unique("strip_drag_ghost"));
             let gp = ui.ctx().layer_painter(layer).with_clip_rect(ghost);
-            let c = |v: u8| (v as f32 * 0.75 + 0.5) as u8;
-            gp.rect_filled(
-                ghost,
-                0.0,
-                Color32::from_rgb(c(hc[0]), c(hc[1]), c(hc[2])).gamma_multiply(0.75),
-            );
+            gp.rect_filled(ghost, 5.0, col(theme().strip_sel).gamma_multiply(0.85));
             let nx = ghost.min.x + (name_x - g.x0);
             gp.text(
                 pos2(nx, ghost.center().y),
                 Align2::LEFT_CENTER,
                 &name,
-                mono(11.0),
-                HEADER_TEXT,
+                bold(NAME_PT),
+                ink,
             );
         }
     }
@@ -780,7 +783,7 @@ fn draw_header(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, hc: [u8; 3])
                 pos2(c.x, c.y + 3.0),
             ]
         };
-        hp.add(Shape::convex_polygon(pts, HEADER_TEXT, Stroke::NONE));
+        hp.add(Shape::convex_polygon(pts, ink, Stroke::NONE));
         let tri = Rect::from_center_size(c, vec2(14.0, 18.0));
         let tr = ui
             .interact(tri, Id::unique(("strip", sid, "fold")), Sense::click())
@@ -1017,7 +1020,7 @@ fn draw_routing(
 
     if kind == Kind::Track {
         let cap = if is_midi { "MIDI From" } else { "Audio From" };
-        p.text(g.cap_in, Align2::LEFT_TOP, cap, mono(TEXT_PT), col(t.text));
+        p.text(caption(g.cap_in), Align2::LEFT_TOP, cap, mono(TEXT_PT), col(t.dim));
         if is_midi {
             let r1 = widgets::combo_frame(ui, id("in1"), g.in1, "All Ins", edit);
             let inputs = app.sess.midi_in.clone();
@@ -1090,7 +1093,7 @@ fn draw_routing(
 
     let s = &app.chans[i].s;
     let cap = if kind == Kind::Master { "Main Out" } else { "Audio To" };
-    p.text(g.cap_out, Align2::LEFT_TOP, cap, mono(TEXT_PT), col(t.text));
+    p.text(caption(g.cap_out), Align2::LEFT_TOP, cap, mono(TEXT_PT), col(t.dim));
     let (out, out_dev) = (s.out, s.out_dev.clone());
     let pair = match out {
         Out::Ext(c) => Some(c),
@@ -1174,28 +1177,20 @@ fn draw_lufs(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo) {
         .painter()
         .with_clip_rect(ui.clip_rect().intersect(g.lufs.expand(1.0)));
     let r = g.lufs;
-    p.rect_filled(r, 1.0, col(t.field));
-    let sc = |v: u8| (v as f32 * 0.5 + 0.5) as u8;
-    p.rect_stroke(
-        r,
-        1.0,
-        Stroke::new(1.0, Color32::from_rgb(sc(t.dim[0]), sc(t.dim[1]), sc(t.dim[2]))),
-        StrokeKind::Inside,
-    );
     let l = app.chans[i].meter.lufs.get();
     let cx = r.center().x;
     p.text(
         pos2(cx - 2.0, r.center().y),
         Align2::RIGHT_CENTER,
         lufs_text(l),
-        mono(10.0),
-        col(t.amber),
+        mono(LUFS_PT),
+        col(t.text),
     );
     p.text(
         pos2(cx + 1.0, r.center().y),
         Align2::LEFT_CENTER,
         "LUFS",
-        mono(8.0),
+        mono(LUFS_UNIT_PT),
         col(t.dim),
     );
     let _ = ui
@@ -1242,14 +1237,15 @@ fn draw_fader(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, edit: bool) {
     let disp = app.chans[i].disp;
     for (k, &peak) in disp.iter().enumerate() {
         let bar = g.meter_bar(k);
-        p.rect_filled(bar, 0.0, col(t.field));
+        p.rect_filled(bar, METER_ROUND, col(t.field));
         if let Some((ft, knee)) = meter_fill(peak, g.top, g.fb) {
-            let green_top = ft.max(knee);
-            p.rect_filled(
-                Rect::from_min_max(pos2(bar.min.x, green_top), pos2(bar.max.x, g.fb)),
-                0.0,
-                METER_GREEN,
-            );
+            let below = Rect::from_min_max(pos2(bar.min.x, ft.max(knee)), pos2(bar.max.x, g.fb));
+            let round = egui::CornerRadius {
+                sw: METER_ROUND as u8,
+                se: METER_ROUND as u8,
+                ..Default::default()
+            };
+            p.rect_filled(below, round, meter_colour(&t));
             if ft < knee {
                 p.rect_filled(
                     Rect::from_min_max(pos2(bar.min.x, ft), pos2(bar.max.x, knee)),
@@ -1286,7 +1282,7 @@ fn draw_fader(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, edit: bool) {
         app.touch();
     }
     let y = g.pos_y(fader_pos(vol));
-    let hc = if resp.dragged() { t.orange } else { t.text };
+    let hc = if resp.dragged() { t.text } else { header_colour(app, i) };
     p.add(Shape::convex_polygon(
         vec![
             pos2(g.xm - 25.0, y - 5.0),
@@ -1489,10 +1485,8 @@ mod tests {
         assert_eq!(g.cap_out.y, 102.0);
         assert_eq!((g.out1.min.y, g.out1.max.y), (115.0, 131.0));
         assert_eq!((g.out2.min.y, g.out2.max.y), (133.0, 149.0));
-        assert_eq!(g.line1, 153.0);
         assert_eq!([g.row(0), g.row(1), g.row(2), g.row(3)], [156.0, 173.0, 190.0, 207.0]);
         assert_eq!(g.b, 230.0);
-        assert_eq!(g.line2, 227.0);
         assert_eq!((g.vol.min.x, g.vol.min.y, g.vol.max.y), (3.0, 232.0, 247.0));
         assert_eq!((g.lufs.min.y, g.lufs.max.y), (250.0, 264.0));
         assert_eq!(g.fader, Rect::from_min_max(pos2(19.0, 268.0), pos2(55.0, 608.0)));
@@ -1501,7 +1495,6 @@ mod tests {
         assert_eq!(g.meter_bar(1).min.x, 50.0);
         assert_eq!(g.power, Rect::from_min_max(pos2(57.5, 572.0), pos2(71.5, 586.0)));
         assert_eq!((g.solo.min.y, g.solo.max.y), (592.0, 606.0));
-        assert_eq!(g.under, Rect::from_min_max(pos2(0.0, 614.0), pos2(74.0, 620.0)));
         assert_eq!(g.send_bar(0), Rect::from_min_max(pos2(14.0, 156.0), pos2(70.0, 170.0)));
         assert_eq!(g.post_pre(1), Rect::from_min_max(pos2(44.0, 173.0), pos2(80.0, 187.0)));
         // Master: fader shifted by the extra width.
@@ -1509,7 +1502,7 @@ mod tests {
         assert_eq!(m.fader.min.x, 1036.0);
         // R = 2 and R = 5 (measured B values).
         let g2 = Geo::new(Rect::from_min_max(pos2(0.0, 28.0), pos2(74.0, 620.0)), 2);
-        assert_eq!((g2.line2, g2.b), (193.0, 196.0));
+        assert_eq!(g2.b, 196.0);
         let g5 = Geo::new(Rect::from_min_max(pos2(0.0, 28.0), pos2(74.0, 620.0)), 5);
         assert_eq!(g5.b, 247.0);
     }
