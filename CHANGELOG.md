@@ -6,6 +6,11 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- New icon: a pearl bubble with audio bars. On macOS the bubble sits on a dark plate, and the Dock
+  shows the full-size icon while Bubbleton runs.
+
 ## [0.3.1] - 2026-12-23
 
 ### Fixed

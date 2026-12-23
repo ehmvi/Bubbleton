@@ -13,7 +13,9 @@ rm -rf "$D" "dist/$NAME.tar.gz" "dist/$NAME.tar.gz.sha256"
 install -Dm755 "$BIN" "$D/bin/bubbleton"
 strip "$D/bin/bubbleton"
 install -Dm644 packaging/bubbleton.desktop "$D/share/applications/bubbleton.desktop"
-install -Dm644 packaging/bubbleton.png "$D/share/icons/hicolor/256x256/apps/bubbleton.png"
+for n in 16 22 24 32 48 64 128 256; do
+  install -Dm644 "packaging/icons/$n.png" "$D/share/icons/hicolor/${n}x$n/apps/bubbleton.png"
+done
 install -Dm644 README.md "$D/share/doc/bubbleton/README.md"
 install -Dm644 CHANGELOG.md "$D/share/doc/bubbleton/CHANGELOG.md"
 install -Dm644 docs/details.md "$D/share/doc/bubbleton/docs/details.md"
