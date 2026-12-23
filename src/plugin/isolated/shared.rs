@@ -140,7 +140,6 @@ pub mod op {
     pub const SIDECHAIN: u8 = 6;
     pub const HIDE: u8 = 7;
     pub const SHOW: u8 = 8;
-    pub const QUIT: u8 = 9;
 }
 
 /// `op, id, length, bytes`. The answer to a request carries its `op` and `id`.
@@ -281,7 +280,7 @@ mod tests {
         a.write_all(&[op::STATE, 5, 0, 0, 0, 3, 0, 0, 0, 1]).unwrap();
         let mut r = Reader::default();
         assert_eq!(r.next(b.as_fd(), soon()).unwrap_err().kind(), ErrorKind::TimedOut);
-        a.write_all(&[2, 3, op::QUIT]).unwrap();
+        a.write_all(&[2, 3, op::HIDE]).unwrap();
         let bytes = vec![1, 2, 3];
         // Data that already came is read even past the deadline.
         let late = Some(Instant::now());

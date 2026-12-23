@@ -19,6 +19,7 @@ mod shared;
 
 use crate::device::{DevKind, Device, DeviceRef, Health, Processor};
 use crate::model::PluginDesc;
+use crossbeam_channel::RecvTimeoutError;
 use parking_lot::Mutex;
 use rt::Audio;
 pub use rt::{callback_begin, callback_end};
@@ -218,6 +219,8 @@ struct Shared {
     mute: AtomicBool,
     /// The device was dropped.
     closed: AtomicBool,
+    /// Blocks bypassed because the plugin was late.
+    late: AtomicU32,
     latency: AtomicUsize,
     has_editor: AtomicBool,
     instrument: AtomicBool,
@@ -253,6 +256,7 @@ pub fn load(desc: &PluginDesc, kind: DevKind, rate: f64, block: usize) -> Result
         retried: AtomicBool::new(false),
         mute: AtomicBool::new(false),
         closed: AtomicBool::new(false),
+        late: AtomicU32::new(0),
         latency: AtomicUsize::new(0),
         has_editor: AtomicBool::new(false),
         instrument: AtomicBool::new(false),
@@ -270,8 +274,9 @@ pub fn load(desc: &PluginDesc, kind: DevKind, rate: f64, block: usize) -> Result
     let (name, cid) = match rx.recv_timeout(LOAD_PATIENCE) {
         Ok(Ok(found)) => found,
         Ok(Err(Failure::Refused(e))) => return Err(e),
+        Err(RecvTimeoutError::Disconnected) => return Err("the system allows no more threads".into()),
         // `start` reported the crash. Or the plugin is slow, and still loading.
-        Ok(Err(Failure::Died)) | Err(_) => Default::default(),
+        Ok(Err(Failure::Died)) | Err(RecvTimeoutError::Timeout) => Default::default(),
     };
     DEVICES.lock().push(Arc::downgrade(&shared));
     Ok(Arc::new(Device {
@@ -611,6 +616,13 @@ impl Drop for Isolated {
     fn drop(&mut self) {
         self.0.closed.store(true, Release);
         self.0.close();
+        let late = self.0.late.load(Relaxed);
+        if late > 0 {
+            eprintln!(
+                "bubbleton: {} was too late for {late} blocks, which were bypassed",
+                self.0.name
+            );
+        }
     }
 }
 
@@ -715,8 +727,7 @@ impl Watcher {
                     }
                     Job::Close(p) => match all.iter_mut().find(|w| Arc::ptr_eq(&w.process, &p)) {
                         Some(w) => {
-                            p.tell(op::QUIT, &[]);
-                            // Also ends a plugin that is stuck, once it is not anymore.
+                            // The end of the messages. The plugin then closes in its own order.
                             let _ = p.socket.shutdown(std::net::Shutdown::Write);
                             w.kill_at = Some(Instant::now() + CLOSE_LIMIT);
                             w.closing = true;

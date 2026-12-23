@@ -8,9 +8,10 @@ use std::sync::atomic::Ordering::*;
 use std::time::Duration;
 
 /// Part of the period a callback may use up waiting for a plugin that does not answer.
-const BUDGET: f64 = 0.9;
-/// A plugin gets this part of the period even when the callback is already late.
-const LEAST: f64 = 0.1;
+const BUDGET: f64 = 0.95;
+/// Even in a callback that starts late, a plugin gets this many times what it usually takes. A
+/// healthy plugin is then never given up for a delay that is not its own.
+const PATIENCE: u64 = 2;
 /// The wait outside a callback of the audio backend (tests, offline use).
 const NO_CLOCK: u64 = 1_000_000_000;
 /// Samples of past input kept, per channel. The largest plugin latency a bypass can match.
@@ -98,6 +99,8 @@ pub struct Audio {
     last: [f32; 2],
     step: [f32; 2],
     step_left: f32,
+    /// The longest time the plugin took lately.
+    usual: u64,
     /// When this device was done in the last callback, with `Clock::lost` at that time, and what
     /// the callback needed after it.
     done_at: u64,
@@ -119,6 +122,7 @@ impl Audio {
             last: [0.0; 2],
             step: [0.0; 2],
             step_left: 0.0,
+            usual: 0,
             done_at: 0,
             lost_at: 0,
             after: 0,
@@ -179,6 +183,7 @@ impl Audio {
             return;
         }
         *retired = std::mem::replace(&mut self.process, next.take());
+        self.usual = 0;
         let replaces = retired.is_some();
         self.midi.clear();
         // A plugin that replaces a dead one is heard once it plays the present, not the silence
@@ -223,7 +228,7 @@ impl Audio {
             h[..n - first].copy_from_slice(&x[first..]);
         }
         self.at = (start + n) % HISTORY;
-        let played = self.exchange(l, r, sc);
+        let played = self.exchange(s, l, r, sc);
         let heard = played && self.prime == 0;
         if played {
             self.prime = self.prime.saturating_sub(n);
@@ -267,7 +272,7 @@ impl Audio {
 
     /// One block to the plugin and back. False when it did not come back: `l` and `r` are then
     /// unchanged.
-    fn exchange(&mut self, l: &mut [f32], r: &mut [f32], sc: Option<(&[f32], &[f32])>) -> bool {
+    fn exchange(&mut self, s: &Shared, l: &mut [f32], r: &mut [f32], sc: Option<(&[f32], &[f32])>) -> bool {
         let Some(p) = &self.process else {
             self.midi.clear();
             return false;
@@ -280,6 +285,7 @@ impl Audio {
         let sent = p.sent.load(Relaxed);
         if p.map.done.load(Acquire) != sent {
             // Still at an earlier block. The watcher was told then.
+            s.late.fetch_add(1, Relaxed);
             return false;
         }
         let n = l.len();
@@ -306,10 +312,10 @@ impl Audio {
             now + NO_CLOCK
         } else {
             let after = self.after + self.after / 4;
-            clock
-                .end
-                .saturating_sub(after)
-                .max(now + (clock.period as f64 * LEAST) as u64)
+            // No more than half a period: a plugin too heavy for the period then misses blocks
+            // alone, instead of making the whole mix late.
+            let least = (self.usual * PATIENCE).clamp(clock.period / 10, clock.period / 2);
+            clock.end.saturating_sub(after).max(now + least)
         };
         let id = sent.wrapping_add(1);
         p.sent_at.store(now, Release);
@@ -326,11 +332,15 @@ impl Audio {
                 let mut c = CLOCK.get();
                 c.lost += time - now;
                 CLOCK.set(c);
+                s.late.fetch_add(1, Relaxed);
                 watcher().wake();
                 return false;
             }
             futex_wait(&p.map.done, done, Some(Duration::from_nanos(end - time)));
         }
+        // Rises at once and falls slowly.
+        let took = now_ns() - now;
+        self.usual = took.max(self.usual - self.usual / 64);
         // SAFETY: the plugin's process is done with the buffers.
         unsafe {
             std::ptr::copy_nonoverlapping(p.map.channel(0), l.as_mut_ptr(), n);

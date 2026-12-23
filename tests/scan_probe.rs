@@ -4,7 +4,9 @@ use bubbleton::plugin::scan::{self, PROBE_ARG, PROBE_DEADLINE, ProbeCommand};
 #[cfg(target_os = "linux")]
 use common::realtime;
 use common::{build_clap, clap_executable};
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 #[cfg(target_os = "linux")]
 use std::time::Instant;

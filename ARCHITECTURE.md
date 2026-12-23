@@ -180,7 +180,8 @@ Shared state between threads:
     - A block crosses in shared memory and comes back within the same callback, with one futex
       each way. The child's audio thread takes the priority of the mixer's, from RealtimeKit
       where the user has no realtime limit.
-    - The wait ends at 90 % of the period, less the time the devices after it need. Past that,
+    - The wait ends at 95 % of the period, less the time the devices after it need, but not
+      before the plugin has had twice its usual time (at most half a period). Past that,
       or once the process is dead, an effect passes its input on, delayed by its latency, and an
       instrument is silent. Every change is faded over 5 ms.
     - A plugin that ended, or held a block for 2 s, is started again once with its last known
