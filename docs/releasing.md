@@ -21,14 +21,14 @@ Bubbleton follows [Semantic Versioning](https://semver.org/). The notes under **
 
 ## Prepare a version
 
-1. Review **Unreleased** in [CHANGELOG.md](../CHANGELOG.md). For in-app highlights, prepend versioned entries to `CHANGELOG` in [dialogs.rs](../src/ui/dialogs.rs). Keep older entries for users who skip versions.
+1. Review **Unreleased** in [CHANGELOG.md](../CHANGELOG.md). When the version adds something, open the section with up to seven highlights, above the first `###` heading: a name in bold, then one sentence on what the user can now do. The release page shows them and folds the rest. A version with only fixes needs none. For in-app highlights, prepend versioned entries to `CHANGELOG` in [dialogs.rs](../src/ui/dialogs.rs). Keep older entries for users who skip versions.
 2. Commit the notes and run the helper from a clean checkout. Replace the example version with the next version number.
 
    ```sh
    tools/release.sh 0.1.1
    ```
 
-   It makes one local commit updating the package version, Cargo lockfile, dated changelog and installation examples. A pre-release such as `0.2.0-rc.1` leaves the stable install instructions in place. Review `git show`. No tag has been created.
+   It makes one local commit updating the package version, Cargo lockfile, dated changelog and installation examples. A pre-release such as `0.2.0-rc.1` leaves the stable install instructions in place. Review `git show`, and preview the release page with `tools/release-notes.sh 0.1.1`. No tag has been created.
 3. Merge the preparation commit through a pull request or push it to `main`. Wait for [CI](https://github.com/ehmvi/Bubbleton/actions/workflows/ci.yml) to pass on that commit. Check out the merged commit and test that revision. If another change lands, review and test the new revision before publishing.
 
 ## Publish the tested commit
@@ -39,7 +39,7 @@ From an up-to-date, clean checkout of `main`, with Git push access and an authen
 tools/publish.sh 0.1.1
 ```
 
-The helper checks the version, release notes, remote `main`, tag availability and CI result. It pushes the exact commit ID as a new tag. The [Release workflow](https://github.com/ehmvi/Bubbleton/actions/workflows/release.yml) checks the tag against Cargo, runs tests, verifies both checksums and publishes the changelog section with the archives.
+The helper checks the version, release notes, remote `main`, tag availability and CI result. It pushes the exact commit ID as a new tag. The [Release workflow](https://github.com/ehmvi/Bubbleton/actions/workflows/release.yml) checks the tag against Cargo, runs tests, verifies both checksums and publishes the release notes with the archives.
 
 - The Linux tarball targets x86-64 with glibc 2.35 or newer. It is built on Ubuntu 22.04.
 - The macOS zip contains an ad-hoc signed universal app for macOS 14.2 or newer. The workflow verifies the signature and probes the extracted app. The app is unnotarized.

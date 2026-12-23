@@ -67,3 +67,20 @@ tools/release.sh 9.9.0
 notes Fixed
 reject tools/release.sh 9.9.2
 tools/release.sh 9.9.1
+
+# The release page shows the highlights and folds the rest. Fixes alone stay unfolded.
+page=$(tools/release-notes.sh 9.9.1)
+grep -q '^- An example\.$' <<< "$page"
+grep -q 'v9.9.1/bubbleton-9.9.1-x86_64-linux.tar.gz' <<< "$page"
+reject grep -q '<details>' <<< "$page"
+{
+  printf '## [9.10.0]\n\n- **Example.** A wrapped\n  -3 dB line.\n\n'
+  printf '### Added\n\n- A detail.\n\n### Fixed\n\n- One.\n- Two.\n\n'
+  cat CHANGELOG.md
+} > next.md
+mv next.md CHANGELOG.md
+page=$(tools/release-notes.sh 9.10.0)
+test "$(head -n 1 <<< "$page")" = '- **Example.** A wrapped -3 dB line.'
+grep -q '^\*\*Plus 2 fixes\.\*\*$' <<< "$page"
+test "$(sed -n '/<details>/,$p' <<< "$page" | grep -c '^- ')" = 3
+reject tools/release-notes.sh 9.11.0

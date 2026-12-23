@@ -13,6 +13,10 @@ What changed in each version of Bubbleton. The format follows
 
 ## [0.3.0] - 2026-12-23
 
+- **Crash protection (Linux).** When a plugin crashes or freezes, the rest of your mix keeps
+  playing. Bubbleton restarts the plugin once with its last settings.
+- **Crash warnings (Linux).** A red sign shows which plugin failed, and stays until you click it.
+
 ### Added
 
 - On Linux each plugin runs in a process of its own. When one crashes or freezes, the rest of
@@ -25,6 +29,15 @@ What changed in each version of Bubbleton. The format follows
   its tile also has a red frame.
 
 ## [0.2.0] - 2026-12-22
+
+- **RL-EQ.** Shape your sound with up to 100 bands, dynamic or spectral, and a live spectrum
+  analyzer.
+- **RL-2A.** Level a voice or an instrument with a tube-style compressor.
+- **Voice Cleaner.** Reduce steady hum and background noise on your microphone.
+- **CLAP plugins.** Load them next to your VST3 and VST2 plugins.
+- **Program audio (Linux).** Bring a running program into a track, or let it record a strip.
+- **Undo and Redo.** Go back through your last 100 changes.
+- **Performance Monitor.** See what each device costs in CPU and latency.
 
 ### Added
 

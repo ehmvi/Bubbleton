@@ -110,7 +110,7 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           (cd dist && sha256sum --check -- *.tar.gz.sha256 *.zip.sha256)
-          tools/changelog.sh "$VERSION" > notes.md
+          tools/release-notes.sh "$VERSION" > notes.md
           flags=""
           case "$VERSION" in *-*) flags="--prerelease" ;; esac
           gh release create "$GITHUB_REF_NAME" dist/* --title "Bubbleton $VERSION" --notes-file notes.md --verify-tag $flags
