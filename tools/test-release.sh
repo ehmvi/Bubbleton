@@ -52,3 +52,18 @@ test -z "$(git ls-remote --tags origin)"
 tools/publish.sh 9.8.7
 test "$(git ls-remote origin refs/tags/v9.8.7 | cut -f1)" = "$(git rev-parse HEAD)"
 reject tools/publish.sh 9.8.7
+
+# The number follows the notes.
+notes() {
+  { printf '## [Unreleased]\n\n### %s\n\n- An example.\n\n' "$1"; sed 1d CHANGELOG.md; } > next.md
+  mv next.md CHANGELOG.md
+  git commit -qam 'docs: add notes'
+}
+notes Added
+reject tools/release.sh 9.8.8
+reject tools/release.sh 9.10.0
+reject tools/release.sh 9.8.6
+tools/release.sh 9.9.0
+notes Fixed
+reject tools/release.sh 9.9.2
+tools/release.sh 9.9.1

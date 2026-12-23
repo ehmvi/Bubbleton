@@ -15,7 +15,27 @@ if git rev-parse -q --verify "refs/tags/v$version" >/dev/null || grep -Fq "## [$
   echo "Version $version already exists." >&2
   exit 1
 fi
-tools/changelog.sh Unreleased >/dev/null
+notes=$(tools/changelog.sh Unreleased)
+
+# The next number follows from the last stable version and the notes (docs/releasing.md).
+last=$(sed -nE 's/^## \[([0-9]+\.[0-9]+\.[0-9]+)\].*/\1/p' CHANGELOG.md | head -n 1)
+if [[ -n $last ]]; then
+  IFS=. read -r major minor patch <<< "$last"
+  fixes="$major.$minor.$((patch + 1))"
+  features="$major.$((minor + 1)).0"
+  stable="$((major + 1)).0.0"
+  case "${version%%-*}" in
+    "$features"|"$stable") ;;
+    "$fixes")
+      if grep -Eq '^### (Added|Changed|Deprecated|Removed)' <<< "$notes"; then
+        echo "The notes hold more than fixes, so the next version is $features." >&2
+        exit 1
+      fi ;;
+    *)
+      echo "After $last comes $fixes (fixes only), $features or $stable." >&2
+      exit 1 ;;
+  esac
+fi
 
 # Stage changes outside the checkout so a failed version update leaves it clean.
 tmp=$(mktemp -d)
