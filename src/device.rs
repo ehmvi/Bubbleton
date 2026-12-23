@@ -154,6 +154,16 @@ pub trait Processor: Send + Sync {
     fn take_restart(&self) -> Option<String> {
         None
     }
+    /// How the plugin ended when it runs again, until [`Processor::dismiss_crash`].
+    fn past_crash(&self) -> Option<String> {
+        None
+    }
+    fn dismiss_crash(&self) {}
+    /// What the user should know about this plugin: its trouble, or a crash it came back from.
+    fn warning(&self) -> Option<String> {
+        let past = || self.past_crash().map(|how| format!("{how} and was started again"));
+        self.health().trouble().or_else(past)
+    }
     /// Starts a plugin again that crashed or does not answer, with its last known state.
     fn reload(&self) {}
     /// For built-in panels that need access beyond the parameter list.
@@ -507,6 +517,17 @@ pub fn trouble(live: &[Live]) -> Option<(String, String)> {
     for_each(live, &mut |d| {
         if found.is_none() {
             found = d.imp.health().trouble().map(|what| (d.name.clone(), what));
+        }
+    });
+    found
+}
+
+/// The first plugin of a chain with a [`Processor::warning`], and the warning.
+pub fn warning(live: &[Live]) -> Option<(String, String)> {
+    let mut found = None;
+    for_each(live, &mut |d| {
+        if found.is_none() {
+            found = d.imp.warning().map(|what| (d.name.clone(), what));
         }
     });
     found

@@ -10,9 +10,12 @@ What changed in each version of Bubbleton. The format follows
 
 - On Linux each plugin runs in a process of its own. When one crashes or freezes, the rest of
   the mix keeps playing: an effect passes its input on, an instrument falls silent. The plugin
-  is started again once with its last settings. If it fails again, its strip names it and it
-  stays bypassed until you click its tile to reload it. A plugin that crashes while a session
-  opens no longer stops the session from opening.
+  is started again once with its last settings. If it fails again, it stays bypassed until you
+  click its tile to reload it. A plugin that crashes while a session opens no longer stops the
+  session from opening.
+- A plugin that crashed has a red warning sign on its tile, and its strip shows its name in red.
+  Both stay after the plugin runs again, until you click the sign. While the plugin is bypassed
+  its tile also has a red frame.
 
 ## [0.2.0] - 2026-12-22
 

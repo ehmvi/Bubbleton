@@ -158,6 +158,13 @@ fn an_effect_that_fails_in_audio_passes_its_input_on_and_comes_back() {
         // Told once, however quick the restart was.
         assert!(dev.imp.take_restart().is_some(), "fault {fault}");
         assert_eq!(dev.imp.take_restart(), None);
+        // The warning stays until it is dismissed.
+        assert!(
+            dev.imp.warning().unwrap().ends_with("and was started again"),
+            "fault {fault}"
+        );
+        dev.imp.dismiss_crash();
+        assert_eq!(dev.imp.warning(), None);
         assert_eq!(dev.imp.state(), [0x40]);
     }
 }
@@ -199,6 +206,7 @@ fn a_reload_by_hand_leaves_the_automatic_restart() {
     dev.imp.reload();
     play_until(&dev, 1.0);
     play_until(&dev, 0.25);
+    assert_eq!(dev.imp.warning(), None, "a reload is not a crash");
     rig.fail(PROCESS, SEGV);
     play_until(&dev, 1.0);
     play_until(&dev, 0.25);

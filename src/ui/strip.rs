@@ -513,12 +513,12 @@ pub(super) fn show_in_band(app: &mut App, ui: &mut egui::Ui, i: usize, rect: Rec
 
     draw_header(app, ui, i, &g, hc);
     draw_routing(app, ui, i, &g, edit, App::strip_sources);
-    if let Some((plugin, what)) = crate::device::trouble(&app.chans[i].live) {
+    if let Some((plugin, what)) = crate::device::warning(&app.chans[i].live) {
         // The caption above the input is the one line a strip can spare.
         let line = Rect::from_min_max(pos2(g.x0, g.header.max.y), pos2(g.x1, g.in1.min.y));
         painter.rect_filled(line, 0.0, col(if selected { t.strip_sel } else { t.strip_bg }));
         painter.text(g.cap_in, Align2::LEFT_TOP, &plugin, mono(TEXT_PT), CLIP_RED);
-        ui.interact(line, id("trouble"), Sense::hover())
+        ui.interact(line, id("warning"), Sense::hover())
             .on_hover_text(format!("{plugin} {what}"));
     }
 

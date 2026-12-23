@@ -39,6 +39,8 @@ use std::time::{Duration, Instant};
 /// Hidden first argument of a plugin's process, handled at the very top of `main`.
 pub const HOST_ARG: &str = "--host-plugin";
 
+/// How a process ended that the user had started again.
+const RELOADED: &str = "was reloaded";
 /// How long a plugin may take over one block before its process is ended.
 const FREEZE: Duration = Duration::from_secs(2);
 /// A load slower than this goes on in the background, and the session opens without it.
@@ -215,8 +217,10 @@ struct Shared {
     next: Mutex<Option<Arc<Process>>>,
     retired: Mutex<Option<Arc<Process>>>,
     health: Mutex<Health>,
-    /// How the plugin ended before its last restart, until the user was told.
+    /// How the plugin ended before its last restart, until the status told it.
     ended: Mutex<Option<String>>,
+    /// The same, until the user dismisses the warning.
+    past_crash: Mutex<Option<String>>,
     /// Automatic restarts left. A reload by the user allows one again.
     restarts: AtomicU32,
     /// The last call to the plugin was not answered.
@@ -259,6 +263,7 @@ pub fn load(desc: &PluginDesc, kind: DevKind, rate: f64, block: usize) -> Result
         retired: Mutex::new(None),
         health: Mutex::new(Health::Loading),
         ended: Mutex::new(None),
+        past_crash: Mutex::new(None),
         restarts: AtomicU32::new(1),
         mute: AtomicBool::new(false),
         closed: AtomicBool::new(false),
@@ -413,7 +418,9 @@ impl Shared {
         self.editor_open.store(false, Relaxed);
         eprintln!("bubbleton: {} {how}", self.name);
         let again = self.restarts.try_update(AcqRel, Acquire, |n| n.checked_sub(1)).is_ok();
-        *self.ended.lock() = again.then(|| how.clone());
+        let restarted = (again && how != RELOADED).then(|| how.clone());
+        self.past_crash.lock().clone_from(&restarted);
+        *self.ended.lock() = restarted;
         self.set_health(if again {
             Health::Restarting(how)
         } else {
@@ -630,13 +637,21 @@ impl Processor for Isolated {
         running.then(|| self.0.ended.lock().take()).flatten()
     }
 
+    fn past_crash(&self) -> Option<String> {
+        self.0.past_crash.lock().clone()
+    }
+
+    fn dismiss_crash(&self) {
+        *self.0.past_crash.lock() = None;
+    }
+
     fn reload(&self) {
         let s = &self.0;
         let running = s.process.lock().clone();
         if let Some(p) = running {
             // The watcher sees it die and starts it again, which is one restart more.
             s.restarts.store(2, Release);
-            *p.end.lock() = "was reloaded".into();
+            *p.end.lock() = RELOADED.into();
             p.kill();
         } else if matches!(s.health.lock().clone(), Health::Crashed(_)) {
             s.restarts.store(1, Release);
