@@ -16,10 +16,11 @@ What changed in each version of Bubbleton. The format follows
   strips.
 - Quieter strips: the name in bold instead of a full-width colour header, fields without borders,
   and meters in one neutral colour that turns amber above -6 dB and red on clip.
-- Faders are glass bubbles in each track's colour, with the volume readable inside. They bend what is
-  behind them, stretch when they move, ripple with the sound, and burst when you mute the track. The
-  bubble of the Main mixes the colours of what it plays. Dragging, Shift for fine moves and
-  double-click for 0 dB work as before. A still and silent bubble is drawn as a plain image.
+- Faders are soap bubbles: clear, with marbled colours in the skin and a tint of the track's colour,
+  and the volume written on them. They bend what is behind them, stretch when they move, ripple with
+  the sound, and burst when you mute the track. The bubble of the Main mixes the colours of what it
+  plays. Dragging, Shift for fine moves and double-click for 0 dB work as before. A still and silent
+  bubble is drawn as a plain image.
 
 ## [0.3.1] - 2026-12-23
 

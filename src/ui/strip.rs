@@ -46,7 +46,7 @@ const METER_ROUND: f32 = 1.5;
 /// Radius of a fader's bubble.
 pub(super) const BUBBLE_R: f32 = 17.0;
 /// Size of the value in the bubble (12 pt).
-const BUBBLE_PT: f32 = 10.5;
+pub(super) const BUBBLE_PT: f32 = 10.5;
 
 /// Shared by all strips in one frame, including the Master and Returns.
 #[derive(Clone, Copy)]
@@ -1266,6 +1266,7 @@ fn draw_fader(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, edit: bool) {
     let source = source_colour(app, i);
 
     // Scale. Its lines pass under the bubble, which bends them.
+    let bubble_y = y;
     for (db, y) in scale_marks(g) {
         let (line, ink) = if db == 0 {
             (mix(t.off, t.dim, 0.45), t.text)
@@ -1273,12 +1274,19 @@ fn draw_fader(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, edit: bool) {
             (t.off, t.dim)
         };
         let half = BUBBLE_R - 1.0;
-        p.hline((g.cx - half)..=(g.cx + half), y, Stroke::new(1.0, col(line)));
+        // Not through the value.
+        let clear = if on {
+            (((y - bubble_y).abs() - 4.0) / 5.0).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let line = col(line).gamma_multiply(clear);
+        p.hline((g.cx - half)..=(g.cx + half), y, Stroke::new(1.0, line));
         let at = pos2(g.cx - BUBBLE_R - 2.5, y);
         p.text(at, Align2::RIGHT_CENTER, db.abs(), mono(7.5), col(ink));
     }
     // Rail: the source's colour below the bubble. It stops short of the value.
-    let gap = BUBBLE_R * if on { 0.8 } else { 0.9 };
+    let gap = BUBBLE_R * if on { 1.0 } else { 0.9 };
     let grey = mix(t.off, t.dim, 0.15);
     for (from, to, colour) in [(g.top, y - gap, grey), (y + gap, g.fb, if on { source } else { grey })] {
         if to > from {
@@ -1323,11 +1331,13 @@ fn draw_fader(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, edit: bool) {
         bubble::paint_ring(&p, pos2(g.cx, y), col(t.dim), strip);
         col(t.dim)
     };
-    p.text(pos2(g.cx, y), Align2::CENTER_CENTER, &value, bold(BUBBLE_PT), ink);
+    if !on {
+        p.text(pos2(g.cx, y), Align2::CENTER_CENTER, &value, bold(BUBBLE_PT), ink);
+    }
     let near = egui::Rangef::new(y - 2.0 * BUBBLE_R, y + 2.0 * BUBBLE_R);
     let behind = {
         let mut h = DefaultHasher::new();
-        (t, source, value).hash(&mut h);
+        (t, source).hash(&mut h);
         for v in [g.top, g.fb] {
             v.to_bits().hash(&mut h);
         }
@@ -1350,6 +1360,9 @@ fn draw_fader(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, edit: bool) {
     };
     let clip = area.intersect(Rect::everything_left_of(right));
     bubble::cover(app, i, g.cx, clip, heat, strip, behind);
+    if on {
+        bubble::value(app, pos2(g.cx, y), clip, value, ink);
+    }
 
     // In Map Mode the overlay takes the hover, but the original still shows the value below
     // the fader as soon as the pointer is over it (screen 22b).

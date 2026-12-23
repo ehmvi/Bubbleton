@@ -2,10 +2,10 @@
 //! [`super::glass`] paints them.
 use super::App;
 use super::glass::{self, Glass};
-use super::strip::{BUBBLE_R as R, db_peak, source_colour};
-use super::style::{col, contrast, mix, theme};
+use super::strip::{BUBBLE_PT, BUBBLE_R as R, db_peak, source_colour};
+use super::style::{bold, col, contrast, mix, theme};
 use crate::model::{Kind, Out, Theme};
-use eframe::egui::{self, Color32, Pos2, Rect, Stroke, pos2, vec2};
+use eframe::egui::{self, Align2, Color32, Pos2, Rect, Stroke, pos2, vec2};
 use std::collections::HashMap;
 use std::f32::consts::TAU;
 
@@ -20,6 +20,8 @@ pub struct State {
     frame: Vec<Glass>,
     /// Strip index and rail x of the bubbles that just burst.
     bursts: Vec<(usize, f32)>,
+    /// Written over the glass: place, clip, text and colour.
+    values: Vec<(Pos2, Rect, String, Color32)>,
     /// By text, strip and source colour: finding a readable tint is too slow for every frame.
     looks: HashMap<[[u8; 3]; 3], Look>,
     glass: glass::Painter,
@@ -173,26 +175,29 @@ impl Burst {
     }
 }
 
-/// `source` as it colours the glass: darkened on dark strips, lightened on light ones, until the
+/// `source` as it colours the bubble: darkened on dark strips, lightened on light ones, until the
 /// value stays readable.
 fn tint(t: &Theme, source: [u8; 3], strip: [u8; 3]) -> [u8; 3] {
     let ink = value_ink(t, strip);
     let end = if ink == Color32::WHITE { [0; 3] } else { [255; 3] };
     (0..=14)
         .map(|step| mix(source, end, step as f32 * 0.05))
-        .find(|c| contrast(middle(t, *c, strip), ink) >= 4.5)
+        .find(|c| contrast(middle(*c, strip), ink) >= 4.5)
         .unwrap_or(source)
 }
 
-/// The glass behind the value, as the shader makes it: half strip, half tint, then the film.
-fn middle(t: &Theme, tint: [u8; 3], strip: [u8; 3]) -> Color32 {
-    let glass = mix(tint, strip, 0.5);
-    let film = if value_ink(t, strip) == Color32::WHITE {
-        [255; 3]
-    } else {
-        [0; 3]
-    };
-    col(mix(glass, film, 0.12))
+/// The bubble behind the value, as the shader makes it: the strip seen through the tint, some of
+/// the tint itself, and a little of the film.
+fn middle(tint: [u8; 3], strip: [u8; 3]) -> Color32 {
+    let linear = |v: u8| (f32::from(v) / 255.0).powf(2.2);
+    let mut out = [0; 3];
+    for ((o, tint), strip) in out.iter_mut().zip(tint).zip(strip) {
+        let body = linear(tint);
+        let through = linear(strip) * body.max(0.012).powf(0.35 * 0.87);
+        let v = 0.92 * through + 0.08 * 1.07 * body + 0.02;
+        *o = (255.0 * v.min(1.0).powf(1.0 / 2.2)) as u8;
+    }
+    col(out)
 }
 
 /// How the colour `source` shows on a strip of the colour `strip`.
@@ -308,11 +313,24 @@ pub fn cover(app: &mut App, i: usize, x: f32, clip: Rect, heat: f32, strip: [u8;
     });
 }
 
+/// Writes the value of a bubble on its glass.
+pub fn value(app: &mut App, at: Pos2, clip: Rect, text: String, ink: Color32) {
+    app.bubbles.values.push((at, clip, text, ink));
+}
+
 /// Paints the glass and the bursts over the finished strips. `area` is the mixer.
 pub fn paint(app: &mut App, ui: &egui::Ui, area: Rect) {
     let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
     let frame = std::mem::take(&mut app.bubbles.frame);
     app.bubbles.glass.paint(&p, frame);
+    for (at, clip, text, ink) in std::mem::take(&mut app.bubbles.values) {
+        let mut p = p.clone();
+        // With the same clip, egui draws all the values at once.
+        if !clip.contains_rect(Rect::from_center_size(at, vec2(2.0 * R, R))) {
+            p.shrink_clip_rect(clip);
+        }
+        p.text(at, Align2::CENTER_CENTER, text, bold(BUBBLE_PT), ink);
+    }
     for (i, x) in std::mem::take(&mut app.bubbles.bursts) {
         let colour = col(source_colour(app, i));
         let id = app.chans[i].s.id;
@@ -406,7 +424,7 @@ mod tests {
         for (name, t) in PRESETS {
             for strip in [t.strip_bg, t.strip_sel] {
                 for source in PALETTE {
-                    let ratio = contrast(middle(&t, tint(&t, source, strip), strip), value_ink(&t, strip));
+                    let ratio = contrast(middle(tint(&t, source, strip), strip), value_ink(&t, strip));
                     assert!(ratio >= 4.5, "{name} {source:?}: {ratio}");
                 }
             }
