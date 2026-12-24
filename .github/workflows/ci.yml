@@ -4,6 +4,15 @@ on:
   push:
     branches: [main]
   pull_request:
+    # Skip documents that no check reads. The release rehearsal reads README.md and
+    # docs/details.md. Pushes to main always run: tools/publish.sh needs their result.
+    paths:
+      - "**"
+      - "!ARCHITECTURE.md"
+      - "!CHANGELOG.md"
+      - "!CONTRIBUTING.md"
+      - "!docs/releasing.md"
+      - "!docs/screenshot.png"
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -33,22 +42,32 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Format, lint, test and rehearse a release locally
         run: tools/dev.sh check
-
-  nix:
-    name: Nix package (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
+      # A Mac runner can take an hour to arrive, so one job does both Mac builds.
+      # The clean copy keeps Cargo's target directory out of the Nix store.
       - uses: cachix/install-nix-action@v32
-      # path: because Nix cannot open a git repository with SHA-256 object names.
-      - name: Build and test the flake's package
-        run: nix build -L "path:$PWD"
+        if: runner.os == 'macOS'
+      - name: Build the flake's package
+        if: runner.os == 'macOS'
+        run: |
+          mkdir "$RUNNER_TEMP/source"
+          git archive HEAD | tar -xf - -C "$RUNNER_TEMP/source"
+          nix build -L "path:$RUNNER_TEMP/source"
       - name: Check the Mac bundle and launch its headless plugin probe
         if: runner.os == 'macOS'
         run: |
           codesign --verify --strict result/Applications/Bubbleton.app
+          test "$(result/bin/bubbleton --probe-vst3 /missing.vst3)" = '[]'
+
+  nix:
+    name: Nix package (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      # path: because Nix cannot open a git repository with SHA-256 object names.
+      - name: Build the flake's package
+        run: nix build -L "path:$PWD"
+      - name: Launch the packaged program
+        run: |
+          test "$(result/bin/bubbleton --version)" = "bubbleton $(tools/version.sh)"
           test "$(result/bin/bubbleton --probe-vst3 /missing.vst3)" = '[]'
