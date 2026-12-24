@@ -38,6 +38,10 @@
             buildInputs = lib.optionals linux [ pkgs.libjack2 ]
               ++ lib.optionals darwin [ (pkgs.darwinMinVersionHook "14.2") ];
 
+            # CI runs the whole suite with Cargo. Compiling it again with release optimizations
+            # took longer than the package itself, so only the real-time check runs on them.
+            cargoTestFlags = [ "--test" "eq_realtime" ];
+
             postInstall = if linux then ''
               install -Dm644 packaging/bubbleton.desktop $out/share/applications/bubbleton.desktop
               install -Dm644 assets/fonts/LICENSE.md $out/share/doc/bubbleton/SourceSans3-LICENSE.md
