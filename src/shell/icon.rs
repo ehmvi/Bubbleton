@@ -2,6 +2,7 @@
 //!
 //! The drawings live in `packaging/icons/source` (1024 px). The other files are made from them
 //! by the ignored test below. At 24 px and less the icon has five thick bars instead of seven.
+//! On macOS the bubble fills 76 % of the plate, and more at 16 pt to keep the bars readable.
 
 const FILES: [(u32, &[u8]); 4] = [
     (22, include_bytes!("../../packaging/icons/22.png")),

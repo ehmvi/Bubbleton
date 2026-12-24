@@ -6,6 +6,10 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- On macOS the bubble of the icon is smaller, with more room around it in the Dock.
+
 ## [0.4.0] - 2026-12-24
 
 - **Soap bubble faders.** Each volume is a clear bubble with its value inside. It stretches when you
