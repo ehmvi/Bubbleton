@@ -6,6 +6,8 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-24
+
 - **Soap bubble faders.** Each volume is a clear bubble with its value inside. It stretches when you
   move it, ripples with the sound, and bursts when you mute the track.
 - **Night and Pearl.** Choose a dark or a light theme made for Bubbleton in Preferences.
