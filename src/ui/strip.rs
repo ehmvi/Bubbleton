@@ -1,14 +1,15 @@
 //! One mixer strip of any kind, and the MIDI Map Mode overlay.
 //! Spec: `ui-strip`, `midi` section 2.6.
-use super::style::{col, col_a, elide, mono, theme};
+use super::style::{bold, col, col_a, elide, is_light, mix, mono, theme};
 use super::topbar::menu_item;
 use super::widgets::{self, BoxOut, TEXT_PT};
-use super::{Action, App, Cmd, ops};
+use super::{Action, App, Cmd, bubble, ops};
 use crate::audio::programs::{self, Dir, OWN_DEVICE};
 use crate::dsp::gain::{FADER_UNITY, fader_db, fader_pos};
 use crate::model::{DB_OFF, Input, Kind, Out, PALETTE, Strip, Target};
 use eframe::egui;
 use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, pos2, vec2};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// State owned by this module.
 #[derive(Default)]
@@ -22,12 +23,30 @@ pub const STRIP_W: f32 = 74.0;
 /// Width of the Master strip.
 pub const MASTER_W: f32 = 92.0;
 
-/// Normal VU meter fill colour (below -6 dB).
-const METER_GREEN: Color32 = Color32::from_rgb(76, 209, 128);
 /// Clip mark colour.
 const CLIP_RED: Color32 = Color32::from_rgb(255, 60, 40);
-/// Combo arrow colour is in `widgets::combo_frame`; header text is black.
-const HEADER_TEXT: Color32 = Color32::BLACK;
+/// Size of the strip name (14 pt in Source Sans 3).
+const NAME_PT: f32 = 12.25;
+/// Size of the loudness value (12 pt), and of its unit.
+const LUFS_PT: f32 = 10.5;
+const LUFS_UNIT_PT: f32 = 8.75;
+
+/// Meter colour below -6 dB: neutral, because colours name the sources.
+fn meter_colour(t: &crate::model::Theme) -> Color32 {
+    if is_light(t) {
+        Color32::from_rgb(122, 106, 148)
+    } else {
+        Color32::from_rgb(207, 196, 230)
+    }
+}
+
+/// Corner radius of the meter bars.
+const METER_ROUND: f32 = 1.5;
+
+/// Radius of a fader's bubble.
+pub(super) const BUBBLE_R: f32 = 17.0;
+/// Size of the value in the bubble (12 pt).
+pub(super) const BUBBLE_PT: f32 = 10.5;
 
 /// Shared by all strips in one frame, including the Master and Returns.
 #[derive(Clone, Copy)]
@@ -66,22 +85,23 @@ pub struct Geo {
     pub cap_out: Pos2,
     pub out1: Rect,
     pub out2: Rect,
-    pub line1: f32,
     pub s0: f32,
     pub b: f32,
-    pub line2: f32,
     pub vol: Rect,
     pub pan: Rect,
     pub lufs: Rect,
+    /// Where the fader takes the pointer.
     pub fader: Rect,
+    /// x of the fader's rail.
+    pub cx: f32,
     /// Left x of the first meter bar.
     pub xm: f32,
+    /// The centre of the bubble moves over `h`, from `fb` (-inf) up to `top` (+6 dB).
     pub top: f32,
     pub fb: f32,
     pub h: f32,
     pub power: Rect,
     pub solo: Rect,
-    pub under: Rect,
 }
 
 impl Geo {
@@ -98,15 +118,20 @@ impl Geo {
         let s0 = y0 + 128.0;
         let b = s0 + band.height;
         let e = if band.expanded { 6.0 } else { 0.0 };
-        let fb = y1 - 12.0;
-        let top = b + 38.0 + e;
+        let low = y1 - 12.0;
+        let top = b + 52.0 + e;
+        let fb = y1 - 2.0 - BUBBLE_R;
         let half = (w - 9.0) / 2.0;
         let vol = r(x0 + 3.0, b + 2.0 + e / 2.0, x0 + 3.0 + half, b + 17.0 + e / 2.0);
         let pan = r(x1 - 3.0 - half, vol.min.y, x1 - 3.0, vol.max.y);
-        let fx = x0 + ((w - 36.0) / 2.0).floor();
-        let fr = fx + 36.0;
-        let xm = fr - 10.0;
-        let px = fr + ((x1 - fr - 14.0) / 2.0).max(1.0);
+        // The Master has no buttons beside its fader: its rail is in the middle.
+        let (cx, beside) = if w > STRIP_W {
+            (x0 + w / 2.0, 6.5)
+        } else {
+            (x0 + 30.0, 2.5)
+        };
+        let xm = cx + BUBBLE_R + beside;
+        let px = x1 - 16.5;
         Geo {
             x0,
             y0,
@@ -119,10 +144,8 @@ impl Geo {
             cap_out: pos2(x0 + 4.0, yy + 52.0),
             out1: r(x0 + 3.0, yy + 65.0, x1 - 3.0, yy + 81.0),
             out2: r(x0 + 3.0, yy + 83.0, x1 - 3.0, yy + 99.0),
-            line1: y0 + 125.0,
             s0,
             b,
-            line2: b - 3.0,
             vol,
             pan: if band.expanded {
                 Rect::from_center_size(pan.center(), vec2(22.0, 22.0))
@@ -130,14 +153,14 @@ impl Geo {
                 pan
             },
             lufs: r(x0 + 3.0, b + 20.0 + e, x1 - 3.0, b + 34.0 + e),
-            fader: r(fx, top, fr, fb),
+            fader: r(cx - BUBBLE_R - 1.0, top - BUBBLE_R, xm + 7.0, y1 - 2.0),
+            cx,
             xm,
             top,
             fb,
             h: fb - top,
-            power: r(px, fb - 36.0, px + 14.0, fb - 22.0),
-            solo: r(px, fb - 16.0, px + 14.0, fb - 2.0),
-            under: r(x0, y1 - 6.0, x1, y1),
+            power: r(px, low - 36.0, px + 14.0, low - 22.0),
+            solo: r(px, low - 16.0, px + 14.0, low - 2.0),
         }
     }
 
@@ -173,8 +196,8 @@ impl Geo {
 
     /// Meter bar `k` (0 left, 1 right).
     pub fn meter_bar(&self, k: usize) -> Rect {
-        let x = self.xm + 5.0 * k as f32;
-        Rect::from_min_max(pos2(x, self.top), pos2(x + 4.0, self.fb))
+        let x = self.xm + 4.0 * k as f32;
+        Rect::from_min_max(pos2(x, self.top), pos2(x + 3.0, self.fb))
     }
 }
 
@@ -194,6 +217,20 @@ pub fn db_tip(db: f32) -> String {
     } else {
         format!("{db:.1} dB")
     }
+}
+
+/// The value in a bubble: whole decibels, with a true minus sign.
+fn bubble_text(db: f32) -> String {
+    match db.round() as i32 {
+        _ if db <= DB_OFF + 0.5 => "\u{2212}∞".to_string(),
+        n if n < 0 => format!("\u{2212}{}", -n),
+        n => n.to_string(),
+    }
+}
+
+/// Decibels of a linear peak.
+pub(super) fn db_peak(peak: f32) -> f32 {
+    if peak > 0.0 { 20.0 * peak.log10() } else { DB_OFF }
 }
 
 /// Pan text: "C", "{n}L" or "{n}R" with `n = round(pan * 50)`.
@@ -245,13 +282,10 @@ pub fn frac_db(frac: f32) -> f32 {
 }
 
 /// Meter fill for a linear peak: `None` when at or below -70 dB, else
-/// `(fill_top, knee)` where green runs from `max(fill_top, knee)` to `fb` and amber from
+/// `(fill_top, knee)` where the neutral colour runs from `max(fill_top, knee)` to `fb` and amber from
 /// `fill_top` to `knee` when the level is above -6 dB.
 pub fn meter_fill(peak: f32, top: f32, fb: f32) -> Option<(f32, f32)> {
-    if peak <= 0.0 {
-        return None;
-    }
-    let db = 20.0 * peak.log10();
+    let db = db_peak(peak);
     if db <= DB_OFF {
         return None;
     }
@@ -279,8 +313,8 @@ fn family(k: Kind) -> bool {
     matches!(k, Kind::Track | Kind::Group)
 }
 
-/// Header colour: the strip's own, or the colour of its Group for a member.
-fn header_colour(app: &App, i: usize) -> [u8; 3] {
+/// Colour of the source: the strip's own, or the colour of its Group for a member.
+pub(super) fn source_colour(app: &App, i: usize) -> [u8; 3] {
     let s = &app.chans[i].s;
     let c = if s.parent != 0 {
         app.chans
@@ -291,6 +325,11 @@ fn header_colour(app: &App, i: usize) -> [u8; 3] {
         s.color
     };
     PALETTE[c % PALETTE.len()]
+}
+
+/// Where a caption is drawn: Source Sans 3 has more room above its letters than Hack had.
+fn caption(at: Pos2) -> Pos2 {
+    at - vec2(0.0, 2.5)
 }
 
 /// Letter of a Return: 'A' + index among the Returns.
@@ -484,7 +523,6 @@ pub(super) fn show_in_band(app: &mut App, ui: &mut egui::Ui, i: usize, rect: Rec
     let old = (selected && app.sel.len() >= 2).then(|| Snap::of(&app.chans[i].s));
     let sid = app.chans[i].s.id;
     let kind = app.chans[i].s.kind;
-    let hc = header_colour(app, i);
     let map_mode = app.map_mode;
     let edit = !map_mode;
     let id = |salt: &'static str| Id::unique(("strip", sid, salt));
@@ -511,20 +549,18 @@ pub(super) fn show_in_band(app: &mut App, ui: &mut egui::Ui, i: usize, rect: Rec
     }
     painter.rect_filled(rect, 0.0, col(if selected { t.strip_sel } else { t.strip_bg }));
 
-    draw_header(app, ui, i, &g, hc);
+    draw_header(app, ui, i, &g);
     draw_routing(app, ui, i, &g, edit, App::strip_sources);
     if let Some((plugin, what)) = crate::device::warning(&app.chans[i].live) {
         // The caption above the input is the one line a strip can spare.
         let line = Rect::from_min_max(pos2(g.x0, g.header.max.y), pos2(g.x1, g.in1.min.y));
         painter.rect_filled(line, 0.0, col(if selected { t.strip_sel } else { t.strip_bg }));
-        painter.text(g.cap_in, Align2::LEFT_TOP, &plugin, mono(TEXT_PT), CLIP_RED);
+        painter.text(caption(g.cap_in), Align2::LEFT_TOP, &plugin, mono(TEXT_PT), CLIP_RED);
         ui.interact(line, id("warning"), Sense::hover())
             .on_hover_text(format!("{plugin} {what}"));
     }
 
-    // Lines and send band.
-    painter.hline(g.x0..=g.x1, g.line1 + 0.5, Stroke::new(1.0, col(t.win_bg)));
-    painter.hline(g.x0..=g.x1, g.line2 + 0.5, Stroke::new(1.0, col(t.win_bg)));
+    // Send band.
     match kind {
         Kind::Track | Kind::Group => {
             let n = app.chans[i].s.sends.len().min(band.returns);
@@ -613,7 +649,6 @@ pub(super) fn show_in_band(app: &mut App, ui: &mut egui::Ui, i: usize, rect: Rec
         draw_solo(app, ui, i, &g, edit);
     }
 
-    painter.rect_filled(g.under, 0.0, col(hc));
     if let Some(old) = old {
         propagate(app, i, &old);
     }
@@ -694,15 +729,15 @@ fn pan_edit(pan: f32, o: &BoxOut) -> Option<f32> {
 /// Room for the name in a strip header: from its left inset (after a group's fold arrow) to
 /// the same inset on the right.
 fn header_name_width(g: &Geo, kind: Kind) -> f32 {
-    let left = if kind == Kind::Group { 15.0 } else { 3.0 };
+    let left = if kind == Kind::Group { 15.0 } else { 4.0 };
     (g.header.width() - left - 3.0).max(0.0)
 }
 
-fn draw_header(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, hc: [u8; 3]) {
+fn draw_header(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo) {
+    let ink = col(theme().text);
     let (sid, kind) = (app.chans[i].s.id, app.chans[i].s.kind);
     let clip = ui.clip_rect();
     let hp = ui.painter().with_clip_rect(clip.intersect(g.header));
-    hp.rect_filled(g.header, 0.0, col(hc));
     let resp = ui.interact(g.header, Id::unique(("strip", sid, "hdr")), Sense::click_and_drag());
     if super::browser::drag_pointer(ui, g.header).is_some() {
         hp.rect_stroke(g.header, 0.0, Stroke::new(2.0, col(theme().orange)), StrokeKind::Inside);
@@ -717,9 +752,9 @@ fn draw_header(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, hc: [u8; 3])
         Kind::Return => format!("{} {}", return_letter(app, i), app.chans[i].s.name),
         _ => app.chans[i].s.name.clone(),
     };
-    let name_x = if kind == Kind::Group { g.x0 + 15.0 } else { g.x0 + 3.0 };
+    let name_x = if kind == Kind::Group { g.x0 + 15.0 } else { g.x0 + 4.0 };
     // A name longer than the header ends with an ellipsis; the full name shows while renaming.
-    let name = elide(ui, &name, mono(11.0), header_name_width(g, kind));
+    let name = elide(ui, &name, bold(NAME_PT), header_name_width(g, kind));
     let renaming = matches!(app.rename, Some((r, _)) if r == i);
     if renaming {
         rename_field(app, ui, i, g);
@@ -728,8 +763,8 @@ fn draw_header(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, hc: [u8; 3])
             pos2(name_x, g.y0 + 10.0),
             Align2::LEFT_CENTER,
             &name,
-            mono(11.0),
-            HEADER_TEXT,
+            bold(NAME_PT),
+            ink,
         );
     }
     if resp.double_clicked() {
@@ -741,19 +776,14 @@ fn draw_header(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, hc: [u8; 3])
             let ghost = Rect::from_center_size(p, g.header.size());
             let layer = egui::LayerId::new(egui::Order::Tooltip, Id::unique("strip_drag_ghost"));
             let gp = ui.ctx().layer_painter(layer).with_clip_rect(ghost);
-            let c = |v: u8| (v as f32 * 0.75 + 0.5) as u8;
-            gp.rect_filled(
-                ghost,
-                0.0,
-                Color32::from_rgb(c(hc[0]), c(hc[1]), c(hc[2])).gamma_multiply(0.75),
-            );
+            gp.rect_filled(ghost, 5.0, col(theme().strip_sel).gamma_multiply(0.85));
             let nx = ghost.min.x + (name_x - g.x0);
             gp.text(
                 pos2(nx, ghost.center().y),
                 Align2::LEFT_CENTER,
                 &name,
-                mono(11.0),
-                HEADER_TEXT,
+                bold(NAME_PT),
+                ink,
             );
         }
     }
@@ -780,7 +810,7 @@ fn draw_header(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, hc: [u8; 3])
                 pos2(c.x, c.y + 3.0),
             ]
         };
-        hp.add(Shape::convex_polygon(pts, HEADER_TEXT, Stroke::NONE));
+        hp.add(Shape::convex_polygon(pts, ink, Stroke::NONE));
         let tri = Rect::from_center_size(c, vec2(14.0, 18.0));
         let tr = ui
             .interact(tri, Id::unique(("strip", sid, "fold")), Sense::click())
@@ -1017,7 +1047,7 @@ fn draw_routing(
 
     if kind == Kind::Track {
         let cap = if is_midi { "MIDI From" } else { "Audio From" };
-        p.text(g.cap_in, Align2::LEFT_TOP, cap, mono(TEXT_PT), col(t.text));
+        p.text(caption(g.cap_in), Align2::LEFT_TOP, cap, mono(TEXT_PT), col(t.dim));
         if is_midi {
             let r1 = widgets::combo_frame(ui, id("in1"), g.in1, "All Ins", edit);
             let inputs = app.sess.midi_in.clone();
@@ -1090,7 +1120,7 @@ fn draw_routing(
 
     let s = &app.chans[i].s;
     let cap = if kind == Kind::Master { "Main Out" } else { "Audio To" };
-    p.text(g.cap_out, Align2::LEFT_TOP, cap, mono(TEXT_PT), col(t.text));
+    p.text(caption(g.cap_out), Align2::LEFT_TOP, cap, mono(TEXT_PT), col(t.dim));
     let (out, out_dev) = (s.out, s.out_dev.clone());
     let pair = match out {
         Out::Ext(c) => Some(c),
@@ -1174,28 +1204,20 @@ fn draw_lufs(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo) {
         .painter()
         .with_clip_rect(ui.clip_rect().intersect(g.lufs.expand(1.0)));
     let r = g.lufs;
-    p.rect_filled(r, 1.0, col(t.field));
-    let sc = |v: u8| (v as f32 * 0.5 + 0.5) as u8;
-    p.rect_stroke(
-        r,
-        1.0,
-        Stroke::new(1.0, Color32::from_rgb(sc(t.dim[0]), sc(t.dim[1]), sc(t.dim[2]))),
-        StrokeKind::Inside,
-    );
     let l = app.chans[i].meter.lufs.get();
     let cx = r.center().x;
     p.text(
         pos2(cx - 2.0, r.center().y),
         Align2::RIGHT_CENTER,
         lufs_text(l),
-        mono(10.0),
-        col(t.amber),
+        mono(LUFS_PT),
+        col(t.text),
     );
     p.text(
         pos2(cx + 1.0, r.center().y),
         Align2::LEFT_CENTER,
         "LUFS",
-        mono(8.0),
+        mono(LUFS_UNIT_PT),
         col(t.dim),
     );
     let _ = ui
@@ -1206,67 +1228,11 @@ fn draw_lufs(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo) {
 fn draw_fader(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, edit: bool) {
     let t = theme();
     let sid = app.chans[i].s.id;
-    let p = ui.painter().with_clip_rect(
-        ui.clip_rect()
-            .intersect(Rect::from_min_max(pos2(g.x0, g.y0), pos2(g.x1, g.y1))),
-    );
+    let area = Rect::from_min_max(pos2(g.x0, g.y0), pos2(g.x1, g.y1)).intersect(ui.clip_rect());
+    let p = ui.painter().with_clip_rect(area);
     if g.h <= 0.0 {
         return;
     }
-    // Scale.
-    const SCALE_MARKS: [(i32, &str); 12] = [
-        (6, "6"),
-        (0, "0"),
-        (-6, "6"),
-        (-12, "12"),
-        (-18, "18"),
-        (-24, "24"),
-        (-30, "30"),
-        (-36, "36"),
-        (-42, "42"),
-        (-48, "48"),
-        (-54, "54"),
-        (-60, "60"),
-    ];
-    let mut last_y: Option<f32> = None;
-    for (db, label) in SCALE_MARKS {
-        let y = g.pos_y(fader_pos(db as f32));
-        if last_y.is_none_or(|ly| y - ly >= 9.0) {
-            last_y = Some(y);
-            p.hline((g.xm - 3.0)..=(g.xm - 1.0), y, Stroke::new(1.0, col(t.dim)));
-            let c = if db == 0 { t.text } else { t.dim };
-            p.text(pos2(g.xm - 4.0, y), Align2::RIGHT_CENTER, label, mono(7.5), col(c));
-        }
-    }
-    // Meter.
-    let disp = app.chans[i].disp;
-    for (k, &peak) in disp.iter().enumerate() {
-        let bar = g.meter_bar(k);
-        p.rect_filled(bar, 0.0, col(t.field));
-        if let Some((ft, knee)) = meter_fill(peak, g.top, g.fb) {
-            let green_top = ft.max(knee);
-            p.rect_filled(
-                Rect::from_min_max(pos2(bar.min.x, green_top), pos2(bar.max.x, g.fb)),
-                0.0,
-                METER_GREEN,
-            );
-            if ft < knee {
-                p.rect_filled(
-                    Rect::from_min_max(pos2(bar.min.x, ft), pos2(bar.max.x, knee)),
-                    0.0,
-                    col(t.amber),
-                );
-            }
-        }
-        if peak >= 1.0 {
-            p.rect_filled(
-                Rect::from_min_max(pos2(bar.min.x, g.top), pos2(bar.max.x, g.top + 3.0)),
-                0.0,
-                CLIP_RED,
-            );
-        }
-    }
-    // Handle and interaction.
     let sense = if edit { Sense::click_and_drag() } else { Sense::hover() };
     let resp = ui.interact(g.fader, Id::unique(("strip", sid, "fader")), sense);
     let mut vol = app.chans[i].s.vol;
@@ -1285,17 +1251,119 @@ fn draw_fader(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, edit: bool) {
         app.chans[i].s.vol = 0.0;
         app.touch();
     }
-    let y = g.pos_y(fader_pos(vol));
-    let hc = if resp.dragged() { t.orange } else { t.text };
-    p.add(Shape::convex_polygon(
-        vec![
-            pos2(g.xm - 25.0, y - 5.0),
-            pos2(g.xm - 16.0, y),
-            pos2(g.xm - 25.0, y + 5.0),
-        ],
-        col(hc),
-        Stroke::NONE,
-    ));
+
+    let on = app.chans[i].s.active;
+    let disp = app.chans[i].disp;
+    let heat = if on { bubble::heat(disp[0].max(disp[1])) } else { 0.0 };
+    let aim = bubble::Aim {
+        y: g.pos_y(fader_pos(vol)),
+        on,
+        dragged: resp.dragged(),
+        heat,
+    };
+    let (y, size) = bubble::advance(app, ui, i, g.cx, &aim);
+    let strip = if app.sel.contains(&i) { t.strip_sel } else { t.strip_bg };
+    let source = source_colour(app, i);
+
+    // Scale. Its lines pass under the bubble, which bends them.
+    let bubble_y = y;
+    for (db, y) in scale_marks(g) {
+        let (line, ink) = if db == 0 {
+            (mix(t.off, t.dim, 0.45), t.text)
+        } else {
+            (t.off, t.dim)
+        };
+        let half = BUBBLE_R - 1.0;
+        // Not through the value.
+        let clear = if on {
+            (((y - bubble_y).abs() - 4.0) / 5.0).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let line = col(line).gamma_multiply(clear);
+        p.hline((g.cx - half)..=(g.cx + half), y, Stroke::new(1.0, line));
+        let at = pos2(g.cx - BUBBLE_R - 2.5, y);
+        p.text(at, Align2::RIGHT_CENTER, db.abs(), mono(7.5), col(ink));
+    }
+    // Rail: the source's colour below the bubble. It stops short of the value.
+    let gap = BUBBLE_R * if on { 1.0 } else { 0.9 };
+    let grey = mix(t.off, t.dim, 0.15);
+    for (from, to, colour) in [(g.top, y - gap, grey), (y + gap, g.fb, if on { source } else { grey })] {
+        if to > from {
+            p.vline(g.cx, from..=to, Stroke::new(3.0, col(colour)));
+        }
+    }
+    // Meter.
+    for (k, &peak) in disp.iter().enumerate() {
+        let bar = g.meter_bar(k);
+        p.rect_filled(bar, METER_ROUND, col(t.field));
+        if let Some((ft, knee)) = meter_fill(peak, g.top, g.fb) {
+            let below = Rect::from_min_max(pos2(bar.min.x, ft.max(knee)), pos2(bar.max.x, g.fb));
+            let round = egui::CornerRadius {
+                sw: METER_ROUND as u8,
+                se: METER_ROUND as u8,
+                ..Default::default()
+            };
+            p.rect_filled(below, round, meter_colour(&t));
+            if ft < knee {
+                p.rect_filled(
+                    Rect::from_min_max(pos2(bar.min.x, ft), pos2(bar.max.x, knee)),
+                    0.0,
+                    col(t.amber),
+                );
+            }
+        }
+        if peak >= 1.0 {
+            p.rect_filled(
+                Rect::from_min_max(pos2(bar.min.x, g.top), pos2(bar.max.x, g.top + 3.0)),
+                0.0,
+                CLIP_RED,
+            );
+        }
+    }
+    // Value, then the glass over it.
+    let value = bubble_text(vol);
+    let ink = if on {
+        bubble::look(app, source, strip)
+            .ink
+            .gamma_multiply((size * 1.4 - 0.4).clamp(0.0, 1.0))
+    } else {
+        bubble::paint_ring(&p, pos2(g.cx, y), col(t.dim), strip);
+        col(t.dim)
+    };
+    if !on {
+        p.text(pos2(g.cx, y), Align2::CENTER_CENTER, &value, bold(BUBBLE_PT), ink);
+    }
+    let near = egui::Rangef::new(y - 2.0 * BUBBLE_R, y + 2.0 * BUBBLE_R);
+    let behind = {
+        let mut h = DefaultHasher::new();
+        (t, source).hash(&mut h);
+        for v in [g.top, g.fb] {
+            v.to_bits().hash(&mut h);
+        }
+        for peak in disp {
+            // Only the part of the meter beside the bubble shows in it.
+            let fill = meter_fill(peak, g.top, g.fb).map_or(g.fb, |(ft, _)| ft);
+            near.clamp(fill).to_bits().hash(&mut h);
+            (peak >= 1.0).hash(&mut h);
+        }
+        if near.min < g.lufs.max.y {
+            lufs_text(app.chans[i].meter.lufs.get()).hash(&mut h);
+        }
+        h.finish()
+    };
+    // The buttons beside the fader stay out of the glass.
+    let right = if app.chans[i].s.kind == Kind::Master {
+        g.x1
+    } else {
+        g.power.min.x - 0.5
+    };
+    let clip = area.intersect(Rect::everything_left_of(right));
+    bubble::cover(app, i, g.cx, clip, heat, strip, behind);
+    if on {
+        bubble::value(app, pos2(g.cx, y), clip, value, ink);
+    }
+
     // In Map Mode the overlay takes the hover, but the original still shows the value below
     // the fader as soon as the pointer is over it (screen 22b).
     if resp.hovered() || resp.dragged() || (app.map_mode && resp.contains_pointer()) {
@@ -1475,7 +1543,7 @@ mod tests {
         assert_eq!(g.pan.center().x, default_geo().pan.center().x);
         assert_eq!(g.pan.size(), vec2(22.0, 22.0));
         assert_eq!(g.lufs.min.y, g.b + 26.0);
-        assert_eq!(g.top, g.b + 44.0);
+        assert_eq!(g.top, g.b + 58.0);
         assert_eq!(g.power, default_geo().power);
     }
 
@@ -1489,27 +1557,24 @@ mod tests {
         assert_eq!(g.cap_out.y, 102.0);
         assert_eq!((g.out1.min.y, g.out1.max.y), (115.0, 131.0));
         assert_eq!((g.out2.min.y, g.out2.max.y), (133.0, 149.0));
-        assert_eq!(g.line1, 153.0);
         assert_eq!([g.row(0), g.row(1), g.row(2), g.row(3)], [156.0, 173.0, 190.0, 207.0]);
         assert_eq!(g.b, 230.0);
-        assert_eq!(g.line2, 227.0);
         assert_eq!((g.vol.min.x, g.vol.min.y, g.vol.max.y), (3.0, 232.0, 247.0));
         assert_eq!((g.lufs.min.y, g.lufs.max.y), (250.0, 264.0));
-        assert_eq!(g.fader, Rect::from_min_max(pos2(19.0, 268.0), pos2(55.0, 608.0)));
-        assert_eq!(g.h, 340.0);
-        assert_eq!(g.xm, 45.0);
-        assert_eq!(g.meter_bar(1).min.x, 50.0);
+        assert_eq!(g.fader, Rect::from_min_max(pos2(12.0, 265.0), pos2(56.5, 618.0)));
+        assert_eq!((g.cx, g.h, g.xm), (30.0, 319.0, 49.5));
+        // Between the bubble and the buttons, touching neither.
+        assert!(g.meter_bar(0).min.x > g.cx + BUBBLE_R && g.meter_bar(1).max.x < g.power.min.x);
         assert_eq!(g.power, Rect::from_min_max(pos2(57.5, 572.0), pos2(71.5, 586.0)));
         assert_eq!((g.solo.min.y, g.solo.max.y), (592.0, 606.0));
-        assert_eq!(g.under, Rect::from_min_max(pos2(0.0, 614.0), pos2(74.0, 620.0)));
         assert_eq!(g.send_bar(0), Rect::from_min_max(pos2(14.0, 156.0), pos2(70.0, 170.0)));
         assert_eq!(g.post_pre(1), Rect::from_min_max(pos2(44.0, 173.0), pos2(80.0, 187.0)));
         // Master: fader shifted by the extra width.
         let m = Geo::new(Rect::from_min_max(pos2(1008.0, 28.0), pos2(1100.0, 620.0)), 4);
-        assert_eq!(m.fader.min.x, 1036.0);
+        assert_eq!(m.cx, m.header.center().x);
         // R = 2 and R = 5 (measured B values).
         let g2 = Geo::new(Rect::from_min_max(pos2(0.0, 28.0), pos2(74.0, 620.0)), 2);
-        assert_eq!((g2.line2, g2.b), (193.0, 196.0));
+        assert_eq!(g2.b, 196.0);
         let g5 = Geo::new(Rect::from_min_max(pos2(0.0, 28.0), pos2(74.0, 620.0)), 5);
         assert_eq!(g5.b, 247.0);
     }
@@ -1517,9 +1582,15 @@ mod tests {
     #[test]
     fn fader_position_and_scale() {
         let g = default_geo();
-        assert_eq!(g.pos_y(fader_pos(6.0)), 268.0);
-        assert_eq!(g.pos_y(fader_pos(0.0)), 319.0);
-        assert!((g.pos_y(fader_pos(-60.0)) - 589.45).abs() < 0.1);
+        assert_eq!(g.pos_y(fader_pos(6.0)), 282.0);
+        assert!((g.pos_y(fader_pos(0.0)) - 329.85).abs() < 0.1);
+        assert!((g.pos_y(fader_pos(-60.0)) - 583.6).abs() < 0.1);
+        // At both ends the bubble stays inside the strip, below the loudness.
+        for db in [6.0, -70.0] {
+            let y = g.pos_y(fader_pos(db));
+            assert!(y - BUBBLE_R > g.lufs.max.y && y + BUBBLE_R < g.y1);
+            assert!(g.fader.contains(pos2(g.cx, y)));
+        }
         let marks = scale_marks(&g);
         let dbs: Vec<i32> = marks.iter().map(|m| m.0).collect();
         assert_eq!(dbs, vec![6, 0, -6, -12, -18, -24, -30, -36, -42, -48, -54, -60]);
@@ -1535,6 +1606,8 @@ mod tests {
         assert_eq!(db_text(-80.0), "-inf");
         assert_eq!(db_text(0.0), "0.0");
         assert_eq!(db_text(-12.66), "-12.7");
+        let short = [6.0, 0.4, 0.0, -0.4, -12.66, -69.0, -69.6, -70.0].map(bubble_text);
+        assert_eq!(short, ["6", "0", "0", "0", "−13", "−69", "−∞", "−∞"]);
         assert_eq!(db_tip(-12.66), "-12.7 dB");
         assert_eq!(db_tip(-70.0), "-inf dB");
         assert_eq!(pan_text(0.0), "C");
@@ -1626,6 +1699,61 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(pan_edit(0.4, &o), Some(0.0));
+    }
+
+    #[test]
+    fn fader_drag_fine_drag_and_reset() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(crate::model::Session::default());
+        let rect = Rect::from_min_max(pos2(0.0, 28.0), pos2(74.0, 620.0));
+        let time = std::cell::Cell::new(0.0);
+        let frame = |app: &mut App, events| {
+            time.set(time.get() + 0.05);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 700.0))),
+                time: Some(time.get()),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| show(app, ui, 0, rect));
+            out.textures_delta.clear();
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let g = Geo::new(rect, app.n_returns());
+        // The bubble itself, right of the old handle's reach.
+        let at = pos2(g.cx + 12.0, g.pos_y(fader_pos(app.chans[0].s.vol)));
+        let to = |dy: f32| vec![egui::Event::PointerMoved(at + vec2(0.0, dy))];
+        let pos = |app: &App| fader_pos(app.chans[0].s.vol);
+        frame(&mut app, to(0.0));
+        frame(&mut app, vec![button(at, true)]);
+        // The first move starts the drag; egui then reports every move.
+        frame(&mut app, to(20.0));
+        let start = pos(&app);
+        frame(&mut app, to(60.0));
+        assert!((start - pos(&app) - 40.0 / g.h).abs() < 1e-3);
+        let start = pos(&app);
+        let shift = egui::Event::ModifiersChanged(egui::Modifiers::SHIFT);
+        frame(&mut app, [vec![shift], to(100.0)].concat());
+        assert!((start - pos(&app) - 10.0 / g.h).abs() < 1e-3);
+        frame(&mut app, vec![button(at + vec2(0.0, 100.0), false)]);
+        assert!(app.chans[0].s.vol < -3.0);
+        time.set(time.get() + 1.0);
+        for pressed in [true, false, true, false] {
+            frame(&mut app, vec![button(at, pressed)]);
+        }
+        assert_eq!(app.chans[0].s.vol, 0.0);
+        // Map Mode: the fader does not move.
+        app.map_mode = true;
+        frame(&mut app, vec![button(at, true)]);
+        frame(&mut app, to(50.0));
+        frame(&mut app, to(90.0));
+        assert_eq!(app.chans[0].s.vol, 0.0);
+        assert!(app.map_ctrls.contains(&(g.fader, Target::Vol(app.chans[0].s.id))));
     }
 
     #[test]
@@ -1722,8 +1850,8 @@ mod tests {
         }
         sess.strips[1].parent = 10;
         let app = App::blank(sess);
-        assert_eq!(header_colour(&app, 1), PALETTE[9]);
-        assert_eq!(header_colour(&app, 2), PALETTE[8]);
+        assert_eq!(source_colour(&app, 1), PALETTE[9]);
+        assert_eq!(source_colour(&app, 2), PALETTE[8]);
         assert_eq!(return_letter(&app, 4), 'B');
     }
 

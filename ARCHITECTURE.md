@@ -27,6 +27,8 @@ has to keep.
 | `plugin::isolated` | Linux: each plugin in a process of its own, behind the `Processor` trait. `shared` is the memory and the messages, `child` the plugin's process, `rt` the audio thread's side |
 | `shell::*` | single instance, `--tray`, tray icon, show/hide loop, autostart, icon |
 | `ui::*` | everything drawn, and the application state `ui::App` |
+| `ui::bubble` | motion of the bubble faders: spring, stretch, burst, inflation, the colours the Main hears |
+| `ui::glass` | paints the bubbles in one OpenGL callback: refracts a copy of the screen, keeps the finished picture of a still one, plain discs when the shader cannot run |
 | `ui::device_windows` | immediate egui viewports for built-in editors, one per live device |
 | `ui::eq` | RL-EQ tile and editor window: graph, band bar and box, numeric fields, top and bottom bars, the editor's own undo |
 | `ui::leveler` | shared RL-2A controls and meters for the tile and editor |

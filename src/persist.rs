@@ -355,11 +355,6 @@ pub fn save_theme_to(path: &Path, t: &Theme) -> std::io::Result<()> {
     write_atomic(path, &serde_json::to_vec_pretty(t)?)
 }
 
-/// Deletes `theme.json` (no error if it is not there).
-pub fn delete_theme() {
-    let _ = std::fs::remove_file(crate::paths::theme_file());
-}
-
 /// `path -> (mtime in ns since 1970, size in bytes, entries)`.
 pub type ScanCache = HashMap<String, (u64, u64, Vec<Entry>)>;
 

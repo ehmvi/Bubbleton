@@ -8,7 +8,9 @@ use std::sync::RwLock;
 static THEME: RwLock<Theme> = RwLock::new(Theme::DEFAULT);
 
 /// Built-in theme presets offered in Preferences.
-pub const PRESETS: [(&str, Theme); 4] = [
+pub const PRESETS: [(&str, Theme); 6] = [
+    ("Night", Theme::NIGHT),
+    ("Pearl", Theme::PEARL),
     ("Classic Dark", Theme::CLASSIC_DARK),
     ("Classic Light", Theme::CLASSIC_LIGHT),
     ("Cool Dark", Theme::COOL_DARK),
@@ -87,6 +89,11 @@ pub fn col(c: [u8; 3]) -> egui::Color32 {
 /// `[r, g, b]` with an alpha byte (unmultiplied input, as the spec's alpha forms).
 pub fn col_a(c: [u8; 3], a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], a)
+}
+
+/// `a` with a share `f` of `b`.
+pub fn mix(a: [u8; 3], b: [u8; 3], f: f32) -> [u8; 3] {
+    std::array::from_fn(|i| egui::lerp(f32::from(a[i])..=f32::from(b[i]), f).round() as u8)
 }
 
 /// WCAG contrast ratio of two opaque colours, 1 to 21.
@@ -188,7 +195,7 @@ pub fn with_contrast(c: [u8; 3], bg: [u8; 3], ratio: f32) -> [u8; 3] {
     out
 }
 
-/// The monospace font (Hack) at `size` points. Every text of the app uses this face.
+/// The app's text font at `size` points: Source Sans 3, whose digits all have one width.
 pub fn mono(size: f32) -> FontId {
     FontId::monospace(size)
 }
@@ -228,15 +235,53 @@ pub fn dim_text(s: impl Into<String>) -> egui::RichText {
     egui::RichText::new(s.into()).color(col(theme().dim))
 }
 
-/// egui's default fonts with the proportional family made identical to the monospace one, so
-/// every text is drawn in Hack (spec 3.2).
+/// Semibold, for values.
+pub fn semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("semibold".into()))
+}
+
+/// Bold, for strip names.
+pub fn bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("bold".into()))
+}
+
+/// Source Sans 3 in every family, then egui's own fonts for the characters it lacks.
 pub fn fonts() -> egui::FontDefinitions {
     let mut f = egui::FontDefinitions::default();
-    if let Some(m) = f.families.get(&FontFamily::Monospace).cloned() {
-        f.families.insert(FontFamily::Proportional, m);
+    let rest = f.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
+    for (name, file, families) in [
+        (
+            "SourceSans3-Regular",
+            &include_bytes!("../../assets/fonts/SourceSans3-Regular.otf")[..],
+            vec![FontFamily::Monospace, FontFamily::Proportional],
+        ),
+        (
+            "SourceSans3-Semibold",
+            &include_bytes!("../../assets/fonts/SourceSans3-Semibold.otf")[..],
+            vec![FontFamily::Name("semibold".into())],
+        ),
+        (
+            "SourceSans3-Bold",
+            &include_bytes!("../../assets/fonts/SourceSans3-Bold.otf")[..],
+            vec![FontFamily::Name("bold".into())],
+        ),
+    ] {
+        let data = egui::FontData::from_static(file).tweak(egui::FontTweak {
+            scale: FONT_SCALE,
+            ..Default::default()
+        });
+        f.font_data.insert(name.to_owned(), data.into());
+        for family in families {
+            let faces = std::iter::once(name.to_owned()).chain(rest.iter().cloned());
+            f.families.insert(family, faces.collect());
+        }
     }
     f
 }
+
+/// Font sizes in the code were chosen for Hack, which looks larger. This scale gives Source
+/// Sans 3 the same height of lowercase letters: 10.5 becomes 12.
+const FONT_SCALE: f32 = 8.0 / 7.0;
 
 /// Text style sizes (spec 3.3); families stay egui's defaults.
 pub const TEXT_SIZES: [(TextStyle, f32); 5] = [
@@ -263,6 +308,7 @@ pub fn visuals(t: &Theme) -> egui::Visuals {
     w.inactive.bg_stroke = Stroke::new(1.0, col_a(t.dim, 89));
     w.hovered.weak_bg_fill = col(t.strip_sel);
     w.hovered.bg_stroke = Stroke::new(1.0, col(t.dim));
+    w.open.weak_bg_fill = col(t.strip_bg);
     v.window_stroke = Stroke::new(1.0, col_a(t.dim, 153));
     v.window_fill = col(t.panel);
     v.panel_fill = col(t.panel);
@@ -324,7 +370,7 @@ mod tests {
 
     #[test]
     fn panel_brightness_selects_base_visuals() {
-        for ((name, preset), light) in PRESETS.into_iter().zip([false, true, false, false]) {
+        for ((name, preset), light) in PRESETS.into_iter().zip([false, true, false, true, false, false]) {
             assert_eq!(preset_name(&preset), name);
             assert_eq!(is_light(&preset), light, "{name}");
             assert_eq!(visuals(&preset).dark_mode, !light, "{name}");
@@ -378,8 +424,12 @@ mod tests {
     }
 
     #[test]
-    fn proportional_is_monospace() {
+    fn every_family_is_source_sans_with_fallbacks() {
         let f = fonts();
+        for id in [mono(12.0), semibold(12.0), bold(12.0), FontId::proportional(12.0)] {
+            let faces = &f.families[&id.family];
+            assert!(faces[0].starts_with("SourceSans3") && faces.len() > 1, "{faces:?}");
+        }
         assert_eq!(
             f.families[&FontFamily::Proportional],
             f.families[&FontFamily::Monospace]

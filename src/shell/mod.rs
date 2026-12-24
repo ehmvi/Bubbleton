@@ -206,6 +206,19 @@ pub struct LoopCfg {
     pub tray: fn() -> TrayState,
 }
 
+/// Linux shows this icon where it finds no installed one. On macOS an icon set here would
+/// replace the one of the app bundle in the Dock, so none is set.
+fn window_icon() -> egui::IconData {
+    if cfg!(target_os = "macos") {
+        return egui::IconData::default();
+    }
+    egui::IconData {
+        rgba: icon::rgba(32),
+        width: 32,
+        height: 32,
+    }
+}
+
 /// The eframe options of the main window (spec app-shell 2.1 step 5).
 fn native_options() -> eframe::NativeOptions {
     let viewport = egui::ViewportBuilder::default()
@@ -213,11 +226,7 @@ fn native_options() -> eframe::NativeOptions {
         .with_app_id("bubbleton")
         .with_inner_size([1100.0, 760.0])
         .with_min_inner_size([520.0, 420.0])
-        .with_icon(egui::IconData {
-            rgba: icon::rgba32(),
-            width: 32,
-            height: 32,
-        });
+        .with_icon(window_icon());
     eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Glow,

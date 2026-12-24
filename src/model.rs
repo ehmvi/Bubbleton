@@ -299,7 +299,7 @@ impl Target {
 }
 
 /// UI colours as `[r, g, b]`. Written to `theme.json` as pretty JSON, 2-space indent.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(default)]
 pub struct Theme {
     pub win_bg: [u8; 3],
@@ -322,7 +322,45 @@ pub struct Theme {
 }
 
 impl Theme {
-    /// Classic dark theme (default).
+    /// Bubbleton's own dark theme, given to new installs.
+    pub const NIGHT: Theme = Theme {
+        win_bg: [18, 11, 28],
+        strip_bg: [31, 21, 48],
+        strip_sel: [46, 33, 69],
+        panel: [25, 17, 38],
+        field: [12, 7, 20],
+        text: [244, 238, 251],
+        dim: [157, 144, 180],
+        teal: [74, 58, 140],
+        orange: [255, 176, 32],
+        amber: [255, 198, 92],
+        off: [59, 47, 80],
+        cyan: [185, 168, 255],
+        solo: [124, 149, 255],
+        map: [124, 92, 230],
+        scanlines: 0,
+    };
+
+    /// Bubbleton's own light theme.
+    pub const PEARL: Theme = Theme {
+        win_bg: [226, 217, 234],
+        strip_bg: [246, 241, 249],
+        strip_sel: [230, 220, 245],
+        panel: [238, 231, 243],
+        field: [255, 253, 255],
+        text: [28, 13, 46],
+        dim: [102, 88, 121],
+        teal: [207, 192, 255],
+        orange: [207, 106, 0],
+        amber: [154, 86, 0],
+        off: [203, 193, 216],
+        cyan: [106, 79, 216],
+        solo: [111, 140, 255],
+        map: [109, 73, 214],
+        scanlines: 0,
+    };
+
+    /// Classic dark theme.
     pub const CLASSIC_DARK: Theme = Theme {
         win_bg: [16, 16, 18],
         strip_bg: [30, 30, 34],
@@ -398,7 +436,8 @@ impl Theme {
         scanlines: 0,
     };
 
-    /// Default theme.
+    /// Fills the colours missing from a theme file, and the look of a session from before
+    /// Night that never picked a theme. New installs get [`Theme::NIGHT`].
     pub const DEFAULT: Theme = Self::CLASSIC_DARK;
 }
 
@@ -850,6 +889,8 @@ mod tests {
         assert_eq!(Theme::default(), Theme::CLASSIC_DARK);
         assert_eq!(serde_json::from_str::<Theme>("{}").unwrap(), Theme::CLASSIC_DARK);
         for theme in [
+            Theme::NIGHT,
+            Theme::PEARL,
             Theme::CLASSIC_DARK,
             Theme::CLASSIC_LIGHT,
             Theme::COOL_DARK,

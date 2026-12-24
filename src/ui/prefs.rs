@@ -482,10 +482,8 @@ fn appearance_section(app: &mut App, ui: &mut egui::Ui) {
             }
         }
         if ui.button("Reset to Default").clicked() {
-            style::set_theme(Theme::DEFAULT);
-            style::apply(ui.ctx());
-            persist::delete_theme();
-            app.sess.theme.clear();
+            app.status = style::apply_theme(ui.ctx(), "Night", Theme::NIGHT);
+            app.sess.theme = "Night".to_string();
             app.dirty = true;
         }
     });

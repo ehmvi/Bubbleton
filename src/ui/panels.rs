@@ -1551,7 +1551,7 @@ mod tests {
     #[test]
     fn tuner_prompt_keeps_clear_of_the_strobe() {
         let ctx = egui::Context::default();
-        // The app's fonts: its proportional face is Hack too, wider than egui's default.
+        // The app's fonts, not egui's defaults.
         ctx.set_fonts(crate::ui::style::fonts());
         for w in [240.0, crate::ui::devices::W_TUNER - 8.0, 420.0] {
             let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(w, 83.0));

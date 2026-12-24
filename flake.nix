@@ -25,8 +25,8 @@
             src = lib.fileset.toSource {
               root = ./.;
               fileset = lib.fileset.unions (
-                [ ./Cargo.toml ./Cargo.lock ./src ./tests ./examples ]
-                ++ lib.optionals linux [ ./packaging/bubbleton.desktop ./packaging/bubbleton.png ]
+                [ ./Cargo.toml ./Cargo.lock ./src ./assets ./tests ./examples ]
+                ++ lib.optionals linux [ ./packaging/bubbleton.desktop ./packaging/icons ]
                 ++ lib.optionals darwin [ ./.cargo/config.toml ./packaging ]
               );
             };
@@ -40,7 +40,10 @@
 
             postInstall = if linux then ''
               install -Dm644 packaging/bubbleton.desktop $out/share/applications/bubbleton.desktop
-              install -Dm644 packaging/bubbleton.png $out/share/icons/hicolor/256x256/apps/bubbleton.png
+              install -Dm644 assets/fonts/LICENSE.md $out/share/doc/bubbleton/SourceSans3-LICENSE.md
+              for n in 16 22 24 32 48 64 128 256; do
+                install -Dm644 packaging/icons/$n.png $out/share/icons/hicolor/''${n}x$n/apps/bubbleton.png
+              done
             '' else ''
               app="$out/Applications/Bubbleton.app"
               bash packaging/macos-bundle.sh "$out/bin/bubbleton" "$app" "$version"

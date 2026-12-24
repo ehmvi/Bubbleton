@@ -1,11 +1,15 @@
 //! Widgets shared by the strip and the device panel.
 //! Other modules use only what is declared here.
-use super::style::{col, col_a, mono, theme};
+use super::style::{col, col_a, mono, semibold, theme};
 use eframe::egui;
 use egui::{Align2, Color32, CornerRadius, Id, Key, Rect, Sense, Stroke, StrokeKind};
 
 /// Text size of buttons and value boxes.
 pub const TEXT_PT: f32 = 10.5;
+/// Text size of a value box (13 pt in Source Sans 3).
+const VALUE_PT: f32 = 11.375;
+/// Corner radius of fields and buttons.
+const ROUND: f32 = 5.0;
 
 /// The small text button used all over the UI (S, Post/Pre, toggles in panels, "x").
 /// `active` draws the lit look. Returns the response of the click area.
@@ -23,7 +27,7 @@ pub fn button_colored(ui: &mut egui::Ui, rect: Rect, text: &str, fill: Color32, 
     let id = rect_id(ui, "button", text, rect);
     let resp = ui.interact(rect, id, Sense::click());
     let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
-    p.rect_filled(rect, 1.0, fill);
+    p.rect_filled(rect, ROUND.min(rect.height() * 0.3), fill);
     p.text(rect.center(), Align2::CENTER_CENTER, text, mono(TEXT_PT), label);
     resp
 }
@@ -126,12 +130,12 @@ pub fn value_box(
     };
     let resp = ui.interact(rect, id, sense);
     let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
-    p.rect_filled(rect, 1.0, col(t.field));
+    p.rect_filled(rect, ROUND, col(t.field));
     if let Some(f) = fill {
         let f = f.clamp(0.0, 1.0);
         if f > 0.0 {
             let r = Rect::from_min_max(rect.min, egui::pos2(rect.min.x + f * rect.width(), rect.max.y));
-            p.rect_filled(r, 1.0, col(t.teal));
+            p.rect_filled(r, ROUND, col(t.teal));
         }
     }
     out.hovered = resp.hovered() || resp.dragged();
@@ -142,7 +146,7 @@ pub fn value_box(
         let escape = escape_pressed(ui);
         let te = egui::TextEdit::singleline(&mut buf)
             .id(id.with("edit"))
-            .font(mono(TEXT_PT))
+            .font(semibold(VALUE_PT))
             .text_color(col(t.text))
             .frame(egui::Frame::NONE)
             .margin(egui::Margin::ZERO)
@@ -165,9 +169,15 @@ pub fn value_box(
         return out;
     }
     if resp.hovered() || resp.dragged() {
-        p.rect_stroke(rect, 1.0, Stroke::new(1.0, col(t.dim)), StrokeKind::Inside);
+        p.rect_stroke(rect, ROUND, Stroke::new(1.0, col(t.dim)), StrokeKind::Inside);
     }
-    p.text(rect.center(), Align2::CENTER_CENTER, text, mono(TEXT_PT), col(t.text));
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        semibold(VALUE_PT),
+        col(t.text),
+    );
     if !enabled {
         return out;
     }
@@ -235,17 +245,14 @@ pub(super) fn paint_knob(ui: &egui::Ui, rect: Rect, v: f32, bipolar: bool) {
 pub fn combo_frame(ui: &mut egui::Ui, id: Id, rect: Rect, text: &str, enabled: bool) -> egui::Response {
     let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
     let t = theme();
-    // Border: `dim` at alpha 153 at rest (measured 1C452C on screen 11), the hovered widget
-    // stroke of the style otherwise.
-    let stroke = if resp.hovered() && enabled {
-        ui.visuals().widgets.hovered.bg_stroke
-    } else {
-        Stroke::new(1.0, col_a(t.dim, 153))
-    };
+    // No border at rest, the hovered widget stroke of the style otherwise.
     let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect.expand(1.0)));
-    let radius = CornerRadius::same(5);
+    let radius = CornerRadius::same(ROUND as u8);
     p.rect_filled(rect, radius, col(t.field));
-    p.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
+    if resp.hovered() && enabled {
+        let stroke = ui.visuals().widgets.hovered.bg_stroke;
+        p.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
+    }
     // Arrow: a ▼ about 9 wide, 5 high, near the right end (measured on screen 11).
     let c = egui::pos2(rect.max.x - 11.0, rect.center().y);
     let arrow_col = if crate::ui::style::is_light(&t) {
@@ -266,7 +273,7 @@ pub fn combo_frame(ui: &mut egui::Ui, id: Id, rect: Rect, text: &str, enabled: b
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), mono(TEXT_PT), col(t.text));
     job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
     let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
-    let pos = egui::pos2(rect.min.x + 4.0, rect.center().y - galley.size().y / 2.0);
+    let pos = egui::pos2(rect.min.x + 5.0, rect.center().y - galley.size().y / 2.0);
     p.galley(pos, galley, col(t.text));
     resp
 }

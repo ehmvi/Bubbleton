@@ -79,7 +79,7 @@ impl ksni::Tray for BubbletonTray {
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         // Several sizes so hosts need not scale the 32 px one.
-        [22, 32, 48, 64].into_iter().map(pixmap).collect()
+        super::icon::SIZES.into_iter().map(pixmap).collect()
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {

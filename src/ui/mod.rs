@@ -19,11 +19,13 @@ use std::time::Instant;
 
 pub mod app;
 pub mod browser;
+pub mod bubble;
 mod device_windows;
 pub mod devices;
 pub mod dialogs;
 mod eq;
 pub mod frame;
+mod glass;
 mod history;
 mod leveler;
 pub mod mixer;
@@ -232,6 +234,7 @@ pub struct App {
     pub top_ui: topbar::State,
     pub mixer_ui: mixer::State,
     pub strip_ui: strip::State,
+    pub bubbles: bubble::State,
     pub dev_ui: devices::State,
     pub panel_ui: panels::State,
     pub browser_ui: browser::State,
@@ -277,6 +280,7 @@ impl App {
             top_ui: Default::default(),
             mixer_ui: Default::default(),
             strip_ui: Default::default(),
+            bubbles: Default::default(),
             dev_ui: Default::default(),
             panel_ui: Default::default(),
             browser_ui: Default::default(),
