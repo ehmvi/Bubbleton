@@ -6,6 +6,8 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-24
+
 ### Fixed
 
 - Preferences no longer covers the menus or runs out of sight. Its sections (General, Appearance,

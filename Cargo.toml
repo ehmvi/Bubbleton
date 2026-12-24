@@ -1,6 +1,6 @@
 [package]
 name = "bubbleton"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 publish = false
 description = "A small live mixer and plugin host for Linux and macOS"
