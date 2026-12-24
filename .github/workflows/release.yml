@@ -1,6 +1,7 @@
 name: Release
 
 # Pushing a tag vX.Y.Z builds both archives and publishes a GitHub release with them.
+# The tests run in CI: publishing requires its success on the same commit.
 # "Run workflow" (manual) only builds both archives and keeps them as workflow artifacts.
 on:
   push:
@@ -45,12 +46,17 @@ jobs:
             exit 1
           fi
           if [ "$GITHUB_REF_TYPE" = tag ]; then tools/changelog.sh "$version" > /dev/null; fi
-      - name: Test
-        run: cargo test --locked
       - name: Build
         run: cargo build --release --locked
       - name: Package
         run: tools/package.sh
+      - name: Check the extracted program
+        run: |
+          mkdir "$RUNNER_TEMP/extracted"
+          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP/extracted" --strip-components=1
+          bin="$RUNNER_TEMP/extracted/bin/bubbleton"
+          test "$("$bin" --version)" = "bubbleton $(tools/version.sh)"
+          test "$("$bin" --probe-vst3 /missing.vst3)" = '[]'
       - uses: actions/upload-artifact@v7
         with:
           name: bubbleton-${{ steps.version.outputs.version }}-x86_64-linux
@@ -66,8 +72,6 @@ jobs:
         run: |
           rustup toolchain install
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      - name: Test
-        run: cargo test --locked
       - name: Build and package
         run: |
           cargo build --locked --release --target aarch64-apple-darwin
