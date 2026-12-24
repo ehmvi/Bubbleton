@@ -15,15 +15,21 @@ use std::time::{Duration, Instant};
 /// How often the device lists are re-read while the window is open (listing talks to the
 /// audio server, so not every frame).
 const LIST_PERIOD: Duration = Duration::from_secs(2);
-/// Width of the audio combo boxes (spec 2.2).
-const COMBO_W: f32 = 220.0;
-/// Cell margins of the Audio grid.
-const GRID_MARGIN: egui::Margin = egui::Margin {
-    left: 6,
-    right: 6,
-    top: 3,
-    bottom: 3,
-};
+/// Width of the window: at first, and at least. The user stretches it from its corner.
+const WIDTH: f32 = 420.0;
+const MIN_WIDTH: f32 = 390.0;
+/// Least height of the scrolled part, however low the window sits or the user folds it.
+const MIN_BODY: f32 = 90.0;
+/// Height of the title bar and of a section's header.
+const HEAD_H: f32 = 34.0;
+const SECTION_H: f32 = 31.0;
+/// Height of a setting's row and its controls, and the width of its name.
+const ROW_H: f32 = 22.0;
+const NAME_W: f32 = 150.0;
+/// Space kept between the window and the edges of the app.
+const EDGE: f32 = 12.0;
+/// The help of MIDI Map Mode.
+const MAP_TIP: &str = "Click a blue control in the mixer, then press the button on your controller.";
 /// Audio device rows and the texts of their empty choice. The empty output is the default
 /// device of the system.
 const INPUT_ROW: &str = "Microphone";
@@ -33,8 +39,25 @@ const DEFAULT_OUTPUT: &str = "System default";
 const FALLBACK_RATES: [u32; 3] = [44100, 48000, 96000];
 const FALLBACK_BLOCKS: [usize; 4] = [64, 128, 256, 512];
 
+/// The sections in display order: the app, then (after a gap) the sound.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Section {
+    General,
+    Appearance,
+    Audio,
+    PlugIns,
+    Midi,
+}
+
+const SECTIONS: [(Section, &str); 5] = [
+    (Section::General, "General"),
+    (Section::Appearance, "Appearance"),
+    (Section::Audio, "Audio"),
+    (Section::PlugIns, "Plug-Ins"),
+    (Section::Midi, "MIDI"),
+];
+
 /// State owned by this module.
-#[derive(Default)]
 pub struct State {
     /// `show_prefs` of the previous frame, to detect opening.
     was_open: bool,
@@ -48,6 +71,29 @@ pub struct State {
     autostart: bool,
     /// The "Add plugin folder path" buffer.
     folder: String,
+    /// Which of [`SECTIONS`] are unfolded.
+    unfolded: [bool; SECTIONS.len()],
+    width: f32,
+    /// Height the user gave the window; `None` follows the content.
+    height: Option<f32>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            was_open: false,
+            input_at_open: String::new(),
+            listed: None,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            midi_ports: Vec::new(),
+            autostart: false,
+            folder: String::new(),
+            unfolded: SECTIONS.map(|(s, _)| s == Section::Audio),
+            width: WIDTH,
+            height: None,
+        }
+    }
 }
 
 /// Effects collected while drawing and applied after the window, like the original.
@@ -85,14 +131,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
     let before = app.sess.audio.clone();
     let mut after = After::default();
-    let mut open = true;
-    let ctx = ui.ctx().clone();
-    egui::Window::new("Preferences")
-        .open(&mut open)
-        .resizable(false)
-        .collapsible(false)
-        .vscroll(true)
-        .show(&ctx, |ui| contents(app, ui, &mut after));
+    let open = window(app, ui.ctx(), &mut after);
     if !open {
         app.show_prefs = false;
     }
@@ -162,65 +201,461 @@ fn add_mic(app: &mut App, channels: usize) {
         r#"Your microphone is on the "Mic" track. Pick "Mic" as the microphone in Discord and other programs."#.into();
 }
 
-fn contents(app: &mut App, ui: &mut egui::Ui, after: &mut After) {
+/// Where the window first opens: under the menus, in the empty space between the tracks and
+/// the returns when it fits there, so that the levels stay in view; else centred.
+fn first_pos(content: egui::Rect, free: egui::Rangef, width: f32) -> egui::Pos2 {
+    let x = if free.span() >= width {
+        free.center()
+    } else {
+        content.center().x
+    } - width / 2.0;
+    egui::pos2(x.max(content.left()), content.top() + super::topbar::TOP_H + 16.0)
+}
+
+/// Draws the window; false once its close button was clicked.
+fn window(app: &mut App, ctx: &egui::Context, after: &mut After) -> bool {
     let t = style::theme();
-    audio_section(app, ui);
-    ui.separator();
-    midi_section(app, ui, after, &t);
-    ui.separator();
-    plugins_section(app, ui, after);
-    ui.separator();
-    appearance_section(app, ui);
-    ui.separator();
-    general_section(app, ui);
+    let content = ctx.content_rect();
+    let width = app.prefs_ui.width.min(content.width() - 2.0 * EDGE).max(MIN_WIDTH);
+    let mut open = true;
+    let frame = egui::Frame::window(&ctx.global_style())
+        .inner_margin(0.0)
+        .corner_radius(8.0)
+        .fill(style::col(t.panel))
+        .stroke(egui::Stroke::new(1.0, style::col(style::mix(t.panel, t.cyan, 0.72))))
+        .shadow(egui::Shadow {
+            offset: [0, 10],
+            blur: 30,
+            spread: 3,
+            color: egui::Color32::from_black_alpha(if style::is_light(&t) { 51 } else { 128 }),
+        });
+    egui::Area::new(egui::Id::unique("Preferences"))
+        .kind(egui::UiKind::Window)
+        .default_pos(first_pos(content, app.mixer_ui.free_x(), width))
+        .constrain(true)
+        .show(ctx, |ui| {
+            frame.show(ui, |ui| {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                let top = ui.max_rect().top();
+                let room = content.bottom() - EDGE - top;
+                // An area offers its last size: without this, a folded window stays small.
+                ui.set_max_height(room);
+                open = title_bar(app, ui, &t);
+                let height = app.prefs_ui.height.map_or(room, |h| h.min(room));
+                let body = egui::ScrollArea::vertical()
+                    .max_height((height - HEAD_H).max(MIN_BODY))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        egui::Frame::new().inner_margin(5.0).show(ui, |ui| {
+                            for (i, (which, _)) in SECTIONS.iter().enumerate() {
+                                if i > 0 {
+                                    let gap = if *which == Section::Audio { 12.0 } else { 3.0 };
+                                    ui.add_space(gap);
+                                }
+                                section(app, ui, i, after, &t);
+                            }
+                        });
+                    });
+                grip(app, ui, HEAD_H + body.content_size.y, &t);
+            });
+        });
+    open
+}
+
+/// The title, "Fold all" and the close button. False once closed. The rest of the bar moves
+/// the window.
+fn title_bar(app: &mut App, ui: &mut egui::Ui, t: &Theme) -> bool {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), HEAD_H), egui::Sense::hover());
+    let radius = egui::CornerRadius {
+        nw: 8,
+        ne: 8,
+        sw: 0,
+        se: 0,
+    };
+    ui.painter().rect_filled(rect, radius, style::col(t.strip_sel));
+    ui.painter().text(
+        rect.left_center() + egui::vec2(12.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        "Preferences",
+        style::bold(13.0),
+        style::col(t.text),
+    );
+    let colour = |r: &egui::Response| {
+        if r.hovered() {
+            style::col(t.text)
+        } else {
+            quiet(t, t.strip_sel)
+        }
+    };
+    let close = egui::Rect::from_center_size(rect.right_center() - egui::vec2(18.0, 0.0), egui::Vec2::splat(24.0));
+    let x = ui.interact(close, egui::Id::unique(("Preferences", "close")), egui::Sense::click());
+    x.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Close"));
+    let stroke = egui::Stroke::new(1.3, colour(&x));
+    let cross = egui::Rect::from_center_size(close.center(), egui::Vec2::splat(10.0));
+    ui.painter()
+        .line_segment([cross.left_top(), cross.right_bottom()], stroke);
+    ui.painter()
+        .line_segment([cross.right_top(), cross.left_bottom()], stroke);
+
+    let any = app.prefs_ui.unfolded.contains(&true);
+    let text = if any { "Fold all" } else { "Open all" };
+    let fold = egui::Rect::from_min_max(
+        egui::pos2(close.left() - 64.0, close.top()),
+        egui::pos2(close.left() - 2.0, close.bottom()),
+    );
+    let all = ui.interact(
+        fold,
+        egui::Id::unique(("Preferences", "fold_all")),
+        egui::Sense::click(),
+    );
+    all.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
+    ui.painter().text(
+        fold.right_center() - egui::vec2(6.0, 0.0),
+        egui::Align2::RIGHT_CENTER,
+        text,
+        style::mono(12.0),
+        colour(&all),
+    );
+    if all.clicked() {
+        app.prefs_ui.unfolded = [!any; SECTIONS.len()];
+    }
+    !x.clicked()
+}
+
+/// The corner that stretches the window. `full` is the height that shows everything.
+fn grip(app: &mut App, ui: &mut egui::Ui, full: f32, t: &Theme) {
+    let win = ui.min_rect();
+    let corner = win.right_bottom();
+    let rect = egui::Rect::from_min_max(corner - egui::Vec2::splat(14.0), corner);
+    let r = ui
+        .interact(rect, egui::Id::unique(("Preferences", "grip")), egui::Sense::drag())
+        .on_hover_cursor(egui::CursorIcon::ResizeNwSe);
+    if let Some(p) = r.interact_pointer_pos().filter(|_| r.dragged()) {
+        let widest = (ui.ctx().content_rect().right() - EDGE - win.left()).max(MIN_WIDTH);
+        app.prefs_ui.width = (p.x - win.left()).clamp(MIN_WIDTH, widest);
+        let h = (p.y - win.top()).max(HEAD_H + MIN_BODY);
+        // Past the content it follows the content again.
+        app.prefs_ui.height = (h < full).then_some(h);
+    }
+    let stroke = egui::Stroke::new(1.0, style::col(t.dim));
+    for d in [4.0, 8.0] {
+        let c = corner - egui::Vec2::splat(3.0);
+        ui.painter()
+            .line_segment([c - egui::vec2(d, 0.0), c - egui::vec2(0.0, d)], stroke);
+    }
+}
+
+/// `dim` made readable on `bg`: the names of the settings and the help texts.
+fn quiet(t: &Theme, bg: [u8; 3]) -> egui::Color32 {
+    style::col(style::with_contrast(t.dim, bg, 5.0))
+}
+
+fn quiet_text(s: impl Into<String>) -> egui::RichText {
+    let t = style::theme();
+    egui::RichText::new(s.into()).color(quiet(&t, t.strip_bg))
+}
+
+/// What a folded section says on the right, and whether it is a warning.
+fn summary(app: &App, section: Section) -> (String, bool) {
+    let st = &app.prefs_ui;
+    match section {
+        Section::General if st.autostart => ("Starts at login".into(), false),
+        Section::General => ("Does not start at login".into(), false),
+        Section::Appearance => (theme_label(&app.sess.theme, &style::theme()).to_owned(), false),
+        Section::Audio => audio_summary(
+            &app.sess.audio.wasapi_in,
+            app.audio.as_ref().map(|b| b.info().latency_ms),
+        ),
+        Section::PlugIns if app.scanning => ("Scanning...".into(), false),
+        Section::PlugIns => (count(app.sess.plugins.len(), "plugin"), false),
+        Section::Midi => (midi_summary(&app.sess.midi_in, app.sess.maps.len()), false),
+    }
+}
+
+fn audio_summary(mic: &str, latency_ms: Option<f64>) -> (String, bool) {
+    let Some(ms) = latency_ms else {
+        return ("No audio device".into(), true);
+    };
+    let name = if mic.is_empty() { "No microphone" } else { mic };
+    (format!("{name}, {ms:.1} ms"), mic.is_empty())
+}
+
+fn midi_summary(inputs: &[String], maps: usize) -> String {
+    let inputs = match inputs {
+        [] => "No input".to_owned(),
+        [one] => one.clone(),
+        more => count(more.len(), "input"),
+    };
+    if maps == 0 {
+        inputs
+    } else {
+        format!("{inputs}, {}", count(maps, "mapping"))
+    }
+}
+
+fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+/// Section `i` of [`SECTIONS`]: its header, and its settings while unfolded.
+fn section(app: &mut App, ui: &mut egui::Ui, i: usize, after: &mut After, t: &Theme) {
+    let (which, title) = SECTIONS[i];
+    let mut fold = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        egui::Id::unique(("Preferences", title)),
+        false,
+    );
+    fold.set_open(app.prefs_ui.unfolded[i]);
+    let bg = if fold.is_open() {
+        t.strip_bg
+    } else {
+        style::mix(t.panel, t.strip_bg, 0.55)
+    };
+    egui::Frame::new()
+        .fill(style::col(bg))
+        .corner_radius(6.0)
+        .show(ui, |ui| {
+            if section_header(app, ui, which, title, fold.openness(ui.ctx()), t).clicked() {
+                app.prefs_ui.unfolded[i] ^= true;
+                ui.ctx().request_repaint();
+            }
+            fold.show_body_unindented(ui, |ui| {
+                let margin = egui::Margin {
+                    left: 25,
+                    right: 11,
+                    top: 3,
+                    bottom: 12,
+                };
+                egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    control_style(ui, t);
+                    match which {
+                        Section::General => general_section(app, ui),
+                        Section::Appearance => appearance_section(app, ui),
+                        Section::Audio => audio_section(app, ui),
+                        Section::PlugIns => plugins_section(app, ui, after),
+                        Section::Midi => midi_section(app, ui, after, t),
+                    }
+                });
+            });
+        });
+}
+
+fn section_header(
+    app: &App,
+    ui: &mut egui::Ui,
+    which: Section,
+    title: &str,
+    openness: f32,
+    t: &Theme,
+) -> egui::Response {
+    let size = egui::vec2(ui.available_width(), SECTION_H);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let (text, warn) = summary(app, which);
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::DisclosureTriangle,
+            true,
+            openness > 0.5,
+            format!("{title}: {text}"),
+        )
+    });
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, 6.0, style::col(t.strip_bg));
+    }
+    if resp.has_focus() {
+        p.rect_stroke(
+            rect,
+            6.0,
+            egui::Stroke::new(1.0, style::col(t.cyan)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let turn = egui::emath::Rot2::from_angle(openness * std::f32::consts::FRAC_PI_2);
+    let at = egui::pos2(rect.left() + 13.0, rect.center().y);
+    let arrow = [(-3.0, -4.5), (3.0, 0.0), (-3.0, 4.5)].map(|(x, y)| at + turn * egui::vec2(x, y));
+    let arrow_colour = if openness > 0.5 || resp.hovered() {
+        style::col(t.text)
+    } else {
+        quiet(t, t.strip_bg)
+    };
+    p.add(egui::Shape::convex_polygon(
+        arrow.to_vec(),
+        arrow_colour,
+        egui::Stroke::NONE,
+    ));
+    let name = p.text(
+        egui::pos2(rect.left() + 25.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        title,
+        style::semibold(13.0),
+        style::col(t.text),
+    );
+    if openness < 1.0 {
+        let colour = if warn {
+            style::col(style::with_contrast(t.amber, t.strip_bg, 4.5))
+        } else {
+            quiet(t, t.strip_bg)
+        };
+        let right = rect.right() - 11.0;
+        let font = style::mono(12.0);
+        let text = style::elide(ui, &text, font.clone(), right - name.right() - 16.0);
+        ui.painter().text(
+            egui::pos2(right, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            text,
+            font,
+            colour.gamma_multiply(1.0 - openness),
+        );
+    }
+    resp
+}
+
+/// Sizes and colours of the controls: flat buttons in `off`, as on the device tiles.
+fn control_style(ui: &mut egui::Ui, t: &Theme) {
+    let s = ui.style_mut();
+    s.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    s.spacing.interact_size.y = ROW_H;
+    s.spacing.button_padding = egui::vec2(8.0, 1.0);
+    let w = &mut s.visuals.widgets;
+    for v in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+        v.corner_radius = egui::CornerRadius::same(5);
+        v.expansion = 0.0;
+        v.weak_bg_fill = style::col(t.off);
+    }
+    w.inactive.bg_stroke = egui::Stroke::NONE;
+}
+
+/// A row: the setting's name, then its control in the space left.
+fn row<R>(ui: &mut egui::Ui, name: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(NAME_W, ROW_H), egui::Sense::hover());
+        let t = style::theme();
+        ui.painter().text(
+            rect.left_center(),
+            egui::Align2::LEFT_CENTER,
+            name,
+            style::mono(12.0),
+            quiet(&t, t.strip_bg),
+        );
+        add(ui)
+    })
+    .inner
+}
+
+/// A combo box over the width left, with the fill of the mixer's fields.
+fn combo(ui: &mut egui::Ui, id: &str, text: String, add: impl FnOnce(&mut egui::Ui)) {
+    let field = style::col(style::theme().field);
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets;
+        for v in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+            v.weak_bg_fill = field;
+        }
+        egui::ComboBox::from_id_salt(id)
+            .width(ui.available_width())
+            .truncate()
+            .selected_text(text)
+            .show_ui(ui, |ui| {
+                // The hovered line needs the usual highlight again.
+                let t = style::theme();
+                ui.visuals_mut().widgets.hovered.weak_bg_fill = style::col(t.strip_sel);
+                add(ui);
+            });
+    });
+}
+
+/// A checkbox whose box takes the accent colour while on.
+fn check(ui: &mut egui::Ui, on: &mut bool, label: &str, enabled: bool) -> egui::Response {
+    let t = style::theme();
+    ui.scope(|ui| {
+        let mark = egui::Stroke::new(2.0, style::readable_on(&t, t.field, style::col(t.cyan)));
+        let w = &mut ui.visuals_mut().widgets;
+        for v in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+            v.corner_radius = egui::CornerRadius::same(4);
+            v.bg_fill = style::col(if *on { t.cyan } else { t.field });
+            v.fg_stroke = mark;
+            v.bg_stroke = egui::Stroke::new(1.0, style::col(if *on { t.cyan } else { t.dim }));
+        }
+        ui.add_enabled(enabled, egui::Checkbox::new(on, label))
+    })
+    .inner
+}
+
+/// The dark box around a list of folders or mappings.
+fn list(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let margin = egui::Margin {
+        left: 8,
+        right: 3,
+        top: 3,
+        bottom: 3,
+    };
+    egui::Frame::new()
+        .fill(style::col(style::theme().field))
+        .corner_radius(5.0)
+        .inner_margin(margin)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            add(ui);
+        });
+}
+
+/// A line of a [`list`]: `text`, cut when too long, then `extra` (laid out from the right) and
+/// a remove button. True when that was clicked.
+fn list_line(ui: &mut egui::Ui, text: &str, tip: &str, extra: impl FnOnce(&mut egui::Ui)) -> bool {
+    let size = egui::vec2(ui.available_width(), 21.0);
+    ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let gone = ui
+            .add(
+                egui::Button::new(quiet_text("x"))
+                    .frame(false)
+                    .min_size(egui::vec2(20.0, 19.0)),
+            )
+            .on_hover_text(tip)
+            .clicked();
+        extra(ui);
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.add(egui::Label::new(text).truncate());
+        });
+        gone
+    })
+    .inner
 }
 
 fn audio_section(app: &mut App, ui: &mut egui::Ui) {
-    ui.heading("Audio");
     let info = app.audio.as_ref().map(|b| b.info().clone());
     let st = &app.prefs_ui;
     let cfg = &mut app.sess.audio;
-    // Cell margins 6/6/3/3 (stored as one constant in the original): 22 px row pitch and the
-    // controls at x 172 in screen 06.
-    egui::Grid::new("prefs_audio").cell_margin(GRID_MARGIN).show(ui, |ui| {
-        ui.label(INPUT_ROW);
+    row(ui, INPUT_ROW, |ui| {
         device_combo(ui, "prefs_in", &mut cfg.wasapi_in, NO_INPUT, &st.inputs);
-        ui.end_row();
-
-        ui.label(OUTPUT_ROW);
-        device_combo(ui, "prefs_out", &mut cfg.wasapi_out, DEFAULT_OUTPUT, &st.outputs);
-        ui.end_row();
-
-        let rates = info.as_ref().map_or(FALLBACK_RATES.to_vec(), |i| i.rates.clone());
-        ui.label("Sample Rate");
-        egui::ComboBox::from_id_salt("prefs_sr")
-            .width(COMBO_W)
-            .selected_text(cfg.sr.to_string())
-            .show_ui(ui, |ui| {
-                for r in rates {
-                    ui.selectable_value(&mut cfg.sr, r, r.to_string());
-                }
-            });
-        ui.end_row();
-
-        let blocks = info.as_ref().map_or(FALLBACK_BLOCKS.to_vec(), |i| i.blocks.clone());
-        ui.label("Buffer Size");
-        egui::ComboBox::from_id_salt("prefs_block")
-            .width(COMBO_W)
-            .selected_text(block_text(cfg.block))
-            .show_ui(ui, |ui| {
-                for b in blocks {
-                    ui.selectable_value(&mut cfg.block, b, block_text(b));
-                }
-            });
-        ui.end_row();
-
-        if let Some(i) = &info {
-            ui.label("Overall Latency");
-            ui.label(latency_text(i.latency_ms, i.in_ch, i.out_ch));
-            ui.end_row();
-        }
     });
+    row(ui, OUTPUT_ROW, |ui| {
+        device_combo(ui, "prefs_out", &mut cfg.wasapi_out, DEFAULT_OUTPUT, &st.outputs);
+    });
+    let rates = info.as_ref().map_or(FALLBACK_RATES.to_vec(), |i| i.rates.clone());
+    row(ui, "Sample Rate", |ui| {
+        combo(ui, "prefs_sr", cfg.sr.to_string(), |ui| {
+            for r in rates {
+                ui.selectable_value(&mut cfg.sr, r, r.to_string());
+            }
+        });
+    });
+    let blocks = info.as_ref().map_or(FALLBACK_BLOCKS.to_vec(), |i| i.blocks.clone());
+    row(ui, "Buffer Size", |ui| {
+        combo(ui, "prefs_block", block_text(cfg.block), |ui| {
+            for b in blocks {
+                ui.selectable_value(&mut cfg.block, b, block_text(b));
+            }
+        });
+    });
+    if let Some(i) = &info {
+        row(ui, "Overall Latency", |ui| {
+            ui.label(egui::RichText::new(format!("{:.2} ms", i.latency_ms)).font(style::semibold(12.0)));
+            ui.add(egui::Label::new(quiet_text(channels_text(i.in_ch, i.out_ch))).truncate());
+        });
+    }
 }
 
 /// A device combo whose first item (`empty`) stands for the empty name.
@@ -230,32 +665,44 @@ fn device_combo(ui: &mut egui::Ui, id: &str, value: &mut String, empty: &str, na
     } else {
         value.clone()
     };
-    egui::ComboBox::from_id_salt(id)
-        .width(COMBO_W)
-        .selected_text(shown)
-        .show_ui(ui, |ui| {
-            ui.selectable_value(value, String::new(), empty);
-            for n in names {
-                ui.selectable_value(value, n.clone(), n.as_str());
-            }
-        });
+    combo(ui, id, shown, |ui| {
+        ui.selectable_value(value, String::new(), empty);
+        for n in names {
+            ui.selectable_value(value, n.clone(), n.as_str());
+        }
+    });
 }
 
 fn block_text(n: usize) -> String {
     format!("{n} Samples")
 }
 
-fn latency_text(ms: f64, in_ch: usize, out_ch: usize) -> String {
-    format!("{ms:.2} ms   ({in_ch} in / {out_ch} out channels)")
+fn channels_text(in_ch: usize, out_ch: usize) -> String {
+    format!("{in_ch} in / {out_ch} out channels")
 }
 
 fn midi_section(app: &mut App, ui: &mut egui::Ui, after: &mut After, t: &Theme) {
-    ui.heading("MIDI");
-    ui.label(style::dim_text("Tick the MIDI inputs Bubbleton should listen to."));
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), ROW_H),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            if ui.button("Refresh").clicked() {
+                app.prefs_ui.midi_ports = audio::midi_inputs();
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let text = if app.prefs_ui.midi_ports.is_empty() {
+                    "No MIDI inputs found. Plug in a controller."
+                } else {
+                    "Tick the MIDI inputs Bubbleton should listen to."
+                };
+                ui.add(egui::Label::new(quiet_text(text)).truncate());
+            });
+        },
+    );
     for name in &app.prefs_ui.midi_ports {
         let was = app.sess.midi_in.iter().any(|n| n == name);
         let mut on = was;
-        ui.checkbox(&mut on, name.as_str());
+        check(ui, &mut on, name, true);
         if on != was {
             if on {
                 app.sess.midi_in.push(name.clone());
@@ -265,52 +712,45 @@ fn midi_section(app: &mut App, ui: &mut egui::Ui, after: &mut After, t: &Theme) 
             after.midi_changed = true;
         }
     }
-    if app.prefs_ui.midi_ports.is_empty() {
-        ui.label("No MIDI inputs found (plug in a controller, then Refresh).");
+    let button = if app.map_mode {
+        egui::Button::new(egui::RichText::new("Exit MIDI Map Mode").color(egui::Color32::WHITE)).fill(style::col(t.map))
+    } else {
+        egui::Button::new("MIDI Map Mode  (Ctrl+M)")
+    };
+    if ui.add(button).on_hover_text(MAP_TIP).clicked() {
+        app.map_mode = !app.map_mode;
+        app.midi.map_mode.store(app.map_mode, Ordering::Relaxed);
+        app.armed = None;
     }
-    ui.horizontal(|ui| {
-        if ui.button("Refresh").clicked() {
-            app.prefs_ui.midi_ports = audio::midi_inputs();
-        }
-        let text = if app.map_mode {
-            "Exit MIDI Map Mode"
-        } else {
-            "MIDI Map Mode  (Ctrl+M)"
-        };
-        if ui.button(text).clicked() {
-            app.map_mode = !app.map_mode;
-            app.midi.map_mode.store(app.map_mode, Ordering::Relaxed);
-            app.armed = None;
-        }
-    });
-    ui.label(style::dim_text(
-        "To map: turn on MIDI Map Mode, click a blue control, then press the button on your controller.",
-    ));
+    if app.map_mode {
+        ui.label(quiet_text(MAP_TIP));
+    }
     if app.sess.maps.is_empty() {
         return;
     }
-    ui.label(format!("Mappings ({})", app.sess.maps.len()));
-    for i in 0..app.sess.maps.len() {
-        let name = target_name(app, app.sess.maps[i].target);
-        let mut changed = false;
-        let map = &mut app.sess.maps[i];
-        ui.horizontal(|ui| {
-            if ui.small_button("x").on_hover_text("Remove mapping").clicked() {
+    list(ui, |ui| {
+        for i in 0..app.sess.maps.len() {
+            let name = target_name(app, app.sess.maps[i].target);
+            let mut changed = false;
+            let map = &mut app.sess.maps[i];
+            let text = midi::row_text(map.msg, &name);
+            let gone = list_line(ui, &text, "Remove mapping", |ui| {
+                if midi::has_range(map) {
+                    let tgt = map.target;
+                    changed |= range_field(ui, &mut map.max, 1.0, tgt, t);
+                    ui.label(quiet_text("Max"));
+                    changed |= range_field(ui, &mut map.min, 0.0, tgt, t);
+                    ui.label(quiet_text("Min"));
+                }
+            });
+            if gone {
                 after.remove_map = Some(i);
             }
-            ui.label(midi::row_text(map.msg, &name));
-            if midi::has_range(map) {
-                let tgt = map.target;
-                ui.label(style::dim_text("Min"));
-                changed |= range_field(ui, &mut map.min, 0.0, tgt, t);
-                ui.label(style::dim_text("Max"));
-                changed |= range_field(ui, &mut map.max, 1.0, tgt, t);
+            if changed {
+                app.dirty = true;
             }
-        });
-        if changed {
-            app.dirty = true;
         }
-    }
+    });
 }
 
 /// [`midi::target_name`] looked up in `app.chans` (the runtime strip list).
@@ -327,7 +767,7 @@ fn target_name(app: &App, target: Target) -> String {
 
 /// Size of a Min/Max field. The original's size is not known (spec open question 2); chosen
 /// to fit "-inf dB" in the 10.5 pt font.
-const FIELD_SIZE: egui::Vec2 = egui::vec2(60.0, 16.0);
+const FIELD_SIZE: egui::Vec2 = egui::vec2(56.0, 17.0);
 
 /// The Min/Max drag field of a mapping row: vertical drag (up increases), Shift for fine
 /// steps, double-click resets to `reset`. Returns true when the value changed.
@@ -342,7 +782,7 @@ fn range_field(ui: &mut egui::Ui, v: &mut f32, reset: f32, target: Target, t: &T
     }
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        p.rect_filled(rect, 2.0, style::col(t.field));
+        p.rect_filled(rect, 4.0, style::col(t.strip_bg));
         p.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -379,37 +819,42 @@ fn pan_text(pan: f32) -> String {
 }
 
 fn plugins_section(app: &mut App, ui: &mut egui::Ui, after: &mut After) {
-    ui.heading("Plug-Ins");
-    for (i, d) in app.sess.plugin_dirs.iter().enumerate() {
-        ui.horizontal(|ui| {
-            if ui.small_button("x").clicked() {
-                after.remove_dir = Some(i);
+    if !app.sess.plugin_dirs.is_empty() {
+        list(ui, |ui| {
+            for (i, d) in app.sess.plugin_dirs.iter().enumerate() {
+                if list_line(ui, d, "Remove folder", |_| ()) {
+                    after.remove_dir = Some(i);
+                }
             }
-            ui.label(d.as_str());
         });
     }
-    ui.horizontal(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut app.prefs_ui.folder)
-                .hint_text("Add plugin folder path")
-                .desired_width(260.0),
-        );
-        if ui.button("Add").clicked() {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), ROW_H),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            let add = ui.button("Add").clicked();
+            ui.add(
+                egui::TextEdit::singleline(&mut app.prefs_ui.folder)
+                    .hint_text("Add plugin folder path")
+                    .desired_width(f32::INFINITY),
+            );
             let p = app.prefs_ui.folder.trim().to_string();
-            if !p.is_empty() {
+            if add && !p.is_empty() {
                 app.sess.plugin_dirs.push(p);
                 app.prefs_ui.folder.clear();
                 after.rescan = true;
             }
+        },
+    );
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(!app.scanning, egui::Button::new("Rescan Plug-Ins"))
+            .clicked()
+        {
+            after.rescan = true;
         }
+        ui.label(quiet_text(format!("{} found", count(app.sess.plugins.len(), "plugin"))));
     });
-    if ui
-        .add_enabled(!app.scanning, egui::Button::new("Rescan Plug-Ins"))
-        .clicked()
-    {
-        after.rescan = true;
-    }
-    ui.label(format!("{} plugins found", app.sess.plugins.len()));
 }
 
 fn theme_label<'a>(name: &'a str, current: &Theme) -> &'a str {
@@ -421,16 +866,19 @@ fn theme_label<'a>(name: &'a str, current: &Theme) -> &'a str {
 }
 
 fn appearance_section(app: &mut App, ui: &mut egui::Ui) {
-    ui.heading("Appearance");
     let current = style::theme();
     let selected = theme_label(&app.sess.theme, &current);
     let mut picked = None;
-    ui.horizontal(|ui| {
-        ui.label("Theme");
-        egui::ComboBox::from_id_salt("prefs_theme")
-            .width(180.0)
-            .selected_text(selected)
-            .show_ui(ui, |ui| {
+    row(ui, "Theme", |ui| {
+        let layout = egui::Layout::right_to_left(egui::Align::Center);
+        ui.with_layout(layout, |ui| {
+            if ui.button("Folder").on_hover_text("Open the themes folder").clicked() {
+                let dir = crate::paths::themes_dir();
+                if std::fs::create_dir_all(&dir).is_ok() {
+                    let _ = open::that_detached(dir);
+                }
+            }
+            combo(ui, "prefs_theme", selected.to_owned(), |ui| {
                 for &(name, preset) in &style::PRESETS {
                     if ui.selectable_label(selected == name, name).clicked() {
                         picked = Some((name.to_owned(), Some(preset)));
@@ -442,12 +890,7 @@ fn appearance_section(app: &mut App, ui: &mut egui::Ui) {
                     }
                 }
             });
-        if ui.button("Themes Folder").clicked() {
-            let dir = crate::paths::themes_dir();
-            if std::fs::create_dir_all(&dir).is_ok() {
-                let _ = open::that_detached(dir);
-            }
-        }
+        });
     });
     if let Some((name, preset)) = picked {
         if let Some(t) = preset {
@@ -458,10 +901,8 @@ fn appearance_section(app: &mut App, ui: &mut egui::Ui) {
             app.status = format!("'{name}' is not a valid theme file");
         }
     }
-    ui.label(style::dim_text(
-        "Make your own: Export Theme, edit the R,G,B values, then Reload. Drop a Bubbleton theme (.json) or an Ableton Live theme (.ask) onto the window to add it.",
-    ));
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         if ui
             .button("Export Theme")
             .on_hover_text("Write the current colours to theme.json and open it")
@@ -487,10 +928,12 @@ fn appearance_section(app: &mut App, ui: &mut egui::Ui) {
             app.dirty = true;
         }
     });
+    ui.label(quiet_text(
+        "To make your own, export the theme, edit its R,G,B values, then reload. You can also drop a Bubbleton (.json) or Ableton Live (.ask) theme onto the window.",
+    ));
 }
 
 fn general_section(app: &mut App, ui: &mut egui::Ui) {
-    ui.heading("General");
     let st = &mut app.prefs_ui;
     let mut on = st.autostart;
     let (label, help) = if cfg!(target_os = "macos") {
@@ -504,15 +947,14 @@ fn general_section(app: &mut App, ui: &mut egui::Ui) {
             "Closing the window hides Bubbleton to the tray. Audio keeps running until you quit Bubbleton.",
         )
     };
-    if ui
-        .add_enabled(autostart::available(), egui::Checkbox::new(&mut on, label))
+    if check(ui, &mut on, label, autostart::available())
         .on_disabled_hover_text("Start at login requires the installed Bubbleton.app")
         .changed()
     {
         autostart::set(on);
         st.autostart = autostart::enabled();
     }
-    ui.label(style::dim_text(help));
+    ui.label(quiet_text(help));
 }
 
 #[cfg(test)]
@@ -538,9 +980,29 @@ mod tests {
 
     #[test]
     fn texts() {
-        assert_eq!(latency_text(5.333, 2, 2), "5.33 ms   (2 in / 2 out channels)");
-        assert_eq!(latency_text(10.0, 0, 8), "10.00 ms   (0 in / 8 out channels)");
+        assert_eq!(channels_text(2, 2), "2 in / 2 out channels");
         assert_eq!(block_text(128), "128 Samples");
+    }
+
+    #[test]
+    fn summaries() {
+        assert_eq!(audio_summary("Mic", Some(10.66)), ("Mic, 10.7 ms".into(), false));
+        assert_eq!(audio_summary("", Some(5.0)), ("No microphone, 5.0 ms".into(), true));
+        assert_eq!(audio_summary("Mic", None), ("No audio device".into(), true));
+        let two = ["Launchkey".to_owned(), "nanoKONTROL".to_owned()];
+        assert_eq!(midi_summary(&[], 0), "No input");
+        assert_eq!(midi_summary(&two[..1], 1), "Launchkey, 1 mapping");
+        assert_eq!(midi_summary(&two, 3), "2 inputs, 3 mappings");
+        assert_eq!(count(0, "plugin"), "0 plugins");
+    }
+
+    #[test]
+    fn opens_between_tracks_and_returns_when_it_fits() {
+        let app = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 760.0));
+        assert_eq!(first_pos(app, egui::Rangef::new(300.0, 800.0), 420.0).x, 340.0);
+        assert_eq!(first_pos(app, egui::Rangef::new(600.0, 800.0), 420.0).x, 340.0);
+        assert_eq!(first_pos(app, egui::Rangef::new(900.0, 800.0), 420.0).x, 340.0);
+        assert!(first_pos(app, egui::Rangef::new(0.0, 0.0), 420.0).y >= super::super::topbar::TOP_H);
     }
 
     #[test]

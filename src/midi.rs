@@ -403,7 +403,7 @@ pub fn received_text(msg: [u8; 2]) -> String {
 
 /// Label of one row of the mappings list in Preferences: "<msg>   ->   <target>".
 pub fn row_text(msg: [u8; 2], target_name: &str) -> String {
-    format!("{}   ->   {target_name}", msg_text(msg))
+    format!("{} to {target_name}", msg_text(msg))
 }
 
 /// Hover text of a control in Map Mode. `msg` is the message mapped to it, if any.
@@ -872,7 +872,7 @@ mod tests {
             received_text([176, 7]),
             "Received CC 7 ch1. Click a control first, then press it again."
         );
-        assert_eq!(row_text([176, 7], "Mic Volume"), "CC 7 ch1   ->   Mic Volume");
+        assert_eq!(row_text([176, 7], "Mic Volume"), "CC 7 ch1 to Mic Volume");
         assert_eq!(
             hover_text("Mic Volume", None),
             "Mic Volume\nClick, then press a button on your controller"

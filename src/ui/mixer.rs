@@ -20,6 +20,14 @@ pub struct State {
     pub visible: Vec<usize>,
 }
 
+impl State {
+    /// The empty span between the last track and the first Return, as last drawn.
+    pub fn free_x(&self) -> egui::Rangef {
+        let tracks = self.tracks_x0 + self.visible.len() as f32 * STRIP_PITCH;
+        egui::Rangef::new(tracks, self.returns_x0)
+    }
+}
+
 /// Where the parts of the mixer go in `area`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Layout {

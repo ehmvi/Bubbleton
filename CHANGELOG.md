@@ -6,6 +6,15 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Preferences no longer covers the menus or runs out of sight. Its sections (General, Appearance,
+  Audio, Plug-Ins and MIDI) fold, and a folded one still shows its current value. Only Audio is open
+  at first, and Fold all or Open all acts on every section.
+- Preferences opens between the tracks and the returns when there is room, so the levels stay in
+  view. Drag its corner to stretch it.
+- Preferences warns when no microphone is chosen or no audio device is running.
+
 ## [0.4.1] - 2026-12-24
 
 ### Fixed
