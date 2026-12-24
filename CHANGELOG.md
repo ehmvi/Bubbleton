@@ -6,6 +6,12 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+- **Soap bubble faders.** Each volume is a clear bubble with its value inside. It stretches when you
+  move it, ripples with the sound, and bursts when you mute the track.
+- **Night and Pearl.** Choose a dark or a light theme made for Bubbleton in Preferences.
+- **A quieter mixer.** Read longer names and levels at a glance, with a new font and fewer borders.
+- **New icon.** Find Bubbleton by its pearl bubble in your Dock, launcher or tray.
+
 ### Changed
 
 - New icon: a pearl bubble with audio bars. On macOS the bubble sits on a dark plate, and the Dock

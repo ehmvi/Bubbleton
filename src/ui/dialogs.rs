@@ -29,6 +29,16 @@ pub const WHATS_NEW_TITLE: &str = concat!("What's new in Bubbleton ", env!("CARG
 
 /// Bubbleton release notes, newest first. Keep older entries for users who skip releases.
 pub const CHANGELOG: &[(&str, &str, &str)] = &[
+    (
+        "0.4.0",
+        "Faders are soap bubbles",
+        "Each bubble shows its volume, stretches when you move it, ripples with the sound and bursts when you mute the track. Dragging, Shift for fine moves and double-click for 0 dB work as before.",
+    ),
+    (
+        "0.4.0",
+        "Night and Pearl",
+        "Two new themes, one dark and one light. Your colours stay as they are until you pick one in Preferences.",
+    ),
     #[cfg(target_os = "linux")]
     (
         "0.3.0",
