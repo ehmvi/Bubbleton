@@ -6,6 +6,8 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-25
+
 - **Safer sessions.** A damaged value no longer resets your mixer, a failed save tells you, and the
   last five good sessions are kept.
 - **Footswitches that send program changes.** Map them to tracks, solos and devices.
