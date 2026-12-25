@@ -44,7 +44,7 @@ The helper checks the version, release notes, remote `main`, tag availability an
 - The Linux tarball targets x86-64 with glibc 2.35 or newer. It is built on Ubuntu 22.04.
 - The macOS zip contains an ad-hoc signed universal app for macOS 14.2 or newer. The workflow verifies the signature and probes the extracted app. The app is unnotarized.
 
-Check the assets on the [release page](https://github.com/ehmvi/Bubbleton/releases). Re-run the failed job for a transient build failure. If the code needs a fix, prepare a new version. Never move a published tag. Nix installations and downloaded archives can retain the original contents.
+Check the assets on the [release page](https://github.com/ehmvi/Bubbleton/releases). A job that GitHub drops because no Mac runner is free restarts by itself, up to three times. Re-run the failed job for any other transient build failure. If the code needs a fix, prepare a new version. Never move a published tag. Nix installations and downloaded archives can retain the original contents.
 
 ## Rehearse without publishing
 

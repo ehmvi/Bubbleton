@@ -1,0 +1,26 @@
+name: Retry missing Mac
+
+# GitHub drops a job after 15 minutes when no Mac runner is free. Start it again, three
+# times at most. A job that really ran and failed is never restarted.
+on:
+  workflow_run:
+    workflows: [CI, Release]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+jobs:
+  retry:
+    name: Retry
+    if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt <= 3
+    runs-on: ubuntu-24.04
+    steps:
+      # This is always main, never the code of a pull request.
+      - uses: actions/checkout@v7
+      - name: Restart the job if no runner took it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/retry-mac.sh "${{ github.event.workflow_run.id }}" "${{ github.event.workflow_run.run_attempt }}"
