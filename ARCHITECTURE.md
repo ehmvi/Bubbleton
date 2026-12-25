@@ -136,7 +136,7 @@ Shared state between threads:
    The app keeps built-in editor state across eframe runs. Editors hold weak device
    references and reopen only for instances still in a strip or rack.
 8. **No update check** and no "Update available" link (no network access at all).
-9. **Linux autostart** is an XDG autostart file; the Preferences text is "Start at login (in the
+9. **Linux autostart** is an XDG autostart file; the Settings text is "Start at login (in the
    tray)". It is still switched on at the first run, as in the original.
 10. **Linux paths** include config `~/.config/Bubbleton/` (`session.json`, `theme.json`), cache
     `~/.cache/Bubbleton/scan_cache.json`, presets `<Documents>/Bubbleton/Presets`, racks

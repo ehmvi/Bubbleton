@@ -30,6 +30,21 @@ pub const WHATS_NEW_TITLE: &str = concat!("What's new in Bubbleton ", env!("CARG
 /// Bubbleton release notes, newest first. Keep older entries for users who skip releases.
 pub const CHANGELOG: &[(&str, &str, &str)] = &[
     (
+        "0.5.0",
+        "Safer sessions",
+        "A damaged value no longer resets the whole mixer, a save that fails tells you, and the last five good sessions are kept next to the current one.",
+    ),
+    (
+        "0.5.0",
+        "Map footswitches",
+        "MIDI Map Mode (Ctrl+M) now learns program changes, so footswitches that send them can switch tracks, solos and devices.",
+    ),
+    (
+        "0.5.0",
+        "Settings in one click",
+        "The Settings button at the top replaces the Options menu and opens the former Preferences. Hide to Tray (Minimize on macOS) is in the File menu.",
+    ),
+    (
         "0.4.0",
         "Faders are soap bubbles",
         "Each bubble shows its volume, stretches when you move it, ripples with the sound and bursts when you mute the track. Dragging, Shift for fine moves and double-click for 0 dB work as before.",
@@ -37,7 +52,7 @@ pub const CHANGELOG: &[(&str, &str, &str)] = &[
     (
         "0.4.0",
         "Night and Pearl",
-        "Two new themes, one dark and one light. Your colours stay as they are until you pick one in Preferences.",
+        "Two new themes, one dark and one light. Your colours stay as they are until you pick one in Settings.",
     ),
     #[cfg(target_os = "linux")]
     (
@@ -58,7 +73,7 @@ pub const CHANGELOG: &[(&str, &str, &str)] = &[
     (
         "0.2.0",
         "CLAP plugins",
-        "Bubbleton now loads CLAP plugins next to VST3 and VST2, with their editors, MIDI and sidechains. Rescan your plugins in Preferences to list them.",
+        "Bubbleton now loads CLAP plugins next to VST3 and VST2, with their editors, MIDI and sidechains. Rescan your plugins in Settings to list them.",
     ),
     (
         "0.2.0",
@@ -93,7 +108,7 @@ pub const CHANGELOG: &[(&str, &str, &str)] = &[
         } else {
             "Audio and MIDI through PipeWire"
         },
-        "Pick your input and output device and tick your MIDI inputs in Preferences. Choose additional devices per track under Audio From and Audio To.",
+        "Pick your input and output device and tick your MIDI inputs in Settings. Choose additional devices per track under Audio From and Audio To.",
     ),
     (
         "0.1.0",
@@ -113,7 +128,7 @@ pub const CHANGELOG: &[(&str, &str, &str)] = &[
     (
         "0.1.0",
         "Themes and presets",
-        "Pick Classic Dark, Classic Light, Cool Dark or Warm Dark in Preferences, or drop a theme .json file onto the window. Files live in Documents/Bubbleton.",
+        "Pick Classic Dark, Classic Light, Cool Dark or Warm Dark in Settings, or drop a theme .json file onto the window. Files live in Documents/Bubbleton.",
     ),
 ];
 

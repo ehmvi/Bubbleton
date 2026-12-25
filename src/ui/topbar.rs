@@ -1,4 +1,4 @@
-//! Top panel: menus File / Create / Edit / Options and the right-hand indicators.
+//! Top panel: menus File / Create / Edit, the Settings button and the right-hand indicators.
 //! Spec: `ui-main` sections 2.4 and 2.5.
 use super::style::{col, theme};
 use super::{Action, App, Cmd};
@@ -85,12 +85,8 @@ pub const FILE_HIDE: &str = if cfg!(target_os = "macos") {
     "Hide to Tray\tX"
 };
 pub const QUIT: &str = "Quit Bubbleton";
-pub const PREFERENCES: &str = "Preferences...\tCtrl+,";
-pub const OPTIONS_HIDE: &str = if cfg!(target_os = "macos") {
-    "Minimize"
-} else {
-    "Hide to Tray"
-};
+pub const SETTINGS: &str = "Settings";
+const SETTINGS_TIP: &str = "Audio devices, plugins, MIDI and appearance (Ctrl+,)";
 
 /// Text of the audio status label (audio-devices 2.3 "Top-bar status"). `sr` and the latency
 /// use f64 formatting, so 48000.0 prints "48000".
@@ -125,7 +121,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 ui.menu_button("File", |ui| file_menu(app, ui));
                 ui.menu_button("Create", |ui| entries(app, ui, &CREATE_MENU));
                 ui.menu_button("Edit", |ui| entries(app, ui, &EDIT_MENU));
-                ui.menu_button("Options", |ui| options_menu(app, ui));
+                if ui.button(SETTINGS).on_hover_text(SETTINGS_TIP).clicked() {
+                    app.act(Action::Preferences);
+                }
                 if !app.sess.preset.is_empty() {
                     ui.label(egui::RichText::new(format!("Preset: {}", app.sess.preset)).color(col(t.dim)));
                 }
@@ -195,15 +193,6 @@ fn file_menu(app: &mut App, ui: &mut egui::Ui) {
     if ui.button(QUIT).clicked() {
         crate::shell::request_quit();
         ui.close();
-    }
-}
-
-fn options_menu(app: &mut App, ui: &mut egui::Ui) {
-    if ui.add(menu_item(PREFERENCES)).clicked() {
-        queue(app, ui, Action::Preferences, 0);
-    }
-    if ui.add(menu_item(OPTIONS_HIDE)).clicked() {
-        hide(ui);
     }
 }
 

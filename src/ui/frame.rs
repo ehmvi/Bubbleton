@@ -16,7 +16,7 @@ pub const LOADING_TEXT: &str = "LOADING PLUGINS...";
 pub const MAP_HELP: &str = "MIDI Map Mode: click a blue control, then press a button or turn a knob on your controller. Right-click removes. Ctrl+M exits.   ";
 
 /// Prefix of the Map Mode text when no MIDI input is connected (ui-main 2.5, 81 characters).
-pub const NO_MIDI_PREFIX: &str = "No MIDI input is on: Options > Preferences > MIDI, tick your controller's port.  ";
+pub const NO_MIDI_PREFIX: &str = "No MIDI input is on: Settings > MIDI, tick your controller's port.  ";
 
 /// Status bar fill while Map Mode is on.
 pub const MAP_BAR: Color32 = Color32::from_rgb(52, 56, 96);
@@ -343,11 +343,11 @@ mod tests {
 
     #[test]
     fn status_texts() {
-        assert_eq!(NO_MIDI_PREFIX.chars().count(), 81);
+        assert_eq!(NO_MIDI_PREFIX.chars().count(), 68);
         assert_eq!(status_text(false, false, "Found 0 plugins"), "Found 0 plugins");
         assert_eq!(
             status_text(true, false, "Found 0 plugins"),
-            "No MIDI input is on: Options > Preferences > MIDI, tick your controller's port.  MIDI Map Mode: click a blue control, then press a button or turn a knob on your controller. Right-click removes. Ctrl+M exits.   Found 0 plugins"
+            "No MIDI input is on: Settings > MIDI, tick your controller's port.  MIDI Map Mode: click a blue control, then press a button or turn a knob on your controller. Right-click removes. Ctrl+M exits.   Found 0 plugins"
         );
         assert!(status_text(true, true, "x").starts_with("MIDI Map Mode:"));
     }
@@ -513,8 +513,8 @@ mod headless {
         );
         // Escape closes an open menu and nothing else; afterwards hover texts appear again.
         app.map_mode = true;
-        click(&mut app, &ctx, egui::pos2(185.0, 13.0));
-        assert!(egui::Popup::is_any_open(&ctx), "Options menu open");
+        click(&mut app, &ctx, egui::pos2(125.0, 13.0));
+        assert!(egui::Popup::is_any_open(&ctx), "Edit menu open");
         run(&mut app, &ctx, vec![key(Key::Escape, N)], 3, &mut |app, ui| {
             frame(app, ui)
         });
@@ -531,6 +531,17 @@ mod headless {
             ),
             "{texts:?}"
         );
+    }
+
+    /// Settings is a button of its own: one click opens the window, without a menu.
+    #[test]
+    fn settings_button_opens_the_window() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        run(&mut app, &ctx, vec![], 3, &mut |app, ui| frame(app, ui));
+        assert!(!app.show_prefs);
+        click(&mut app, &ctx, egui::pos2(185.0, 13.0));
+        assert!(app.show_prefs && !egui::Popup::is_any_open(&ctx));
     }
 
     #[derive(Debug)]

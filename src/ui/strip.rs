@@ -465,7 +465,7 @@ fn heading(ui: &mut egui::Ui, text: &str) {
 }
 
 /// The popup of a routing combo: at least as wide as the combo, wider when an item needs it;
-/// items never wrap (screens 20c, 20d, 21-dd-*: "Enable MIDI inputs in Preferences",
+/// items never wrap (screens 20c, 20d, 21-dd-*: "Enable MIDI inputs in Settings",
 /// "All Channels" and "Sends Only" each stay on one line).
 fn combo_popup(resp: &egui::Response, min_w: f32, add: impl FnOnce(&mut egui::Ui)) {
     egui::Popup::menu(resp).width(min_w).show(|ui| {
@@ -1053,7 +1053,7 @@ fn draw_routing(
             let inputs = app.sess.midi_in.clone();
             combo_popup(&r1, g.in1.width(), |ui| {
                 if inputs.is_empty() {
-                    ui.label(egui::RichText::new("Enable MIDI inputs in Preferences").font(mono(TEXT_PT)));
+                    ui.label(egui::RichText::new("Enable MIDI inputs in Settings").font(mono(TEXT_PT)));
                 } else {
                     // All ticked inputs are merged (midi 2.8): "All Ins" is the only real choice.
                     item(ui, true, "All Ins");

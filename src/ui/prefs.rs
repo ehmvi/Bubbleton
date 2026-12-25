@@ -277,7 +277,7 @@ fn title_bar(app: &mut App, ui: &mut egui::Ui, t: &Theme) -> bool {
     ui.painter().text(
         rect.left_center() + egui::vec2(12.0, 0.0),
         egui::Align2::LEFT_CENTER,
-        "Preferences",
+        "Settings",
         style::bold(13.0),
         style::col(t.text),
     );

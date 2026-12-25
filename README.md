@@ -83,7 +83,7 @@ tar -xzf bubbleton-0.4.2-x86_64-linux.tar.gz -C ~/.local --strip-components=1
 
 ## Quick start
 
-1. Open **Options → Preferences** to choose your audio input/output devices, enable MIDI inputs, and scan your plugin folders.
+1. Open **Settings** to choose your audio input/output devices, enable MIDI inputs, and scan your plugin folders.
 2. Double-click the empty mixer area to add an audio track (or use **Create** for MIDI and Return tracks).
 3. Click a track, then click the bottom device strip to add built-in tools, plugins, or an Audio Effect Rack.
 4. Click the small arrows above any track's power button to switch between compact sliders and rotary knobs.
