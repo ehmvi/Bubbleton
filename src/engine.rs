@@ -1736,11 +1736,10 @@ impl Engine {
     /// of `midi` section 2.5 (engine column). `status` and `d2` are the message's
     /// status byte and third byte. A strip or index that does not exist is ignored.
     pub fn apply_map(&mut self, map: &Map, status: u8, d2: u8) {
-        let note = status & 0xF0 == 0x90;
-        if note && d2 == 0 {
-            // A released key has no mapping effect (the mapping thread never passes one).
+        // A released key has no mapping effect (the mapping thread never passes one).
+        let Some((press, d2)) = crate::midi::trigger(status, d2) else {
             return;
-        }
+        };
         let id = map.target.strip();
         let Some(s) = self.b.strips.iter_mut().find(|s| s.id == id) else {
             return;
@@ -1750,7 +1749,7 @@ impl Engine {
         match map.target {
             Target::Vol(_) => {
                 // `min`: the fader curve can overshoot its top by an ulp.
-                s.vol = if note {
+                s.vol = if press {
                     toggle_db(s.vol)
                 } else {
                     fader_db(x).min(VOL_MAX)
@@ -1758,12 +1757,12 @@ impl Engine {
                 s.fader_lin = stereo_gain(s.vol, s.pan);
             }
             Target::Pan(_) => {
-                s.pan = if note { 0.0 } else { (2.0 * x - 1.0).clamp(-1.0, 1.0) };
+                s.pan = if press { 0.0 } else { (2.0 * x - 1.0).clamp(-1.0, 1.0) };
                 s.fader_lin = stereo_gain(s.vol, s.pan);
             }
             Target::Send(_, i) => {
                 if let Some(v) = s.sends.get_mut(i as usize) {
-                    *v = if note {
+                    *v = if press {
                         toggle_db(*v)
                     } else {
                         fader_db(FADER_UNITY * x).min(SEND_MAX)
@@ -3122,6 +3121,38 @@ mod tests {
         e.apply_map(&map(Target::DevOn(1, 2)), on, 1);
         e.apply_map(&map(Target::DevOn(1, 9)), on, 1);
         e.apply_map(&map(Target::Vol(42)), cc, 1);
+    }
+
+    /// A program change has no value (its third byte is 0) and acts like a pressed key.
+    #[test]
+    fn program_change_presses_every_target() {
+        let g = gain(1.0);
+        let mut t = track(1);
+        t.sends = vec![-70.0];
+        t.slots = vec![Slot::Dev(g.clone())];
+        let mut e = engine(vec![t, cfg(2, Kind::Return), master(3)], 64);
+        e.b.strips[0].pan = 0.5;
+        let mut press = |target| {
+            let map = Map {
+                msg: [0xC0, 0],
+                target,
+                min: 0.2,
+                max: 0.8,
+            };
+            e.apply_map(&map, 0xC0, 0);
+            let s = &e.b.strips[0];
+            (s.vol, s.pan, s.sends[0], s.active, s.solo, g.is_on())
+        };
+        assert_eq!(press(Target::Vol(1)).0, DB_OFF);
+        assert_eq!(press(Target::Vol(1)).0, 0.0);
+        assert_eq!(press(Target::Pan(1)).1, 0.0);
+        assert_eq!(press(Target::Send(1, 0)).2, 0.0);
+        assert_eq!(press(Target::Send(1, 0)).2, DB_OFF);
+        for on in [false, true] {
+            assert_eq!(press(Target::Active(1)).3, on);
+            assert_eq!(press(Target::Solo(1)).4, !on);
+            assert_eq!(press(Target::DevOn(1, 0)).5, on);
+        }
     }
 
     fn parked(e: &Engine, index: usize) -> bool {

@@ -2,7 +2,7 @@
 //! Spec: `midi`.
 //!
 //! Flow: the audio callback reads the JACK MIDI port and calls [`Shared::from_audio`] for every
-//! 3-byte channel message. Note and CC messages go to the mapping thread ([`spawn`]), which
+//! 3-byte channel message. Note, CC and Program Change messages go to the mapping thread ([`spawn`]), which
 //! applies mappings to the engine at once and then queues the message for the UI. The UI takes
 //! [`Shared::take_ui`] every frame and applies the same mappings to its model
 //! ([`apply_to_strip`]) or, in Map Mode, learns.
@@ -21,7 +21,7 @@ pub struct Shared {
     pub maps: RwLock<Vec<Map>>,
     /// True while MIDI Map Mode is on: the mapping thread then applies nothing.
     pub map_mode: AtomicBool,
-    /// Messages waiting for the UI (Note Off, Note On, CC), in arrival order.
+    /// Messages waiting for the UI (Note Off, Note On, CC, Program Change), in arrival order.
     pub ui_queue: Mutex<Vec<[u8; 3]>>,
     /// Audio side of the ring to the mapping thread. `rtrb` wants a single producer, and two
     /// audio callbacks can run `from_audio` at once (an old and a new JACK client during a
@@ -33,18 +33,18 @@ pub struct Shared {
     rx: Mutex<Option<rtrb::Consumer<[u8; 3]>>>,
     /// The mapping thread, once it runs, for the audio thread to unpark.
     waker: OnceLock<Thread>,
-    /// One bit per CC key (channel * 128 + controller), set while a mapping has that key: what
-    /// the audio thread reads instead of `maps`. Even a `try_read` of a `parking_lot::RwLock`
+    /// One bit per key that MIDI tracks do not get while it is mapped ([`held_key`]): what the
+    /// audio thread reads instead of `maps`. Even a `try_read` of a `parking_lot::RwLock`
     /// is not enough there: dropping its guard while a writer is parked takes the parking
     /// lot's bucket lock to wake that writer.
-    cc_mapped: [AtomicU64; CC_WORDS],
+    held_back: [AtomicU64; KEY_WORDS],
 }
 
 /// Messages the ring to the mapping thread holds.
 const RING_CAP: usize = 1024;
 
-/// Words of `Shared::cc_mapped`: 16 channels of 128 controllers.
-const CC_WORDS: usize = 16 * 128 / 64;
+/// Words of `Shared::held_back`: 16 channels of 128 controllers, then of 128 programs.
+const KEY_WORDS: usize = 2 * 16 * 128 / 64;
 
 /// Most messages kept for the UI. While the window is hidden nobody takes the queue, so the
 /// oldest entries are dropped beyond this.
@@ -65,18 +65,18 @@ impl Shared {
             tx: Mutex::new(tx),
             rx: Mutex::new(Some(rx)),
             waker: OnceLock::new(),
-            cc_mapped: [const { AtomicU64::new(0) }; CC_WORDS],
+            held_back: [const { AtomicU64::new(0) }; KEY_WORDS],
         })
     }
 
     /// Audio thread, realtime-safe (no allocation, no blocking). Routes one channel message
     /// (as `audio::channel_msg` gives it: data bytes 0..=127): forwards Note Off / Note On /
-    /// CC to the mapping thread, and returns true if the message must also be given to MIDI
-    /// tracks (status 0x80..=0xEF, and not a CC whose key is mapped).
+    /// CC / Program Change to the mapping thread, and returns true if the message must also be
+    /// given to MIDI tracks (status 0x80..=0xEF, and not a CC or program that is mapped).
     pub fn from_audio(&self, msg: [u8; 3]) -> bool {
         let [status, d1, _] = msg;
         let hi = status & 0xF0;
-        if matches!(hi, 0x80 | 0x90 | 0xB0) {
+        if matches!(hi, 0x80 | 0x90 | 0xB0 | 0xC0) {
             // A full ring means the mapping thread is far behind: dropping beats blocking.
             // A busy producer means another callback is pushing: dropping beats waiting.
             let pushed = self.tx.try_lock().is_some_and(|mut tx| tx.push(msg).is_ok());
@@ -89,8 +89,8 @@ impl Shared {
                 t.unpark();
             }
         }
-        if let Some(k) = cc_key(status, d1)
-            && self.cc_mapped[k / 64].load(Ordering::Relaxed) & 1 << (k % 64) != 0
+        if let Some(k) = held_key(status, d1)
+            && self.held_back[k / 64].load(Ordering::Relaxed) & 1 << (k % 64) != 0
         {
             return false;
         }
@@ -106,12 +106,12 @@ impl Shared {
     pub fn set_maps(&self, maps: &[Map]) {
         if *self.maps.read() != maps {
             *self.maps.write() = maps.to_vec();
-            let mut bits = [0u64; CC_WORDS];
-            for k in maps.iter().filter_map(|m| cc_key(m.msg[0], m.msg[1])) {
+            let mut bits = [0u64; KEY_WORDS];
+            for k in maps.iter().filter_map(|m| held_key(m.msg[0], m.msg[1])) {
                 bits[k / 64] |= 1 << (k % 64);
             }
-            // Word by word: a CC read in between sees the old or the new state of its key.
-            for (w, b) in self.cc_mapped.iter().zip(bits) {
+            // Word by word: a message read in between sees the old or the new state of its key.
+            for (w, b) in self.held_back.iter().zip(bits) {
                 w.store(b, Ordering::Relaxed);
             }
         }
@@ -134,13 +134,14 @@ impl Shared {
     }
 
     /// Copies out, in session order, the mappings the mapping thread applies for a message.
-    /// A value of 0 does nothing on a toggle target.
+    /// A CC value of 0 does nothing on a toggle target.
     fn collect(&self, status: u8, d1: u8, d2: u8, found: &mut Vec<Map>) {
         found.clear();
+        let zero = matches!(trigger(status, d2), Some((_, 0)));
         let maps = self.maps.read();
         found.extend(
             maps.iter()
-                .filter(|m| matches(m, status, d1) && !(d2 == 0 && is_toggle(m.target)))
+                .filter(|m| matches(m, status, d1) && !(zero && is_toggle(m.target)))
                 .copied(),
         );
     }
@@ -158,7 +159,7 @@ impl Shared {
 
 /// Starts the mapping thread, which runs until the last `Arc<Shared>` is dropped (for the
 /// app: until the process ends). For each message: when Map Mode is off and the message is a
-/// CC or a Note On with velocity > 0, applies every matching mapping to the engine under its
+/// CC, a Note On with velocity > 0 or a Program Change, applies every matching mapping to the engine under its
 /// lock (`Engine::apply_map`); then, always, queues the message for the UI and calls
 /// `crate::shell::request_repaint()`. One `Shared` has one mapping thread: a second call does
 /// nothing.
@@ -207,21 +208,34 @@ pub fn matches(map: &Map, status: u8, d1: u8) -> bool {
     map.msg == [status, d1]
 }
 
-/// Index of a CC key in `Shared::cc_mapped`: channel * 128 + controller. `None` for other
-/// messages and for a controller above 127, which no device sends and which would alias the
-/// next channel's keys.
-fn cc_key(status: u8, d1: u8) -> Option<usize> {
-    (status & 0xF0 == 0xB0 && d1 <= 0x7F).then(|| usize::from(status & 0x0F) * 128 + usize::from(d1))
+/// Index of a CC or Program Change key in `Shared::held_back`: channel * 128 + data byte, the
+/// programs after all controllers. `None` for other messages (a mapped note still plays) and
+/// for a data byte above 127, which no device sends and which would alias the next channel's keys.
+fn held_key(status: u8, d1: u8) -> Option<usize> {
+    let bank = match status & 0xF0 {
+        0xB0 => 0,
+        0xC0 => 16 * 128,
+        _ => return None,
+    };
+    (d1 <= 0x7F).then(|| bank + usize::from(status & 0x0F) * 128 + usize::from(d1))
 }
 
-/// True for the messages that drive mappings and learning: every CC, and Note On with
-/// velocity > 0.
-pub fn is_learnable(status: u8, d2: u8) -> bool {
+/// What a message does to a mapped control: `(false, value)` for a CC, which moves it, and
+/// `(true, value above 0)` for a press, which toggles it whatever `min` and `max` are: Note On
+/// with velocity > 0, or a Program Change, which has no value of its own. `None` for the rest.
+pub(crate) fn trigger(status: u8, d2: u8) -> Option<(bool, u8)> {
     match status & 0xF0 {
-        0xB0 => true,
-        0x90 => d2 > 0,
-        _ => false,
+        0xB0 => Some((false, d2)),
+        0x90 if d2 > 0 => Some((true, d2)),
+        0xC0 => Some((true, 127)),
+        _ => None,
     }
+}
+
+/// True for the messages that drive mappings and learning: every CC and Program Change, and
+/// Note On with velocity > 0.
+pub fn is_learnable(status: u8, d2: u8) -> bool {
+    trigger(status, d2).is_some()
 }
 
 /// Targets that toggle (only the sign of the value matters).
@@ -240,7 +254,7 @@ pub enum Applied {
     Device(usize),
 }
 
-/// Fader dB for a Vol or Send toggle by a note: off if it was on, else 0 dB.
+/// Fader dB for a Vol or Send toggle by a press: off if it was on, else 0 dB.
 fn toggled_db(db: f32) -> f32 {
     if db > DB_OFF { DB_OFF } else { 0.0 }
 }
@@ -249,29 +263,27 @@ fn toggled_db(db: f32) -> f32 {
 /// with the rules of `midi` section 2.5 (UI column), including "Solo is forced off
 /// on a Master" and "Solo does nothing on a Return".
 pub fn apply_to_strip(strip: &mut Strip, map: &Map, status: u8, d2: u8) -> Applied {
-    let note = match status & 0xF0 {
-        0xB0 => false,
-        0x90 if d2 > 0 => true,
-        _ => return Applied::Nothing,
+    let Some((press, d2)) = trigger(status, d2) else {
+        return Applied::Nothing;
     };
     let x = map.position(d2);
     match map.target {
         Target::Vol(_) => {
             // `min`: the fader curve can overshoot its top by an ulp.
-            strip.vol = if note {
+            strip.vol = if press {
                 toggled_db(strip.vol)
             } else {
                 fader_db(x).min(crate::model::VOL_MAX)
             };
         }
         Target::Pan(_) => {
-            strip.pan = if note { 0.0 } else { (2.0 * x - 1.0).clamp(-1.0, 1.0) };
+            strip.pan = if press { 0.0 } else { (2.0 * x - 1.0).clamp(-1.0, 1.0) };
         }
         Target::Send(_, i) => {
             let Some(s) = strip.sends.get_mut(i as usize) else {
                 return Applied::Nothing;
             };
-            *s = if note {
+            *s = if press {
                 toggled_db(*s)
             } else {
                 fader_db(FADER_UNITY * x).min(crate::model::SEND_MAX)
@@ -332,22 +344,31 @@ fn is_note(status: u8) -> bool {
     matches!(status & 0xF0, 0x80 | 0x90)
 }
 
-/// Long text of a message key for Preferences and status lines: "Note C3 ch1" or "CC 7 ch1".
+fn is_program(status: u8) -> bool {
+    status & 0xF0 == 0xC0
+}
+
+/// Long text of a message key for Preferences and status lines: "Note C3 ch1", "CC 7 ch1" or
+/// "Program 5 ch1" (counted from 0, as the message has it).
 pub fn msg_text(msg: [u8; 2]) -> String {
     let [status, d1] = msg;
     let ch = (status & 0x0F) + 1;
     if is_note(status) {
         format!("Note {} ch{ch}", note_name(d1))
+    } else if is_program(status) {
+        format!("Program {d1} ch{ch}")
     } else {
         format!("CC {d1} ch{ch}")
     }
 }
 
-/// Short text drawn on a mapped control in Map Mode: "N60" or "CC7".
+/// Short text drawn on a mapped control in Map Mode: "N60", "CC7" or "PC5".
 pub fn overlay_text(msg: [u8; 2]) -> String {
     let [status, d1] = msg;
     if is_note(status) {
         format!("N{d1}")
+    } else if is_program(status) {
+        format!("PC{d1}")
     } else {
         format!("CC{d1}")
     }
@@ -493,10 +514,11 @@ mod tests {
         assert!(!sh.from_audio([0xB0, 7, 64]));
         assert!(sh.from_audio([0xB1, 7, 64]));
         assert!(sh.from_audio([0xB0, 8, 64]));
-        // Pitch bend, pressure, program change: tracks only.
+        // Program change that is not mapped: both.
+        assert!(sh.from_audio([0xC0, 5, 0]));
+        // Pitch bend, pressure: tracks only.
         assert!(sh.from_audio([0xE0, 0, 64]));
         assert!(sh.from_audio([0xD3, 10, 0]));
-        assert!(sh.from_audio([0xC0, 5, 0]));
         assert!(sh.from_audio([0xA0, 60, 5]));
         // System messages: nowhere.
         assert!(!sh.from_audio([0xF8, 0, 0]));
@@ -510,7 +532,8 @@ mod tests {
                 [0x80, 60, 0],
                 [0xB0, 7, 64],
                 [0xB1, 7, 64],
-                [0xB0, 8, 64]
+                [0xB0, 8, 64],
+                [0xC0, 5, 0]
             ]
         );
     }
@@ -549,7 +572,22 @@ mod tests {
         sh.set_maps(&[map([0x90, 7], Target::Vol(1), 0.0, 1.0)]);
         assert!(sh.from_audio([0x90, 7, 1]));
         sh.set_maps(&[]);
-        assert!(sh.cc_mapped.iter().all(|w| w.load(Ordering::Relaxed) == 0));
+        assert!(sh.held_back.iter().all(|w| w.load(Ordering::Relaxed) == 0));
+    }
+
+    #[test]
+    fn mapped_programs_are_held_back_by_channel_and_number() {
+        let sh = Shared::new();
+        let keys = [[0xC0, 0], [0xC0, 127], [0xC1, 5], [0xCF, 127]];
+        let maps: Vec<Map> = keys.iter().map(|&k| map(k, Target::Vol(1), 0.0, 1.0)).collect();
+        sh.set_maps(&maps);
+        for st in 0xC0..=0xCF {
+            for d1 in 0..=127 {
+                assert_eq!(sh.from_audio([st, d1, 0]), !keys.contains(&[st, d1]), "{st:#x} {d1}");
+                // The controller of the same number and channel is another key.
+                assert!(sh.from_audio([st - 0x10, d1, 1]));
+            }
+        }
     }
 
     #[test]
@@ -661,6 +699,16 @@ mod tests {
         sh.collect(0xB0, 7, 0, &mut found);
         let t: Vec<Target> = found.iter().map(|m| m.target).collect();
         assert_eq!(t, vec![Target::Vol(2), Target::Send(3, 1)]);
+        // A program change always presses, and only its own program and channel.
+        sh.set_maps(&[
+            map([0xC0, 0], Target::Active(1), 0.0, 1.0),
+            map([0xC0, 1], Target::Solo(1), 0.0, 1.0),
+            map([0xC1, 0], Target::Solo(2), 0.0, 1.0),
+            map([0xB0, 0], Target::Solo(3), 0.0, 1.0),
+        ]);
+        sh.collect(0xC0, 0, 0, &mut found);
+        let t: Vec<Target> = found.iter().map(|m| m.target).collect();
+        assert_eq!(t, vec![Target::Active(1)]);
     }
 
     #[test]
@@ -681,6 +729,8 @@ mod tests {
         assert!(is_learnable(0x9F, 1));
         assert!(!is_learnable(0x90, 0));
         assert!(!is_learnable(0x80, 64));
+        assert!(is_learnable(0xC0, 0));
+        assert!(!is_learnable(0xD0, 0));
         assert!(!is_learnable(0xE0, 64));
     }
 
@@ -780,6 +830,31 @@ mod tests {
     }
 
     #[test]
+    fn program_change_presses_like_a_note() {
+        let targets = [
+            Target::Vol(1),
+            Target::Pan(1),
+            Target::Send(1, 0),
+            Target::Active(1),
+            Target::Solo(1),
+            Target::DevOn(1, 0),
+        ];
+        let (mut note, mut program) = (track(), track());
+        (note.pan, program.pan) = (0.7, 0.7);
+        for _ in 0..3 {
+            for t in targets {
+                let before = program.clone();
+                let a = apply_to_strip(&mut note, &map([0x90, 0], t, 0.2, 0.8), 0x90, 100);
+                let b = apply_to_strip(&mut program, &map([0xC0, 0], t, 0.2, 0.8), 0xC0, 0);
+                assert_eq!(a, b);
+                assert_eq!(note, program);
+                assert!(program != before || t == Target::Pan(1), "{t:?}");
+            }
+        }
+        assert_eq!((program.vol, program.pan, program.active), (DB_OFF, 0.0, false));
+    }
+
+    #[test]
     fn switch_toggles() {
         let mut s = track();
         let act = map([0xB0, 1], Target::Active(1), 0.0, 1.0);
@@ -845,6 +920,9 @@ mod tests {
         assert_eq!(msg_text([177, 10]), "CC 10 ch2");
         assert_eq!(overlay_text([144, 60]), "N60");
         assert_eq!(overlay_text([176, 7]), "CC7");
+        assert_eq!(msg_text([0xC0, 0]), "Program 0 ch1");
+        assert_eq!(msg_text([0xCF, 127]), "Program 127 ch16");
+        assert_eq!(overlay_text([0xC0, 5]), "PC5");
 
         assert_eq!(target_text(Target::Vol(1), "Mic", "", ""), "Mic Volume");
         assert_eq!(target_text(Target::Pan(1), "Mic", "", ""), "Mic Pan");
@@ -889,6 +967,7 @@ mod tests {
         assert!(has_range(&map([177, 7], Target::Pan(1), 0.0, 1.0)));
         assert!(has_range(&map([176, 7], Target::Send(1, 0), 0.0, 1.0)));
         assert!(!has_range(&map([144, 7], Target::Vol(1), 0.0, 1.0)));
+        assert!(!has_range(&map([0xC0, 7], Target::Vol(1), 0.0, 1.0)));
         assert!(!has_range(&map([176, 7], Target::Active(1), 0.0, 1.0)));
         assert_eq!(range_db_text(Target::Vol(1), 1.0), "6.0 dB");
         assert_eq!(range_db_text(Target::Vol(1), 0.85), "0.0 dB");

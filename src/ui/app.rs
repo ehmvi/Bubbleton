@@ -2047,6 +2047,20 @@ mod tests {
         reports(&app);
         assert_eq!(engine_out(&app), 0.0);
 
+        // A program change is learned too, program 0 included. The same program on another
+        // channel does nothing and still reaches the MIDI tracks.
+        app.map_mode = true;
+        app.tick();
+        assert!(app.midi.from_audio([0xC1, 0, 0]));
+        tick_until(&mut app, |a| a.status == "Mapped Program 0 ch2 to 1 Audio Volume");
+        app.map_mode = false;
+        app.tick();
+        assert!(app.midi.from_audio([0xC0, 0, 0]));
+        assert!(!app.midi.from_audio([0xC1, 0, 0]));
+        tick_until(&mut app, |a| a.chans[0].s.vol == 0.0);
+        reports(&app);
+        assert!(engine_out(&app) > 0.4);
+
         // The strip is deleted: its maps are pruned by the next rebuild, later messages do nothing.
         app.chans.remove(0);
         app.touch_structure();
@@ -2056,7 +2070,7 @@ mod tests {
         app.last_midi = None;
         app.dirty = false;
         let before = app.chans[0].s.clone();
-        app.midi.from_audio([0xB1, 20, 127]);
+        app.midi.from_audio([0xC1, 0, 0]);
         tick_until(&mut app, |a| a.last_midi.is_some());
         assert_eq!(app.chans[0].s, before);
         assert!(!app.dirty);
