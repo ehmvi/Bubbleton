@@ -68,6 +68,8 @@ pub struct Analyzer {
     /// Hold a second line at the loudest value of each column.
     pub freeze: bool,
     plan: Option<Arc<dyn Fft<f32>>>,
+    /// Hann, for the size of `plan`.
+    window: Vec<f32>,
     input: Vec<f32>,
     bins: Vec<Complex32>,
     scratch: Vec<Complex32>,
@@ -83,6 +85,7 @@ impl Default for Analyzer {
             tilt: 4.5,
             freeze: false,
             plan: None,
+            window: Vec::new(),
             input: Vec::new(),
             bins: Vec::new(),
             scratch: Vec::new(),
@@ -109,6 +112,9 @@ impl Analyzer {
             self.scratch
                 .resize(plan.get_inplace_scratch_len(), Complex32::default());
             self.plan = Some(plan);
+            self.window = (0..n)
+                .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n as f32).cos())
+                .collect();
         }
         if !self.freeze || self.peaks.len() != hz.len() {
             self.peaks.clear();
@@ -116,8 +122,7 @@ impl Analyzer {
         if !meters.copy_latest(&mut self.input) {
             return &[];
         }
-        for (i, (v, x)) in self.bins.iter_mut().zip(&self.input).enumerate() {
-            let w = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n as f32).cos();
+        for ((v, x), w) in self.bins.iter_mut().zip(&self.input).zip(&self.window) {
             *v = Complex32::from(x * w);
         }
         if let Some(plan) = &self.plan {
