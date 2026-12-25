@@ -5,7 +5,8 @@ on:
     branches: [main]
   pull_request:
     # Skip documents that no check reads. The release rehearsal reads README.md and
-    # docs/details.md. Pushes to main always run: tools/publish.sh needs their result.
+    # docs/details.md. Pushes to main always run: tools/publish.sh needs their result, and
+    # the plan job below keeps them short.
     paths:
       - "**"
       - "!ARCHITECTURE.md"
@@ -25,12 +26,33 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Mac runners are scarce and the Nix package starts from nothing each time, so both are
+  # skipped when a commit with the same files has passed. The Linux checks always run.
+  plan:
+    name: Find what changed since CI last passed
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      checks: ${{ steps.plan.outputs.checks }}
+      mac_package: ${{ steps.plan.outputs.mac_package }}
+      linux_package: ${{ steps.plan.outputs.linux_package }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: tools/test-ci-plan.sh
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/ci-plan.sh >> "$GITHUB_OUTPUT"
+
   check:
     name: Format, lint, test (${{ matrix.os }})
+    needs: plan
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: ${{ fromJSON(needs.plan.outputs.checks) }}
     runs-on: ${{ matrix.os }}
     # Counted from the start of the job, without the wait for a runner. GitHub's own limit is
     # 6 hours, and two hung Mac jobs once held their runners for 165 minutes.
@@ -48,21 +70,23 @@ jobs:
       # A Mac runner can take an hour to arrive, so one job does both Mac builds.
       # The clean copy keeps Cargo's target directory out of the Nix store.
       - uses: cachix/install-nix-action@v32
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && needs.plan.outputs.mac_package == 'true'
       - name: Build the flake's package
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && needs.plan.outputs.mac_package == 'true'
         run: |
           mkdir "$RUNNER_TEMP/source"
           git archive HEAD | tar -xf - -C "$RUNNER_TEMP/source"
           nix build -L "path:$RUNNER_TEMP/source"
       - name: Check the Mac bundle and launch its headless plugin probe
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && needs.plan.outputs.mac_package == 'true'
         run: |
           codesign --verify --strict result/Applications/Bubbleton.app
           test "$(result/bin/bubbleton --probe-vst3 /missing.vst3)" = '[]'
 
   nix:
     name: Nix package (ubuntu-24.04)
+    needs: plan
+    if: needs.plan.outputs.linux_package == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
