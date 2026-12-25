@@ -9,10 +9,13 @@ This page covers platform details, file locations, Nix setup, and known limits.
   buffers with rate conversion and gradual safety-margin recovery. Plugin editors use AppKit.
   Closing the window quits; minimizing keeps audio running. Start at login is opt-in via Login
   Items and requires the installed `Bubbleton.app` bundle.
+  Plugging in or unplugging a MIDI controller does not interrupt audio.
 - **Linux** uses PipeWire through its JACK library for audio and MIDI. Other programs and devices
   in that graph share a single sample rate with no extra resampling. Plugin editors open in X11
   windows (through XWayland on Wayland). Closing the window hides Bubbleton to the system tray;
   the XDG autostart entry starts `bubbleton --tray` and is enabled on first launch.
+  Another program can force a different buffer size on that graph. Audio plays on at that size, the
+  status line says so, and your own size returns when the other program lets go.
 - **Programs as sources and destinations (Linux)**: with PipeWire and WirePlumber, **Audio From**
   and **Audio To** also list running programs. Audio tracks and returns then appear in other
   programs' sound settings under their strip names. Without WirePlumber the lists show devices only.
@@ -112,15 +115,29 @@ driver is available, or install the standalone release archive.
 
 ## Safety & reliability notes
 
-- An unreadable `session.json` is backed up to `session.json.bad` before falling back to defaults.
-  All config, preset, rack, theme, and scan-cache writes are atomic (write temp file, `sync_all`, rename).
+- Parts of `session.json` that cannot be read (a damaged value, or one from a newer version) are left
+  out or take their defaults, and the rest is kept. A level that cannot be read becomes silence. The
+  original is first copied to `session.json.bad`, and the status line says so. A preset works the
+  same way. Only a file that is not JSON at all falls back to defaults.
+- A failed session save is shown in the status line and tried again every 10 seconds.
+- Bubbleton keeps the last five sessions that loaded properly next to `session.json`, as
+  `session.json.1` (newest) to `session.json.5`. It adds one at start-up, at most one a day. To go
+  back to one, quit Bubbleton from the tray, copy it over `session.json`, and start again.
+- An RL-EQ whose settings cannot be read plays flat, and keeps the original until you edit it.
+- All config, preset, rack, theme, and scan-cache writes are atomic (write temp file, `sync_all`, rename).
 - Uncached VST3 bundles are probed in an isolated child process (`bubbleton --probe-vst3`) with a
   10-second timeout so a buggy plugin cannot crash the mixer during scanning.
 - Strips whose ID and kind do not change keep their fader ramps, held MIDI notes, and loudness
   history across mixer rebuilds.
+- MIDI Map Mode learns control changes, notes and program changes, each on its own channel. A
+  control change moves a volume, pan or send. A note or a program change works as a button: it
+  toggles the control, or centres a pan. A mapped control change or program change is no longer
+  sent to instruments; a mapped note still is.
 - MIDI mappings follow devices and returns when moved and are pruned when targets are deleted.
 - IR files are limited to 20 seconds and valid sample rates (1 kHz–1 MHz); non-finite samples are
   never passed to audio outputs.
+- When a device puts out samples that are not valid numbers, they are removed before the next device
+  reads them. The status line names the device once, and the Performance Monitor marks it.
 
 ## Known limits
 

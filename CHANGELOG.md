@@ -6,6 +6,39 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+- **Safer sessions.** A damaged value no longer resets your mixer, a failed save tells you, and the
+  last five good sessions are kept.
+- **Footswitches that send program changes.** Map them to tracks, solos and devices.
+- **Sound that keeps going.** Another program changing the buffer size on Linux, or a controller
+  unplugged on macOS, no longer stops the audio.
+- **Settings in one click.** A Settings button replaces the Options menu.
+
+### Added
+
+- MIDI Map Mode learns program changes, so footswitches that send them can switch tracks, solos and
+  devices. A mapped program change is no longer sent to instruments.
+
+### Changed
+
+- The Options menu is now a Settings button that opens the former Preferences in one click. Hide to
+  Tray (Minimize on macOS) is in the File menu only.
+
+### Fixed
+
+- A damaged value, or one from a newer version, no longer resets the whole session or preset.
+  Bubbleton keeps the rest, saves a copy of the original and tells you where it is.
+- When the session can't be saved, the status line says so and Bubbleton keeps trying.
+- Bubbleton keeps the last five good sessions next to `session.json`, at most one a day.
+- One bad value no longer flattens an RL-EQ, and settings it can't read are kept until you edit it.
+- A plugin that puts out invalid audio no longer breaks the devices after it. The status line names
+  it once, and the Performance Monitor marks it.
+- On Linux, audio keeps playing when another program changes the buffer size. The status line says
+  so, and your own size returns when that program lets go.
+- On Linux, a frozen plugin no longer makes the whole mix late when the buffer is larger than the
+  one audio started with.
+- On macOS, plugging in or unplugging a MIDI controller no longer interrupts audio. Notes held on an
+  unplugged controller are released.
+
 ## [0.4.2] - 2026-12-24
 
 ### Fixed
