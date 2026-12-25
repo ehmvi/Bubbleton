@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Restart a workflow run whose only problem is that GitHub had no runner for a job.
-# Used by .github/workflows/retry-mac.yml. WAIT=<seconds> changes the pause before it.
+# Used by .github/workflows/retry-mac.yml. WAIT=<seconds> adds a pause before it.
 set -euo pipefail
 run=${1:?usage: tools/retry-mac.sh <run id> <attempt>}
 attempt=${2:?usage: tools/retry-mac.sh <run id> <attempt>}
@@ -25,7 +25,7 @@ if [[ $missing == 0 ]]; then
   exit 0
 fi
 
-sleep "${WAIT:-300}"
+sleep "${WAIT:-0}"
 
 # Restarting an old run would cancel the newer one on the same branch.
 read -r workflow branch event < <(gh api "$api/runs/$run" --jq '"\(.workflow_id) \(.head_branch) \(.event)"')

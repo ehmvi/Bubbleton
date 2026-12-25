@@ -23,6 +23,7 @@ jobs:
     # An old userland on purpose: the program then runs on every distribution with
     # glibc 2.35 or newer.
     container: ubuntu:22.04
+    timeout-minutes: 30
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -64,6 +65,7 @@ jobs:
           if-no-files-found: error
 
   macos:
+    timeout-minutes: 30
     name: Build universal macOS app
     runs-on: macos-15
     steps:
@@ -94,6 +96,7 @@ jobs:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [build, macos]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       actions: read
       contents: write
