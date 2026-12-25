@@ -114,6 +114,7 @@ impl Default for EqAnalyzer {
 /// - `wasapi_out`: output device name, "" = the system default.
 /// - `sr`: requested sample rate, 0 = use the server rate. `block`: requested buffer size.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
 pub struct AudioCfg {
     pub asio: bool,
     pub asio_driver: String,

@@ -5,37 +5,50 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 mod ask;
+pub(crate) mod salvage;
 
-/// Reads `session.json`. Returns `(session, existed)`: a missing or unreadable file gives the
-/// default session, and `existed` says whether the file was there (used for "What's new").
-/// The strips are passed through `model::repair` and the maps through `model::clamp_maps`.
-pub fn load_session() -> (Session, bool) {
-    load_session_from(&paths::session_file())
+/// Opens the session at start-up. Returns `(session, existed, notice)`: see
+/// [`load_session_from`] for the first two. `notice` tells the user what was lost and where the
+/// original is; without one the file was sound, and a copy of it is kept (at most one a day).
+pub fn open_session(path: &Path) -> (Session, bool, Option<String>) {
+    let opened = read_session(path);
+    if let (_, true, None) = opened
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        keep_good_copy(path, &bytes);
+    }
+    opened
 }
 
-/// [`load_session`] for an explicit file. Invalid JSON also gives the default session.
+/// Reads a session file. Returns `(session, existed)`: a missing or unreadable file gives the
+/// default session, and `existed` says whether the file was there (used for "What's new").
+/// Parts that cannot be read are left out or take their defaults, the rest is kept.
+/// The strips are passed through `model::repair` and the maps through `model::clamp_maps`.
 pub fn load_session_from(path: &Path) -> (Session, bool) {
-    let (mut s, existed) = match std::fs::read(path) {
+    let (s, existed, _) = read_session(path);
+    (s, existed)
+}
+
+const LOST: &str = "The session could not be read, so a new one was started.";
+const LOST_PART: &str = "Part of the session could not be read.";
+
+fn read_session(path: &Path) -> (Session, bool, Option<String>) {
+    let mut moved = None;
+    let (mut s, existed, mut lost, bytes) = match std::fs::read(path) {
         Ok(bytes) => match serde_json::from_slice::<Session>(&bytes) {
-            Ok(s) => {
-                if !model::valid_layout(&s.strips) {
-                    keep_bad_copy(path, &bytes);
-                }
-                (s, true)
-            }
-            Err(_) => {
-                keep_bad_copy(path, &bytes);
-                (Session::default(), true)
-            }
+            Ok(s) => (s, true, None, bytes),
+            Err(_) => match salvage::session(&bytes) {
+                Some(s) => (s, true, Some(LOST_PART), bytes),
+                None => (Session::default(), true, Some(LOST), bytes),
+            },
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Session::default(), false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Session::default(), false, None, Vec::new()),
         Err(_) => {
             // It exists but cannot be read (permissions, I/O error): move it aside so the
             // next save does not replace it with the defaults.
-            let mut bad = path.as_os_str().to_owned();
-            bad.push(".bad");
-            let _ = std::fs::rename(path, bad);
-            (Session::default(), true)
+            let bad = bad_copy_path(path);
+            moved = std::fs::rename(path, &bad).is_ok().then_some(bad);
+            (Session::default(), true, Some(LOST), Vec::new())
         }
     };
     from_windows(&mut s);
@@ -63,26 +76,65 @@ pub fn load_session_from(path: &Path) -> (Session, bool) {
     // Maps name strip ids: when the file's strips were replaced, or their ids had to be
     // renumbered, the maps would drive whichever strip now has each id, so they are dropped.
     let renumbered = model::repair(&mut s.strips);
-    if !own_strips || renumbered {
+    if !own_strips || (renumbered && !s.maps.is_empty()) {
         s.maps.clear();
+        lost = lost.or(Some(LOST_PART));
     }
     model::clamp_maps(&mut s.maps);
-    (s, existed)
+    let notice = lost.map(|what| notice(what, moved.or_else(|| keep_bad_copy(path, &bytes))));
+    (s, existed, notice)
 }
 
-/// Name of the copy kept of a session file that could not be used: `session.json.bad`.
-pub fn bad_copy_path(path: &Path) -> PathBuf {
+/// Status text for a file that lost something on loading.
+fn notice(what: &str, copy: Option<PathBuf>) -> String {
+    match copy {
+        Some(copy) => format!("{what} The original is kept as {}", copy.display()),
+        None => what.to_string(),
+    }
+}
+
+/// `path` with `suffix` added to its file name.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".bad");
+    name.push(suffix);
     path.with_file_name(name)
 }
 
-/// Choice: a session file that cannot be used as it is would be replaced by the defaults at
+/// Name of the copy kept of a file that could not be used as it is: `session.json.bad`.
+pub fn bad_copy_path(path: &Path) -> PathBuf {
+    beside(path, ".bad")
+}
+
+/// Choice: a file that cannot be used as it is would be replaced by what could be read of it at
 /// the next save, so a copy of it is kept first (one copy, `session.json.bad`, replaced by the
 /// next unusable file). An empty file holds nothing worth keeping and leaves an older copy alone.
-fn keep_bad_copy(path: &Path, bytes: &[u8]) {
-    if !bytes.is_empty() {
-        let _ = write_atomic(&bad_copy_path(path), bytes);
+/// Returns where the copy is.
+fn keep_bad_copy(path: &Path, bytes: &[u8]) -> Option<PathBuf> {
+    let bad = bad_copy_path(path);
+    (!bytes.is_empty() && write_atomic(&bad, bytes).is_ok()).then_some(bad)
+}
+
+/// How many copies of sound sessions are kept.
+const GOOD_COPIES: usize = 5;
+
+/// Keeps `bytes`, a session that loaded properly, as `session.json.1` and moves the older copies
+/// up to `session.json.5`. At most one a day and none without a change, so that starting often
+/// does not push the older ones out. A failure only costs the copy.
+fn keep_good_copy(path: &Path, bytes: &[u8]) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let copy = |n: usize| beside(path, &format!(".{n}"));
+    let day = |t: SystemTime| t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86400);
+    let newest = copy(1);
+    let taken = std::fs::metadata(&newest).and_then(|m| m.modified());
+    if taken.is_ok_and(|t| day(t) == day(SystemTime::now()))
+        || std::fs::read(&newest).is_ok_and(|old| old == bytes)
+        // Written whole before the others move.
+        || write_atomic(&copy(0), bytes).is_err()
+    {
+        return;
+    }
+    for n in (0..GOOD_COPIES).rev() {
+        let _ = std::fs::rename(copy(n), copy(n + 1));
     }
 }
 
@@ -105,9 +157,7 @@ fn write_via(path: &Path, tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// [`write_via`] with the temp file `<path>.tmp`.
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".tmp");
-    write_via(path, &path.with_file_name(name), bytes)
+    write_via(path, &beside(path, ".tmp"), bytes)
 }
 
 /// When loading a session imported from Windows, its plugin folders and plugin catalogue
@@ -126,7 +176,7 @@ fn from_windows(s: &mut Session) {
 }
 
 /// Writes the session to `session.tmp` next to `session.json`, then renames it over
-/// `session.json`. Creates the folder. Errors are returned but callers ignore them.
+/// `session.json`. Creates the folder.
 pub fn save_session(s: &Session) -> std::io::Result<()> {
     save_session_to(&paths::session_file(), s)
 }
@@ -180,18 +230,32 @@ pub fn save_preset_in(dir: &Path, name: &str, p: &Preset) -> std::io::Result<()>
 /// Reads and checks a preset file. Errors, as shown in the status line:
 /// "Could not load preset: {io or serde error}" or "Not a valid Bubbleton preset" (layout check
 /// `model::valid_layout`). On success the strips are passed through `model::repair` and the
-/// maps through `model::clamp_maps`.
-pub fn load_preset(path: &Path) -> Result<Preset, String> {
+/// maps through `model::clamp_maps`. As in a session, parts that cannot be read are left out:
+/// the notice then tells so, and a copy is kept as `<name>.json.bad`.
+pub fn open_preset(path: &Path) -> Result<(Preset, Option<String>), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("Could not load preset: {e}"))?;
-    let mut p: Preset = serde_json::from_slice(&bytes).map_err(|e| format!("Could not load preset: {e}"))?;
+    let (mut p, mut lost) = match serde_json::from_slice::<Preset>(&bytes) {
+        Ok(p) => (p, false),
+        Err(e) => match salvage::preset(&bytes) {
+            Some(p) => (p, true),
+            None => return Err(format!("Could not load preset: {e}")),
+        },
+    };
     if !model::valid_layout(&p.strips) {
         return Err("Not a valid Bubbleton preset".to_string());
     }
-    if model::repair(&mut p.strips) {
+    if model::repair(&mut p.strips) && !p.maps.is_empty() {
         p.maps.clear();
+        lost = true;
     }
     model::clamp_maps(&mut p.maps);
-    Ok(p)
+    let notice = lost.then(|| notice("Part of the preset could not be read.", keep_bad_copy(path, &bytes)));
+    Ok((p, notice))
+}
+
+/// [`open_preset`] without the notice.
+pub fn load_preset(path: &Path) -> Result<Preset, String> {
+    open_preset(path).map(|(p, _)| p)
 }
 
 /// Trim before dropping forbidden filename characters, preserving any spaces they expose.

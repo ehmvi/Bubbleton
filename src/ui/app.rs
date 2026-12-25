@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 /// editor close and device release.
 #[cfg(target_os = "linux")]
 const EXIT_STATE_WAIT: Duration = Duration::from_secs(5);
+/// Pause before the second try of a failed save at exit.
+const EXIT_SAVE_RETRY: Duration = Duration::from_millis(500);
 const EXIT_AUDIO_WAIT: Duration = Duration::from_secs(3);
 const EXIT_ENGINE_WAIT: Duration = Duration::from_secs(2);
 #[cfg(target_os = "linux")]
@@ -114,8 +116,15 @@ pub struct State {
     /// The plugin and strip the status last told about, while it is in trouble.
     #[cfg(target_os = "linux")]
     trouble: Option<String>,
+    /// The status last set about another program's buffer size.
+    #[cfg(target_os = "linux")]
+    buffer: Option<String>,
     /// Where `save_session` writes; `None` = `paths::session_file()`. Set by tests.
     session_path: Option<std::path::PathBuf>,
+    /// What opening the session or the last preset lost, for the status after its load.
+    notice: Option<String>,
+    /// Status text of a failed session save, until one works.
+    save_error: Option<String>,
     /// The last audio start failed for want of a server: when it was last looked for.
     no_server: Option<Instant>,
     /// Ids of strips removed since the engine last installed the strip list. `ops` hands none
@@ -156,6 +165,9 @@ pub(super) fn sync_builtin_states(descs: &mut [PluginDesc], live: &[Live]) {
 const SAVE_DIRTY: Duration = Duration::from_secs(2);
 /// Quiet time after a plugin reported an edit before the session is saved.
 const SAVE_EDITED: Duration = Duration::from_secs(5);
+
+/// Time from a failed save to the next try.
+const SAVE_RETRY: Duration = Duration::from_secs(10);
 
 /// Session edits save at two seconds. Plugin-only edits wait beyond five seconds.
 fn save_due(dirty: bool, edited: bool, elapsed: Duration) -> bool {
@@ -457,11 +469,12 @@ impl App {
     // side-effect-free constructor.
     #[allow(clippy::new_without_default)]
     pub fn new() -> App {
-        let (mut sess, existed) = persist::load_session();
+        let (mut sess, existed, notice) = persist::open_session(&crate::paths::session_file());
         let new_look = start_theme(&mut sess, existed);
         // Native Login Items are opt-in. Only Linux manages an autostart file.
         let first_run = cfg!(target_os = "linux") && !sess.autostart_set;
         let mut app = App::blank(sess);
+        app.core.notice = notice;
         #[cfg(target_os = "linux")]
         if first_run {
             crate::shell::autostart::set(true);
@@ -546,7 +559,11 @@ impl App {
         // After the flush: a rebuild may have pruned maps of deleted strips.
         self.midi.set_maps(&self.sess.maps);
         self.core.history.pending |= self.dirty;
-        if !self.loading && save_due(self.dirty, plugin_edited(), self.last_save.elapsed()) {
+        let since = self.last_save.elapsed();
+        if !self.loading
+            && save_due(self.dirty, plugin_edited(), since)
+            && (self.core.save_error.is_none() || since >= SAVE_RETRY)
+        {
             self.save_session(false);
         }
     }
@@ -883,7 +900,8 @@ impl App {
         self.write_session();
     }
 
-    /// Writes the session file from the descriptions as they are (no state collection).
+    /// Writes the session file from the descriptions as they are (no state collection). After a
+    /// failure the changes stay marked as unsaved and the status says so at each try.
     fn write_session(&mut self) {
         self.sess.strips = self.chans.iter().map(|c| c.s.clone()).collect();
         let path = self
@@ -891,12 +909,24 @@ impl App {
             .session_path
             .clone()
             .unwrap_or_else(crate::paths::session_file);
-        // Errors are ignored, as in the original; the next change tries again.
-        let _ = persist::save_session_to(&path, &self.sess);
+        let saved = persist::save_session_to(&path, &self.sess);
         self.sess.strips.clear();
-        self.dirty = false;
-        clear_plugin_edited();
         self.last_save = Instant::now();
+        let told = self.core.save_error.take();
+        match saved {
+            Ok(()) => {
+                self.dirty = false;
+                clear_plugin_edited();
+                if told.is_some_and(|t| t == self.status) {
+                    self.status.clear();
+                }
+            }
+            Err(e) => {
+                self.dirty = true;
+                self.status = format!("Could not save the session, will try again: {e}");
+                self.core.save_error = Some(self.status.clone());
+            }
+        }
     }
 
     /// Saves the current mixer as preset `name` (status "Saved preset '...'").
@@ -919,8 +949,11 @@ impl App {
     /// Loads preset `name`: replaces strips and maps, loads its plugins on the loader thread.
     pub fn load_preset(&mut self, name: &str) {
         let path = crate::paths::presets_dir().join(format!("{name}.json"));
-        match persist::load_preset(&path) {
-            Ok(p) => self.apply_preset(name, p),
+        match persist::open_preset(&path) {
+            Ok((p, notice)) => {
+                self.core.notice = notice;
+                self.apply_preset(name, p);
+            }
             Err(e) => self.status = e,
         }
     }
@@ -1008,6 +1041,16 @@ impl App {
             }
         }
         self.write_session();
+        if let Some(e) = &self.core.save_error {
+            // Once more, for a disk that was only busy or full for a moment. The file of the
+            // last save that worked is still there if this fails too.
+            eprintln!("bubbleton: {e}");
+            std::thread::sleep(EXIT_SAVE_RETRY);
+            self.write_session();
+            if self.core.save_error.is_some() {
+                eprintln!("bubbleton: the changes since the last save are lost");
+            }
+        }
 
         if let Some(b) = self.audio.take()
             && crate::util::run_bounded("audio stop", EXIT_AUDIO_WAIT, move || drop(b)).is_none()
@@ -1445,6 +1488,10 @@ impl App {
     /// Status text and engine/audio start after a load.
     fn finish_load(&mut self, failed: Vec<String>, why: LoadWhy) {
         self.loading = self.core.loader.is_some() || !self.core.pending.is_empty();
+        let notice = match &why {
+            LoadWhy::Start | LoadWhy::Preset(_) => self.core.notice.clone(),
+            _ => None,
+        };
         // The loader followed the on/off states of when it started: devices switched on since
         // are loaded before the engine is built from the list.
         self.sync_unloaded_devices();
@@ -1488,6 +1535,10 @@ impl App {
             // `ops::insert_loaded` told the outcome.
             LoadWhy::Insert(_) => self.rebuild_engine(),
         }
+        // Lost settings matter most, and the tiles show what did not load.
+        if let Some(notice) = notice {
+            self.status = notice;
+        }
         self.checkpoint();
     }
 
@@ -1499,7 +1550,10 @@ impl App {
         self.scanning = false;
         // A panicked scan changes nothing (plugins-vst2-scan 2.9).
         if let Ok(list) = h.join() {
-            self.status = list.status();
+            // The first scan after a lost session must not hide the news of it.
+            if self.core.notice.as_ref() != Some(&self.status) {
+                self.status = list.status();
+            }
             self.sess.plugins = list.entries;
             self.dirty = true;
         }
@@ -2341,6 +2395,68 @@ mod tests {
         assert_eq!(app.chans[0].s.plugins[0].state, model::hex_encode(&d.imp.state()));
         let (s, _) = persist::load_session_from(&dir.join("session.json"));
         assert_eq!(s.strips[0].plugins[0].state, model::hex_encode(&d.imp.state()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A save that fails loses nothing: the changes stay marked, the status tells, and a later
+    /// try writes them. In a process of its own, since the edit marks belong to all plugins.
+    #[test]
+    fn a_failed_save_is_told_and_tried_again() {
+        if isolated_home().is_none() {
+            return;
+        }
+        let (mut app, dir) = temp_app("save-fails");
+        let edited = &crate::plugin::vst2::PLUGIN_EDITED;
+        // The temp file cannot be created over a folder.
+        let block = dir.join("session.tmp");
+        std::fs::create_dir(&block).unwrap();
+        app.chans[0].s.name = "Kept".into();
+        app.touch();
+        edited.store(true, Ordering::Relaxed);
+        let ago = |s| Instant::now().checked_sub(Duration::from_secs(s)).unwrap();
+        app.last_save = ago(3);
+        app.tick();
+        let told = "Could not save the session, will try again: ";
+        assert!(app.status.starts_with(told), "{}", app.status);
+        assert!(app.dirty && plugin_edited());
+
+        // Not again before its time, whatever else the status says meanwhile.
+        app.status = "Other".into();
+        app.last_save = ago(9);
+        app.tick();
+        assert_eq!(app.status, "Other");
+        app.last_save = ago(11);
+        app.tick();
+        assert!(app.status.starts_with(told) && app.dirty && plugin_edited());
+
+        std::fs::remove_dir(&block).unwrap();
+        app.last_save = ago(11);
+        app.tick();
+        assert_eq!(app.status, "");
+        assert!(!app.dirty && !plugin_edited());
+        let saved = || persist::load_session_from(&dir.join("session.json")).0;
+        assert_eq!(saved().strips[0].name, "Kept");
+
+        // At exit it is tried twice, and the last good file stays.
+        std::fs::create_dir(&block).unwrap();
+        app.chans[0].s.name = "Late".into();
+        app.shutdown();
+        assert_eq!(saved().strips[0].name, "Kept");
+        std::fs::remove_dir(&block).unwrap();
+        app.shutdown();
+        assert_eq!(saved().strips[0].name, "Late");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_a_load_lost_is_told_after_it() {
+        let (mut app, dir) = temp_app("notice");
+        app.core.notice = Some("Lost".into());
+        app.chans[0].s.plugins = vec![PluginDesc::builtin("builtin:gone", "Gone")];
+        app.finish_load(vec!["Gone".into()], LoadWhy::Preset("P".into()));
+        assert_eq!(app.status, "Lost");
+        app.finish_load(vec!["Gone".into()], LoadWhy::Slots(SlotWhy::Edit));
+        assert_eq!(app.status, "Could not load: Gone");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

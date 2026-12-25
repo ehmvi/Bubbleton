@@ -30,6 +30,9 @@ fn sample_session_value() -> serde_json::Value {
     midi.midi = Some(0);
     s.strips.insert(1, grp);
     s.strips.insert(3, midi);
+    for (i, strip) in s.strips.iter_mut().enumerate().filter(|(_, strip)| strip.id == 0) {
+        strip.id = i as u32 + 1;
+    }
     s.maps.push(Map {
         msg: [0xB0, 7],
         target: Target::Vol(1),
@@ -358,7 +361,7 @@ fn paths_and_env_based_io() {
     }
 
     // Session through the real paths.
-    let (s, existed) = persist::load_session();
+    let (s, existed, _) = persist::open_session(&paths::session_file());
     assert!(!existed);
     assert!(model::valid_layout(&s.strips));
     let mut s2 = s.clone();
@@ -366,7 +369,7 @@ fn paths_and_env_based_io() {
     s2.seen_version = model::VERSION.into();
     persist::save_session(&s2).unwrap();
     assert!(!cfg.join("Bubbleton/session.tmp").exists());
-    assert_eq!(persist::load_session(), (s2, true));
+    assert_eq!(persist::open_session(&paths::session_file()), (s2, true, None));
 
     // Theme save and load.
     assert_eq!(persist::load_theme(), None);
@@ -468,75 +471,25 @@ fn windows_session_on_unix() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Damaged or odd files: a wrong type anywhere or a missing required field makes the whole
-/// session unreadable: defaults are returned, and a copy is kept as `session.json.bad`.
+/// Files that are not JSON: defaults are returned, and a copy is kept as `session.json.bad`.
 #[test]
 fn damaged_sessions_give_defaults_and_keep_a_copy() {
     let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
     let mut def = Session::default();
     model::repair(&mut def.strips);
-    type Edit = Box<dyn Fn(&mut serde_json::Value)>;
-    let cases: Vec<(&str, Edit)> = vec![
-        (
-            "vol-string",
-            Box::new(|v| v["strips"][0]["vol"] = serde_json::json!("loud")),
-        ),
-        (
-            "vol-null",
-            Box::new(|v| v["strips"][0]["vol"] = serde_json::Value::Null),
-        ),
-        ("sr-negative", Box::new(|v| v["audio"]["sr"] = serde_json::json!(-1))),
-        (
-            "id-too-big",
-            Box::new(|v| v["strips"][0]["id"] = serde_json::json!(1u64 << 40)),
-        ),
-        (
-            "midi-256",
-            Box::new(|v| v["strips"][3]["midi"] = serde_json::json!(256)),
-        ),
-        (
-            "kind-unknown",
-            Box::new(|v| v["strips"][0]["kind"] = serde_json::json!("Bus")),
-        ),
-        (
-            "audio-missing-field",
-            Box::new(|v| {
-                v["audio"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("block")
-                    .map(drop)
-                    .unwrap_or(())
-            }),
-        ),
-        (
-            "strip-missing-name",
-            Box::new(|v| {
-                v["strips"][1]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("name")
-                    .map(drop)
-                    .unwrap_or(())
-            }),
-        ),
-        ("maps-not-a-list", Box::new(|v| v["maps"] = serde_json::json!({"a": 1}))),
-    ];
-    for (tag, edit) in cases {
-        let mut v = sample_session_value();
-        edit(&mut v);
-        let (s, existed, d) = load_value(tag, &v);
-        assert!(existed, "{tag}");
-        assert_eq!(s, def, "{tag}");
-        let bad = d.join("session.json.bad");
-        assert_eq!(std::fs::read(&bad).unwrap(), serde_json::to_vec(&v).unwrap(), "{tag}");
-        let _ = std::fs::remove_dir_all(&d);
-    }
     for (tag, bytes) in [("garbage", &b"\x00\xffnot json"[..]), ("empty", &b""[..])] {
         let d = tmp_dir(tag);
         let f = d.join("session.json");
         std::fs::write(&f, bytes).unwrap();
-        assert_eq!(persist::load_session_from(&f), (def.clone(), true), "{tag}");
+        let notice = match bytes {
+            b"" => "The session could not be read, so a new one was started.".to_string(),
+            _ => format!(
+                "The session could not be read, so a new one was started. The original is kept as {}",
+                d.join("session.json.bad").display()
+            ),
+        };
+        assert_eq!(persist::open_session(&f), (def.clone(), true, Some(notice)), "{tag}");
+        assert!(!d.join("session.json.1").exists(), "{tag}");
         assert_eq!(d.join("session.json.bad").is_file(), !bytes.is_empty(), "{tag}");
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -644,12 +597,28 @@ fn odd_presets() {
     assert_eq!(p.strips[0].plugins[0].path, r"C:\VST\x.dll");
 
     let mut v = base.clone();
+    for (i, s) in v["strips"].as_array_mut().unwrap().iter_mut().enumerate() {
+        s["id"] = serde_json::json!(i + 1);
+    }
+    v["strips"][0]["name"] = serde_json::json!("Voice");
     v["strips"][0]["solo"] = serde_json::json!(1);
-    let e = persist::load_preset(&write("type", &v)).unwrap_err();
-    assert!(
-        e.starts_with("Could not load preset: invalid type: integer `1`, expected a boolean"),
-        "{e}"
+    v["maps"] = serde_json::json!([
+        {"msg": [176, 7], "target": {"Macro": 1}}, {"msg": [176, 8], "target": {"Vol": 1}}]);
+    let f = write("type", &v);
+    let (p, notice) = persist::open_preset(&f).unwrap();
+    assert_eq!((p.strips[0].name.as_str(), p.strips[0].solo), ("Voice", false));
+    assert_eq!(p.maps.iter().map(|m| m.target).collect::<Vec<_>>(), [Target::Vol(1)]);
+    let bad = d.join("type.json.bad");
+    assert_eq!(
+        notice.unwrap(),
+        format!(
+            "Part of the preset could not be read. The original is kept as {}",
+            bad.display()
+        )
     );
+    assert_eq!(std::fs::read(&bad).unwrap(), std::fs::read(&f).unwrap());
+    persist::save_preset_in(&d, "type", &p).unwrap();
+    assert_eq!(persist::open_preset(&f).unwrap(), (p, None));
 
     let mut v = base.clone();
     v.as_object_mut().unwrap().remove("maps");
@@ -846,4 +815,169 @@ fn eq_analyzer_defaults_sequences_and_session_round_trip() {
     let saved = serde_json::to_vec(&session).unwrap();
     let loaded: bubbleton::model::Session = serde_json::from_slice(&saved).unwrap();
     assert_eq!(loaded.eq_analyzer, session.eq_analyzer);
+}
+
+#[test]
+fn a_bad_part_does_not_cost_the_session() {
+    let mut v = sample_session_value();
+    let map = |target| serde_json::json!({"msg": [176, 9], "target": target});
+    v["maps"] = serde_json::json!([map(serde_json::json!({"Vol": 10})), map(serde_json::json!({"Macro": [1, 2]})), 5,
+        {"msg": [176, 300], "target": {"Pan": 1}}, map(serde_json::json!({"Pan": 11}))]);
+    v["audio"] = serde_json::json!({"asio": "no", "wasapi_out": "Interface", "sr": -1, "block": 256});
+    v["eq_analyzer"]["res"] = serde_json::json!("Fine");
+    v["plugins"] = serde_json::json!([{"name": "Half"}, {"name": "A", "path": "/a.clap", "cid": "a", "vst3": false}]);
+    v["favs"] = serde_json::json!(["a|", null]);
+    v["preset"] = serde_json::json!(4);
+    v["theme"] = serde_json::json!("Night");
+    let strips = &mut v["strips"];
+    strips[0]["vol"] = serde_json::Value::Null;
+    strips[0]["name"] = serde_json::json!("Voice");
+    strips[0]["input"] = serde_json::json!({"Surround": 2});
+    strips[0]["out"] = serde_json::json!("Matrix");
+    strips[0]["sends"] = serde_json::json!([-6.0, null]);
+    strips[0]["plugins"] = serde_json::json!([
+        {"path": "builtin:eq", "cid": "", "name": "EQ", "enabled": 1, "state": null, "sidechain": "x"},
+        "gone",
+        {"path": "", "cid": "", "name": "Rack", "enabled": false, "state": "", "chains": [
+            {"name": "C", "vol": "loud", "pan": 0.5, "active": true, "plugins": [
+                {"path": "/b.clap", "cid": "b", "name": "B", "enabled": true, "state": "01", "folded": 3}]}, 0]}
+    ]);
+    strips[1]["pan"] = serde_json::json!([]);
+    strips[2]["id"] = serde_json::json!(-2);
+    strips[3]["midi"] = serde_json::json!(256);
+    // A kind follows from the place: before the returns, after one, last.
+    for i in [2, 5, 6] {
+        strips[i]["kind"] = serde_json::json!("Hub");
+    }
+    strips[6]["name"] = serde_json::Value::Null;
+
+    let d = tmp_dir("salvage");
+    let f = d.join("session.json");
+    let bytes = serde_json::to_vec(&v).unwrap();
+    std::fs::write(&f, &bytes).unwrap();
+    let (s, existed, notice) = persist::open_session(&f);
+    assert!(existed);
+    let bad = d.join("session.json.bad");
+    assert_eq!(
+        notice.unwrap(),
+        format!(
+            "Part of the session could not be read. The original is kept as {}",
+            bad.display()
+        )
+    );
+    assert_eq!(std::fs::read(&bad).unwrap(), bytes);
+    assert!(!d.join("session.json.1").exists(), "not a good copy");
+
+    assert_eq!(
+        s.maps.iter().map(|m| m.target).collect::<Vec<_>>(),
+        [Target::Vol(10), Target::Pan(11)]
+    );
+    let audio = model::AudioCfg {
+        wasapi_out: "Interface".into(),
+        block: 256,
+        ..Default::default()
+    };
+    assert_eq!(s.audio, audio);
+    assert_eq!(s.eq_analyzer, model::EqAnalyzer::default());
+    assert_eq!((s.plugins.len(), s.plugins[0].name.as_str()), (1, "A"));
+    assert_eq!(
+        (s.favs.join(","), s.preset.as_str(), s.theme.as_str()),
+        ("a|".to_string(), "", "Night")
+    );
+
+    // What cannot be read is silent, never louder.
+    let voice = &s.strips[0];
+    assert_eq!((voice.name.as_str(), voice.id), ("Voice", 1));
+    assert_eq!(
+        (voice.vol, voice.input, voice.out),
+        (-70.0, model::Input::None, model::Out::SendsOnly)
+    );
+    assert_eq!(voice.sends, [-6.0, -70.0]);
+    let [eq, gone, rack] = voice.plugins.as_slice() else {
+        panic!()
+    };
+    assert_eq!((eq.path.as_str(), eq.enabled, eq.sidechain), ("builtin:eq", true, None));
+    assert_eq!((gone.name.as_str(), gone.path.as_str()), ("Unreadable device", ""));
+    assert!(!rack.enabled);
+    let chains = rack.chains.as_ref().unwrap();
+    assert_eq!((chains.len(), chains[0].vol, chains[0].pan), (2, -70.0, 0.5));
+    let inner = &chains[0].plugins[0];
+    assert_eq!((inner.state.as_str(), inner.folded), ("01", false));
+
+    assert_eq!((s.strips[1].id, s.strips[1].pan), (10, 0.0));
+    assert!(s.strips.iter().filter(|x| x.id == s.strips[2].id).count() == 1);
+    assert_eq!((s.strips[3].id, s.strips[3].midi), (11, Some(0)));
+    let kinds: Vec<_> = s.strips.iter().map(|x| x.kind).collect();
+    use Kind::*;
+    assert_eq!(kinds, [Track, Group, Track, Track, Return, Return, Master][..]);
+
+    // The next save is sound again.
+    persist::save_session_to(&f, &s).unwrap();
+    assert_eq!(persist::open_session(&f), (s, true, None));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_missing_audio_field_takes_its_default() {
+    let mut v = sample_session_value();
+    v["audio"] = serde_json::json!({"wasapi_in": "Mic", "sr": 44100});
+    v["preset"] = serde_json::json!("Keep");
+    let (s, _, d) = load_value("audio-field", &v);
+    let audio = model::AudioCfg {
+        wasapi_in: "Mic".into(),
+        sr: 44100,
+        ..Default::default()
+    };
+    assert_eq!((s.audio, s.preset.as_str(), s.strips.len()), (audio, "Keep", 7));
+    // Nothing in the file was lost.
+    assert!(!d.join("session.json.bad").exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn good_copies_are_kept_one_a_day_up_to_five() {
+    let d = tmp_dir("copies");
+    let f = d.join("session.json");
+    let copy = |n: usize| d.join(format!("session.json.{n}"));
+    let mut s = Session::default();
+    model::repair(&mut s.strips);
+    let mut open = |name: &str| {
+        s.preset = name.into();
+        persist::save_session_to(&f, &s).unwrap();
+        let bytes = read(&f);
+        assert_eq!(persist::open_session(&f), (s.clone(), true, None));
+        // Reading and saving a sound file changes nothing in it.
+        persist::save_session_to(&f, &s).unwrap();
+        assert_eq!(read(&f), bytes);
+    };
+    let age = |n: usize| {
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(86400);
+        let file = std::fs::File::options().write(true).open(copy(n)).unwrap();
+        file.set_modified(old).unwrap();
+    };
+    assert!(!persist::open_session(&f).1);
+    assert!(!copy(1).exists());
+    for day in 0..8 {
+        open(&format!("day {day}"));
+        let first = read(&copy(1));
+        assert!(first.contains(&format!("day {day}")));
+        // Later on the same day.
+        open("again");
+        assert_eq!(read(&copy(1)), first);
+        age(1);
+    }
+    for n in 1..=5 {
+        assert!(read(&copy(n)).contains(&format!("day {}", 8 - n)), "{n}");
+    }
+    // The next day without a change.
+    open("day 7");
+    assert!(read(&copy(2)).contains("day 6"));
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 6);
+
+    // A copy that cannot be written stops neither the opening nor the older copies.
+    std::fs::create_dir(d.join("session.json.0")).unwrap();
+    std::fs::create_dir(d.join("session.json.0").join("inner")).unwrap();
+    open("day 8");
+    assert!(read(&copy(1)).contains("day 7"));
+    let _ = std::fs::remove_dir_all(&d);
 }

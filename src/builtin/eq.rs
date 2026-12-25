@@ -3,9 +3,11 @@
 //! filters are built on a builder thread, which also drops retired plans.
 use crate::{
     device::Processor,
-    dsp::eq::{Engine, Measurements, Prepared, Settings},
+    dsp::eq::{Band, Engine, Filter, Measurements, Prepared, Settings},
+    persist::salvage::mend,
 };
 use parking_lot::Mutex;
+use serde_json::Value;
 use std::{
     any::Any,
     sync::{
@@ -17,6 +19,9 @@ use std::{
 
 struct Control {
     settings: Settings,
+    /// A saved state that could not be read. It is saved again as it is until the first edit,
+    /// so that a flat EQ does not take its place.
+    unread: Option<Vec<u8>>,
     sr: f64,
     // After pickup the slot holds retired buffers until the next build replaces them.
     slot: Option<Prepared>,
@@ -69,6 +74,29 @@ impl Shared {
     }
 }
 
+/// Reads a saved state. In one that does not parse as a whole, an unusable value takes its
+/// default and only a band that is not an object is skipped. `None` when nothing can be read.
+fn read_settings(bytes: &[u8]) -> Option<Settings> {
+    if let Ok(settings) = serde_json::from_slice(bytes) {
+        return Some(settings);
+    }
+    let mut v: Value = serde_json::from_slice(bytes).ok()?;
+    if !v.is_object() {
+        return None;
+    }
+    if let Some(bands) = v.get_mut("bands").and_then(Value::as_array_mut) {
+        bands.retain(Value::is_object);
+        for band in bands {
+            if let Some(filter) = band.get_mut("f") {
+                mend(filter, &Filter::default());
+            }
+            mend(band, &Band::default());
+        }
+    }
+    mend(&mut v, &Settings::default());
+    serde_json::from_value(v).ok()
+}
+
 /// Parametric equalizer with an independent control-thread editor.
 pub struct Eq {
     shared: Arc<Shared>,
@@ -92,6 +120,7 @@ impl Eq {
                 control: Mutex::new(Control {
                     sr,
                     settings: Settings::default(),
+                    unread: None,
                     slot: None,
                     generation: 0,
                     prepared: 0,
@@ -131,6 +160,7 @@ impl Eq {
         c.generation += 1;
         c.request = Some((settings.clone(), c.sr, c.generation));
         c.settings = settings;
+        c.unread = None;
         self.shared.pending.store(true, Ordering::Release);
         if !c.building {
             let shared = self.shared.clone();
@@ -215,10 +245,20 @@ impl Processor for Eq {
         self.latency.load(Ordering::Acquire)
     }
     fn state(&self) -> Vec<u8> {
-        serde_json::to_vec(&self.shared.control.lock().settings).unwrap_or_default()
+        let c = self.shared.control.lock();
+        c.unread
+            .clone()
+            .unwrap_or_else(|| serde_json::to_vec(&c.settings).unwrap_or_default())
     }
     fn set_state(&self, bytes: &[u8]) {
-        if let Ok(mut settings) = serde_json::from_slice::<Settings>(bytes) {
+        let settings = read_settings(bytes);
+        {
+            let mut c = self.shared.control.lock();
+            // An EQ that has settings keeps those, and saves them.
+            let keep = settings.is_none() && !bytes.is_empty() && c.settings == Settings::default();
+            c.unread = keep.then(|| bytes.to_vec());
+        }
+        if let Some(mut settings) = settings {
             // Listen is momentary. A state saved while it was held must not
             // load as a band soloed for good.
             for band in &mut settings.bands {
@@ -235,7 +275,7 @@ impl Processor for Eq {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsp::eq::{Band, Mode};
+    use crate::dsp::eq::Mode;
 
     #[test]
     fn state_is_json_and_bad_input_keeps_the_last_edit() {
@@ -250,6 +290,70 @@ mod tests {
         let copy = Eq::new();
         copy.set_state(&saved);
         assert_eq!(copy.settings(), eq.settings());
+    }
+
+    #[test]
+    fn a_bad_value_costs_only_itself() {
+        let eq = Eq::new();
+        eq.set_state(
+            br#"{"bands":[
+                {"range":-6.0,"f":{"shape":"LowCut","hz":null,"gain":4.0,"slope":null},"place":7},
+                null, 3, "band",
+                {"f":[],"on":false,"threshold":"loud","solo":true},
+                {"f":{"shape":"Notch","hz":300.0}}
+            ],"mode":{"New":1},"scale":null,"output":-3.0,"bypass":"yes"}"#,
+        );
+        let s = eq.settings();
+        let first = Band {
+            range: -6.,
+            f: Filter {
+                shape: crate::dsp::eq::Shape::LowCut,
+                gain: 4.,
+                slope: f64::INFINITY,
+                ..Filter::default()
+            },
+            ..Band::default()
+        };
+        assert_eq!(s.bands[0], first);
+        assert_eq!(
+            s.bands[1],
+            Band {
+                on: false,
+                ..Band::default()
+            }
+        );
+        assert_eq!((s.bands[2].f.hz, s.bands.len()), (300., 3));
+        assert_eq!(
+            (s.mode, s.scale, s.output, s.bypass),
+            (Mode::ZeroLatency, 100., -3., false)
+        );
+        eq.set_state(br#"{"bands":{"a":1},"output":2.0}"#);
+        assert_eq!((eq.settings().bands.len(), eq.settings().output), (0, 2.));
+    }
+
+    #[test]
+    fn an_unreadable_state_is_saved_as_it_was_until_an_edit() {
+        for bytes in [&b"{\"bands\":[{"[..], b"v2 binary", b"[1]", b"7"] {
+            let eq = Eq::new();
+            eq.set_state(bytes);
+            eq.prepare(96000., 64);
+            assert_eq!(eq.settings(), Settings::default());
+            assert!(!eq.set_settings(eq.settings()), "looking is not an edit");
+            assert_eq!(eq.state(), bytes);
+            let copy = Eq::new();
+            copy.set_state(&eq.state());
+            assert_eq!(copy.state(), bytes);
+            // An edit, even one back to flat, replaces it.
+            eq.set_settings(Settings {
+                output: -1.,
+                ..Settings::default()
+            });
+            eq.set_settings(Settings::default());
+            assert_eq!(eq.state(), serde_json::to_vec(&Settings::default()).unwrap());
+            // So does a state that reads.
+            copy.set_state(b"{}");
+            assert_eq!(copy.state(), eq.state());
+        }
     }
 
     #[test]
