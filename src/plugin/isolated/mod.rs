@@ -302,6 +302,7 @@ pub fn load(desc: &PluginDesc, kind: DevKind, rate: f64, block: usize) -> Result
         kind,
         enabled: AtomicBool::new(desc.enabled),
         busy_ns: AtomicU64::new(0),
+        invalid: Default::default(),
         imp: Box::new(Isolated(shared)),
     }))
 }

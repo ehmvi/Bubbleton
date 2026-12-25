@@ -369,6 +369,10 @@ impl RtDevice {
         dev.imp.process_with_sidechain(l, r, sc);
         dev.busy_ns
             .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        // Both sides, whatever the first gave. The input was finite: this device made them.
+        if remove_nonfinite(l) | remove_nonfinite(r) {
+            dev.invalid.blocks.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -551,6 +555,11 @@ impl RtStrip {
     /// readable by later strips and by earlier strips in the next sub-block.
     fn process_devices(&mut self, idx: usize, taps: &mut [Taps], m: usize, alive: bool, midi: bool, limit: u64) {
         let (l, r) = (&mut self.l[..m], &mut self.r[..m]);
+        if alive && self.has_signal {
+            // Before the pre-device tap, so that sidechain keys are finite too.
+            remove_nonfinite(l);
+            remove_nonfinite(r);
+        }
         let mut active = midi || (self.has_signal && above_silence(l, r)) || chain_busy(&mut self.slots);
         // Verify the output through the block that completes the quiet interval. A late
         // echo in that block starts a fresh interval. Any new activity wakes us immediately.
@@ -566,9 +575,6 @@ impl RtStrip {
             run_slots(&mut self.slots, l, r, taps);
             self.has_signal = true;
             active = active || above_silence(l, r);
-        } else if alive && self.has_signal {
-            zero_nonfinite(l);
-            zero_nonfinite(r);
         }
         taps[idx].post.append(l, r, run && self.has_signal);
         self.silent_samples = if active || !alive {
@@ -1205,29 +1211,16 @@ unsafe fn scale_and_peak_avx2(x: &mut [f32], g: f32) -> f32 {
     m
 }
 
+/// The largest magnitude, as bits, is below infinity. No early exit, so that it vectorises.
+#[inline(always)]
+fn all_finite_scalar(x: &[f32]) -> bool {
+    x.iter().fold(0, |max, v| u32::max(max, v.to_bits() & 0x7FFF_FFFF)) < f32::INFINITY.to_bits()
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn zero_nonfinite_avx2(x: &mut [f32]) {
-    use std::arch::x86_64::*;
-    let len = x.len();
-    let px = x.as_mut_ptr();
-    let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFF));
-    let inf = _mm256_set1_ps(f32::INFINITY);
-    let mut i = 0;
-    while i + 8 <= len {
-        unsafe {
-            let v = _mm256_loadu_ps(px.add(i));
-            let ok = _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_and_ps(v, abs_mask), inf);
-            _mm256_storeu_ps(px.add(i), _mm256_and_ps(v, ok));
-        }
-        i += 8;
-    }
-    while i < len {
-        if !x[i].is_finite() {
-            x[i] = 0.0;
-        }
-        i += 1;
-    }
+unsafe fn all_finite_avx2(x: &[f32]) -> bool {
+    all_finite_scalar(x)
 }
 
 /// True when any slot in `slots` will actually run audio processing.
@@ -1283,25 +1276,50 @@ fn deliver(slots: &[RtSlot], list: &[[u8; 3]]) {
     }
 }
 
-/// Runs a device chain in place on one sub-block (fx-dynamics-rack.md 2.5).
-/// Writes 0.0 over every NaN or infinite sample, so one misbehaving device silences its own
-/// strip (or rack chain) instead of the Master, the meters and every strip summed after it.
+/// Removes NaN and infinite samples, so one misbehaving device cannot break the state of the
+/// next one, the Master or the meters. A gap is bridged by a straight line between its
+/// neighbours, which clicks less than a jump to 0; the ends of the block count as 0, so a block
+/// without one good sample is silent. True when there was something to remove.
 #[inline]
-fn zero_nonfinite(x: &mut [f32]) {
+fn remove_nonfinite(x: &mut [f32]) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if has_avx2_fma() && x.len() >= 8 {
-        // SAFETY: AVX2 detected above; slice bounds respected.
-        unsafe { zero_nonfinite_avx2(x) };
-        return;
+    // SAFETY: AVX2 detected first.
+    let ok = if has_avx2_fma() {
+        unsafe { all_finite_avx2(x) }
+    } else {
+        all_finite_scalar(x)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let ok = all_finite_scalar(x);
+    if !ok {
+        bridge_nonfinite(x);
     }
-    for v in x.iter_mut() {
-        *v = if v.is_finite() { *v } else { 0.0 };
+    !ok
+}
+
+#[cold]
+fn bridge_nonfinite(x: &mut [f32]) {
+    let mut before = 0.0;
+    let mut i = 0;
+    while i < x.len() {
+        if x[i].is_finite() {
+            before = x[i];
+            i += 1;
+            continue;
+        }
+        let gap = x[i..].iter().take_while(|v| !v.is_finite()).count();
+        let after = x.get(i + gap).copied().unwrap_or(0.0);
+        for (k, v) in x[i..i + gap].iter_mut().enumerate() {
+            let t = (k + 1) as f32 / (gap + 1) as f32;
+            // Between two samples near f32::MAX, rounding could overflow.
+            *v = (before * (1.0 - t) + after * t).clamp(f32::MIN, f32::MAX);
+        }
+        i += gap;
     }
 }
 
-/// Runs a strip's device chain in place. Non-finite samples are zeroed after each rack chain
-/// and after the whole chain ([`zero_nonfinite`]), whatever produced them (a device, or a
-/// non-finite input).
+/// Runs a strip's device chain in place on one sub-block (fx-dynamics-rack.md 2.5). `l` and `r`
+/// come in finite and stay so between devices ([`RtDevice::run`]).
 fn run_slots(slots: &mut [RtSlot], l: &mut [f32], r: &mut [f32], taps: &[Taps]) {
     let m = l.len();
     for s in slots.iter_mut() {
@@ -1320,8 +1338,6 @@ fn run_slots(slots: &mut [RtSlot], l: &mut [f32], r: &mut [f32], taps: &[Taps]) 
                     for d in &c.devs {
                         d.run(cl, cr, taps);
                     }
-                    zero_nonfinite(cl);
-                    zero_nonfinite(cr);
                     ramp(cl, c.prev[0], t[0]);
                     ramp(cr, c.prev[1], t[1]);
                     c.prev = t;
@@ -1332,11 +1348,12 @@ fn run_slots(slots: &mut [RtSlot], l: &mut [f32], r: &mut [f32], taps: &[Taps]) 
                     add(l, &c.l[..m]);
                     add(r, &c.r[..m]);
                 }
+                // Finite chains can still overflow in their gains or their sum.
+                remove_nonfinite(l);
+                remove_nonfinite(r);
             }
         }
     }
-    zero_nonfinite(l);
-    zero_nonfinite(r);
 }
 
 /// Sets FTZ (bit 15) and DAZ (bit 6) in MXCSR for the calling thread.
@@ -1587,7 +1604,7 @@ impl Engine {
         // Whatever a device produced, no NaN or infinity reaches an output port.
         for o in outs.iter_mut() {
             let n = frames.min(o.len());
-            zero_nonfinite(&mut o[..n]);
+            remove_nonfinite(&mut o[..n]);
         }
         let sr = self.b.sr;
         if frames > 0 && sr > 0.0 {
@@ -1846,6 +1863,7 @@ mod tests {
             kind: DevKind::Utility,
             enabled: AtomicBool::new(true),
             busy_ns: Default::default(),
+            invalid: Default::default(),
             imp: Box::new(p),
         })
     }
@@ -2306,6 +2324,156 @@ mod tests {
         assert!(!meters[0].lufs.get().is_nan());
     }
 
+    /// Gives `v` on the left in sample 2 of its first block, otherwise passes through.
+    struct Once(f32, AtomicBool);
+    impl Processor for Once {
+        fn prepare(&self, _: f64, _: usize) {}
+        fn process(&self, l: &mut [f32], _: &mut [f32]) {
+            if !self.1.swap(true, Ordering::Relaxed) {
+                l[2] = self.0;
+            }
+        }
+        fn state(&self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn set_state(&self, _: &[u8]) {}
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    /// A one-pole low-pass on the key, or without one on the left: one NaN stays in it for good.
+    #[derive(Default)]
+    struct Pole(AtomicF32);
+    impl Processor for Pole {
+        fn prepare(&self, _: f64, _: usize) {}
+        fn process(&self, l: &mut [f32], r: &mut [f32]) {
+            self.process_with_sidechain(l, r, None);
+        }
+        fn process_with_sidechain(&self, l: &mut [f32], r: &mut [f32], sc: Option<(&[f32], &[f32])>) {
+            for i in 0..l.len() {
+                let x = sc.map_or(l[i], |(key, _)| key[i]);
+                self.0.set(self.0.get() + (x - self.0.get()) * 0.5);
+                l[i] = self.0.get();
+                r[i] = l[i];
+            }
+        }
+        fn state(&self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn set_state(&self, _: &[u8]) {}
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    fn invalid(d: &DeviceRef) -> u64 {
+        d.invalid.blocks.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn a_filter_recovers_from_the_device_before_it_which_alone_is_counted() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for racked in [false, true] {
+                let devs = [
+                    gain(1.0),
+                    dev(Once(bad, AtomicBool::new(false))),
+                    dev(Pole::default()),
+                    gain(1.0),
+                ];
+                let mut t = track(1);
+                t.slots = if racked {
+                    vec![Slot::Rack {
+                        enabled: true,
+                        chains: vec![chain(devs.to_vec())],
+                    }]
+                } else {
+                    devs.iter().cloned().map(Slot::Dev).collect()
+                };
+                let mut e = engine(vec![t, master(2)], 32);
+                run(&mut e, &[0.5, 0.5], 2, 32, &[]);
+                let o = run(&mut e, &[0.5, 0.5], 2, 32, &[]);
+                assert!(o.iter().flatten().all(|v| close(*v, 0.5)), "{bad} {racked}: {o:?}");
+                assert_eq!(devs.each_ref().map(invalid), [0, 1, 0, 0], "{bad} {racked}");
+            }
+        }
+    }
+
+    /// The first device, a sidechain key and another strip's key get clean audio when the
+    /// strip's input is broken, and no device is blamed for it.
+    #[test]
+    fn broken_input_reaches_no_device_and_blames_none() {
+        let filters: [DeviceRef; 3] = std::array::from_fn(|_| dev(Pole::default()));
+        let mut t = track(1);
+        t.slots = vec![
+            Slot::Dev(filters[0].clone()),
+            Slot::Sidechain {
+                dev: Some(filters[1].clone()),
+                source: 0,
+            },
+        ];
+        let mut key = track(2);
+        key.slots = vec![Slot::Sidechain {
+            dev: Some(filters[2].clone()),
+            source: 3,
+        }];
+        // Without devices, so its post-device tap carries its input.
+        let mut e = engine(vec![t, key, track(3), master(4)], 32);
+        let mut input = vec![0.5; 32];
+        input[3..6].copy_from_slice(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+        run_bufs(&mut e, &[input.clone(), input], 2, 32, &[]);
+        run(&mut e, &[0.5, 0.5], 2, 32, &[]);
+        for d in &filters {
+            let state = d.imp.as_any().downcast_ref::<Pole>().unwrap().0.get();
+            assert!(close(state, 0.5), "{state}");
+            assert_eq!(invalid(d), 0);
+        }
+    }
+
+    #[test]
+    fn nonfinite_gaps_are_bridged() {
+        let (nan, inf) = (f32::NAN, f32::INFINITY);
+        // Long enough for the vector code and its remainder.
+        for at in 0..19 {
+            for bad in [nan, inf, -inf] {
+                let mut x = [0.5f32; 19];
+                assert!(!remove_nonfinite(&mut x));
+                x[at] = bad;
+                assert!(remove_nonfinite(&mut x));
+                let expected = if at == 0 || at == 18 { 0.25 } else { 0.5 };
+                assert_eq!(x[at], expected);
+                assert_eq!(
+                    x.iter().filter(|v| **v == 0.5).count(),
+                    if expected == 0.5 { 19 } else { 18 }
+                );
+            }
+        }
+        let mut x = [1.0, nan, inf, -inf, -1.0];
+        remove_nonfinite(&mut x);
+        assert_eq!(x, [1.0, 0.5, 0.0, -0.5, -1.0]);
+        let mut x = [nan; 9];
+        remove_nonfinite(&mut x);
+        assert_eq!(x, [0.0; 9]);
+        let mut x = [f32::MAX, nan, nan, f32::MAX, nan, f32::MIN];
+        remove_nonfinite(&mut x);
+        assert!(x.iter().all(|v| v.is_finite()), "{x:?}");
+    }
+
+    /// Two loud chains whose sum overflows do not break the device after the rack.
+    #[test]
+    fn rack_overflow_does_not_reach_the_next_device() {
+        let after = dev(Pole::default());
+        let loud = || chain(vec![gain(f32::MAX)]);
+        let mut t = rack(vec![loud(), loud()]);
+        t.slots.push(Slot::Dev(after.clone()));
+        let mut e = engine(vec![t, master(2)], 16);
+        run(&mut e, &[1.0, 1.0], 2, 16, &[]);
+        run(&mut e, &[0.0, 0.0], 2, 16, &[]);
+        let state = after.imp.as_any().downcast_ref::<Pole>().unwrap().0.get();
+        assert!(state.is_finite());
+        assert_eq!(invalid(&after), 0);
+    }
+
     /// Cost of the per-strip guard: 8 strips of 128 frames, with and without the two passes.
     /// Run with `--ignored --nocapture` in release for the numbers.
     #[test]
@@ -2326,7 +2494,7 @@ mod tests {
         let mut x = vec![0.25f32; 128];
         let t0 = std::time::Instant::now();
         for _ in 0..n * 18 {
-            zero_nonfinite(std::hint::black_box(&mut x));
+            std::hint::black_box(remove_nonfinite(std::hint::black_box(&mut x)));
         }
         let per_pass = t0.elapsed().as_secs_f64() / (n * 18) as f64;
         eprintln!(

@@ -10,7 +10,8 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 const PARK_TIP: &str = "A track whose input and output have been silent for 30 seconds stops running its plugins, so they use no CPU. The first sound wakes them at once.";
-const COLUMNS: [&str; 7] = ["CPU", "On", "Name", "Type", "Where", "Latency", "Parked"];
+const COLUMNS: [&str; 7] = ["CPU", "On", "Name", "Type", "Where", "Latency", "Status"];
+const INVALID_TIP: &str = "This device put out samples that are not valid numbers. They were removed before anything else could read them. Switch the device off and on to load it again.";
 
 struct Sample {
     // Reserve the address until the next sample without keeping an unloaded plugin alive.
@@ -97,11 +98,17 @@ impl Row<'_> {
     fn status(&self) -> &'static str {
         if self.instance.is_none() {
             "Off"
+        } else if self.invalid_blocks() > 0 {
+            "Invalid audio"
         } else if self.parked {
             "Parked"
         } else {
             ""
         }
+    }
+
+    fn invalid_blocks(&self) -> u64 {
+        self.instance.map_or(0, |d| d.invalid.blocks.load(Ordering::Relaxed))
     }
 
     /// Returns true if this row's power switch changed.
@@ -116,7 +123,11 @@ impl Row<'_> {
         ui.label(device_type(&self.desc.path));
         ui.label(&self.location);
         number(ui, LATENCY_W, self.latency(rate));
-        last(ui, self.status(), right);
+        let status = last(ui, self.status(), right);
+        let invalid = self.invalid_blocks();
+        if invalid > 0 {
+            status.on_hover_text(format!("{INVALID_TIP}\nAudio blocks affected: {invalid}"));
+        }
         ui.end_row();
         toggled
     }
@@ -187,12 +198,13 @@ fn number(ui: &mut egui::Ui, width: f32, text: impl Into<egui::WidgetText>) {
 
 /// The last cell of a row reaches `right`, the visible edge of the table's area, so the row
 /// stripes run the whole width.
-fn last(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>, right: f32) {
-    ui.label(text);
+fn last(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>, right: f32) -> egui::Response {
+    let label = ui.label(text);
     let rest = right - ui.cursor().left();
     if rest > 0.0 {
         ui.allocate_space(vec2(rest, 0.0));
     }
+    label
 }
 
 fn bar(ui: &mut egui::Ui, size: egui::Vec2, fraction: f32, hot: bool) {
@@ -245,12 +257,12 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui) {
                         .striped(true)
                         .spacing(vec2(COLUMN_GAP, ui.spacing().item_spacing.y))
                         .show(ui, |ui| {
-                            let [cpu, on, name, kind, place, latency, parked] = COLUMNS;
+                            let [cpu, on, name, kind, place, latency, status] = COLUMNS;
                             for heading in [cpu, on, name, kind, place] {
                                 ui.label(dim_text(heading));
                             }
                             number(ui, LATENCY_W, dim_text(latency));
-                            last(ui, dim_text(parked), right);
+                            last(ui, dim_text(status), right);
                             ui.end_row();
                             rows(&app.chans, |row| {
                                 if row.show(ui, state.percent(row.instance), rate, right) {
@@ -319,6 +331,15 @@ mod tests {
                 )
             })
         );
+        // Only the device that did it is named, parked or not.
+        let Live::Rack(cs) = &app.chans[0].live[1] else {
+            panic!()
+        };
+        let limiter = cs[0][0].as_ref().unwrap();
+        limiter.invalid.blocks.fetch_add(1, Ordering::Relaxed);
+        let mut status = Vec::new();
+        rows(&app.chans, |r| status.push(r.status()));
+        assert_eq!(status, ["Parked", "Invalid audio", "Off", "Parked", ""]);
         for (path, kind) in [
             ("builtin:gate", "Built-in"),
             ("", "VST2"),

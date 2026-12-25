@@ -535,6 +535,7 @@ impl App {
         }
         self.poll_scan();
         self.midi_tick();
+        self.invalid_audio_tick();
         if !self.need_rebuild {
             self.sync_sidechains();
         }
@@ -1516,6 +1517,19 @@ impl App {
         midi::target_text(t, &c.s.name, "", dev)
     }
 
+    /// Names, once, a device whose invalid audio the engine had to remove.
+    fn invalid_audio_tick(&mut self) {
+        let found = self
+            .chans
+            .iter()
+            .find_map(|c| device::newly_invalid(&c.live).map(|dev| (dev, &c.s.name)));
+        if let Some((dev, strip)) = found {
+            self.status = format!(
+                "{dev} on {strip} put out invalid audio, which was removed. If it stays silent, switch it off and on."
+            );
+        }
+    }
+
     /// MIDI messages for the UI: learning in Map Mode, else mappings applied to the model.
     fn midi_tick(&mut self) {
         self.midi.map_mode.store(self.map_mode, Ordering::Relaxed);
@@ -2295,6 +2309,7 @@ mod tests {
             kind: device::DevKind::Vst3,
             enabled: std::sync::atomic::AtomicBool::new(true),
             busy_ns: Default::default(),
+            invalid: Default::default(),
             imp: Box::new(Stuck),
         }))];
         app.chans[2].s.vol = -7.0;
@@ -2516,6 +2531,38 @@ mod tests {
         assert_eq!(app.chans[0].s.vol, -70.0);
         // Map Mode flag is mirrored for the mapping thread.
         assert!(!app.midi.map_mode.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn invalid_audio_is_told_once_per_device() {
+        let mut app = default_app();
+        app.chans[0].s.name = "Mic".into();
+        app.chans[0].s.plugins = vec![
+            PluginDesc::builtin(model::BUILTIN_LIMITER, "Limiter"),
+            PluginDesc::builtin(model::BUILTIN_UTILITY, "Utility"),
+        ];
+        app.chans[0].live = device::load_chain(&app.chans[0].s.plugins, 48000.0, 128, &mut Vec::new());
+        let block = |app: &App, i: usize| {
+            let Live::Dev(d) = &app.chans[0].live[i] else { panic!() };
+            d.invalid.blocks.fetch_add(1, Ordering::Relaxed);
+        };
+        app.status = "before".into();
+        app.invalid_audio_tick();
+        assert_eq!(app.status, "before");
+        block(&app, 1);
+        app.invalid_audio_tick();
+        assert!(
+            app.status.starts_with("Utility on Mic put out invalid audio"),
+            "{}",
+            app.status
+        );
+        app.status.clear();
+        block(&app, 1);
+        app.invalid_audio_tick();
+        assert_eq!(app.status, "");
+        block(&app, 0);
+        app.invalid_audio_tick();
+        assert!(app.status.starts_with("Limiter on Mic"), "{}", app.status);
     }
 
     #[test]

@@ -2049,6 +2049,7 @@ fn external_plugin_settings_follow_the_live_instance_until_removal() {
         enabled: AtomicBool::new(true),
         kind: DevKind::Vst2,
         busy_ns: Default::default(),
+        invalid: Default::default(),
         imp: Box::new(External(AtomicU8::new(1), AtomicBool::new(true))),
     });
     let plugin = dev.imp.as_any().downcast_ref::<External>().unwrap();
@@ -2672,6 +2673,7 @@ fn fake_plugin(path: &str, byte: u8) -> DeviceRef {
         enabled: std::sync::atomic::AtomicBool::new(true),
         kind: DevKind::Clap,
         busy_ns: Default::default(),
+        invalid: Default::default(),
         imp: Box::new(OneByte(std::sync::atomic::AtomicU8::new(byte))),
     })
 }
@@ -2762,6 +2764,7 @@ fn a_removed_plugin_state_is_read_off_the_ui_thread() {
             enabled: std::sync::atomic::AtomicBool::new(true),
             kind: DevKind::Clap,
             busy_ns: Default::default(),
+            invalid: Default::default(),
             imp: Box::new(Gated {
                 byte,
                 open: open.clone(),
@@ -2817,6 +2820,7 @@ fn clipboard_and_undo_carry_vst2_vst3_and_clap_state_alike() {
             enabled: std::sync::atomic::AtomicBool::new(true),
             kind,
             busy_ns: Default::default(),
+            invalid: Default::default(),
             imp: Box::new(OneByte(std::sync::atomic::AtomicU8::new(7))),
         });
         let byte = |d: &DeviceRef, v: u8| {

@@ -847,6 +847,7 @@ fn e_midi_two_byte_messages() {
         kind: DevKind::Vst3,
         enabled: AtomicBool::new(true),
         busy_ns: Default::default(),
+        invalid: Default::default(),
         imp: Box::new(MidiSpy(Mutex::new(Vec::with_capacity(64)))),
     });
     let base = StripCfg {
@@ -1126,6 +1127,7 @@ fn j_cpu_and_no_alloc() {
         kind: DevKind::Utility,
         enabled: AtomicBool::new(true),
         busy_ns: Default::default(),
+        invalid: Default::default(),
         imp: Box::new(Spy),
     });
     cfgs.push(StripCfg {
@@ -2354,6 +2356,7 @@ fn m11_stress_rebuilds() {
         kind: DevKind::Utility,
         enabled: AtomicBool::new(true),
         busy_ns: Default::default(),
+        invalid: Default::default(),
         imp: Box::new(RtMark),
     });
     let mi = app.chans.len() - 1;

@@ -180,6 +180,15 @@ pub(crate) fn sidechain_block<'a>(
     Some((l.get(off..off + n)?, r.get(off..off + n)?))
 }
 
+/// NaN or infinite samples a device put out. The engine removes them before anything reads them.
+#[derive(Default)]
+pub struct InvalidAudio {
+    /// Blocks that held such samples. Written by the audio thread.
+    pub blocks: AtomicU64,
+    /// The user was told once, and is not told again for this instance.
+    told: AtomicBool,
+}
+
 pub struct Device {
     pub path: String,
     pub cid: String,
@@ -190,6 +199,7 @@ pub struct Device {
     pub enabled: AtomicBool,
     /// Cumulative time in audio processing, sampled by the Performance Monitor.
     pub busy_ns: AtomicU64,
+    pub invalid: InvalidAudio,
     pub imp: Box<dyn Processor>,
 }
 
@@ -307,6 +317,7 @@ pub fn load(desc: &PluginDesc, sr: f64, max_block: usize) -> Result<DeviceRef, S
         kind,
         enabled: AtomicBool::new(desc.enabled),
         busy_ns: AtomicU64::new(0),
+        invalid: InvalidAudio::default(),
         imp: loaded.imp,
     };
     // CLAP restores the saved stream after activation at the actual engine rate.
@@ -528,6 +539,20 @@ pub fn warning(live: &[Live]) -> Option<(String, String)> {
     for_each(live, &mut |d| {
         if found.is_none() {
             found = d.imp.warning().map(|what| (d.name.clone(), what));
+        }
+    });
+    found
+}
+
+/// The first device of a chain that put out invalid audio and was not named by an earlier call.
+pub fn newly_invalid(live: &[Live]) -> Option<String> {
+    let mut found = None;
+    for_each(live, &mut |d| {
+        if found.is_none()
+            && d.invalid.blocks.load(Ordering::Relaxed) > 0
+            && !d.invalid.told.swap(true, Ordering::Relaxed)
+        {
+            found = Some(d.name.clone());
         }
     });
     found
