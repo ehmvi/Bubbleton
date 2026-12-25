@@ -5,7 +5,11 @@
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$ROOT/fixtures/plugins"
+# Nix copies a path: flake into its store whole: give it the lock file and not target/.
+FLAKE=$(mktemp -d)
+trap 'rm -rf "$FLAKE"' EXIT
+cp "$ROOT/flake.nix" "$ROOT/flake.lock" "$FLAKE/"
 for p in zam-plugins dexed dragonfly-reverb wolf-shaper; do
-  nix build --inputs-from "path:$ROOT" "nixpkgs#$p" --out-link "$ROOT/fixtures/plugins/$p"
+  nix build --inputs-from "path:$FLAKE" "nixpkgs#$p" --out-link "$ROOT/fixtures/plugins/$p"
   echo "fixtures/plugins/$p -> $(readlink "$ROOT/fixtures/plugins/$p")"
 done

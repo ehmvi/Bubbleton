@@ -8,12 +8,7 @@ case "${1:-}" in
 esac
 if ! command -v cargo >/dev/null && command -v nix >/dev/null; then
   # Only the toolchain comes from HEAD. Build the working tree, including local edits.
-  # Keep ignored build outputs and user data out of the Nix store.
-  shell=$(mktemp -d)
-  trap 'rm -rf "$shell"' EXIT
-  git archive HEAD | tar -xf - -C "$shell"
-  nix develop "path:$shell" -c "$PWD/tools/dev.sh" "$1"
-  exit
+  exec tools/nix-shell.sh "$PWD/tools/dev.sh" "$1"
 fi
 export PIPEWIRE_REMOTE=bubbleton-dev-none JACK_NO_START_SERVER=1
 if [[ $1 == check ]]; then
