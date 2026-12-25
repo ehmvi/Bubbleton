@@ -16,4 +16,3 @@ plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 ditto -c -k --keepParent "$app" "dist/$archive"
-(cd dist && shasum -a 256 "$archive" > "$archive.sha256")
