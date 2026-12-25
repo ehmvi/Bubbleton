@@ -234,9 +234,8 @@ Use Git with SHA-256 repository support. Choose one build environment.
 With rustup, run `rustup toolchain install` in the checkout to install the pinned toolchain.
 Run `tools/dev.sh check` for the same checks as CI.
 
-For a manual Nix shell, use `nix develop path:.` to bypass Git object format detection.
-Nix copies the entire directory into the store, so keep build output outside the checkout
-with `export CARGO_TARGET_DIR=~/.cache/bubbleton-target`.
+To run anything else in the Nix shell, use `tools/nix-shell.sh <command>`. Avoid
+`nix develop path:.`: Nix copies the entire directory into the store, `target/` included.
 
 `cargo test` needs no display and no audio server. The scan tests build native CLAP
 fixtures with the platform C compiler and run the actual probe child. macOS also tests

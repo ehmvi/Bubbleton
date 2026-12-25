@@ -31,7 +31,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${BIN:-${CARGO_TARGET_DIR:-$ROOT/target}/debug/bubbleton}
 mkdir -p "$R/home" "$R/rt"; chmod 700 "$R/rt"
 # The run-time libraries the program loads by name (libjack, GL, X11): the dev shell's list.
-LLP=${LIBS:-$(cd "$ROOT" && nix develop path:. -c printenv LD_LIBRARY_PATH 2>/dev/null)}
+LLP=${LIBS:-$("$ROOT/tools/nix-shell.sh" printenv LD_LIBRARY_PATH 2>/dev/null)}
 Xvfb "$D" -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 &
 XP=$!
 sleep 1

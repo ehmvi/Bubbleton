@@ -34,8 +34,16 @@ set -u
 CMD=${1:-}; DIR=${2:-}
 [ -n "$CMD" ] && [ -n "$DIR" ] || { sed -n '2,33p' "$0"; exit 2; }
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# Prints the store path of a package from the nixpkgs revision the flake pins. Nix copies a path:
+# flake into its store whole, so give it the lock file alone and not the checkout with target/.
+pinned() {
+  local flake; flake=$(mktemp -d)
+  cp "$ROOT/flake.nix" "$ROOT/flake.lock" "$flake/"
+  nix build --no-link --print-out-paths --inputs-from "path:$flake" "nixpkgs#$1^out" | head -1
+  rm -rf "$flake"
+}
 PW=${PW:-}
-[ -x "$PW/bin/pipewire" ] || PW=$(nix build --no-link --print-out-paths --inputs-from "path:$ROOT" "nixpkgs#pipewire^out" | head -1)
+[ -x "$PW/bin/pipewire" ] || PW=$(pinned pipewire)
 DIR=$(realpath -m "$DIR")
 RT=$DIR/rt
 # A Unix socket path must fit in 108 bytes; long scratchpad paths do not, so the socket folder
@@ -57,7 +65,7 @@ envs() {
 }
 
 wp_path() {
-  [ -x "${WP:-}/bin/wireplumber" ] || WP=$(nix build --no-link --print-out-paths --inputs-from "path:$ROOT" "nixpkgs#wireplumber^out" | head -1)
+  [ -x "${WP:-}/bin/wireplumber" ] || WP=$(pinned wireplumber)
   echo "$WP"
 }
 
