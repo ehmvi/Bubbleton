@@ -1,7 +1,7 @@
 //! CoreAudio and CoreMIDI. Each selected device gets an AudioUnit. The main
 //! output drives the engine and all other units transfer audio via `bridge`.
 use super::bridge::{Endpoint, Mixer, Route, pipe};
-use super::{CLIENT_NAME, Dev, Info, MAX_CH, MAX_EVENTS, channel_msg, denormals_off, make_info};
+use super::{CLIENT_NAME, Dev, Held, Info, MAX_CH, MAX_EVENTS, channel_msg, denormals_off, make_info, plugged};
 use crate::engine::{EngineHandle, Ports};
 use crate::midi::Shared;
 use crate::model::AudioCfg;
@@ -144,6 +144,13 @@ struct SideStream {
     _stream: Stream,
 }
 
+/// An open CoreMIDI source and what it holds down.
+struct MidiPort {
+    name: String,
+    held: Arc<Mutex<Held>>,
+    connection: MidiInputConnection<()>,
+}
+
 /// Streams live on the control side. Only FIFO endpoints and flat channel
 /// ranges are shared with the main audio callback.
 pub struct Backend {
@@ -158,8 +165,9 @@ pub struct Backend {
     restart: Arc<AtomicBool>,
     last_poll: Cell<Instant>,
     extra_poll: Cell<Instant>,
+    midi_poll: Cell<Instant>,
     midi_tx: crossbeam_channel::Sender<[u8; 3]>,
-    midi_ports: Vec<MidiInputConnection<()>>,
+    midi_ports: Vec<MidiPort>,
     wanted_midi: Vec<String>,
     available_midi: Vec<String>,
 }
@@ -232,6 +240,7 @@ impl Backend {
             restart,
             last_poll: Cell::new(Instant::now()),
             extra_poll: Cell::new(Instant::now()),
+            midi_poll: Cell::new(Instant::now()),
             midi_tx,
             midi_ports: Vec::new(),
             wanted_midi: Vec::new(),
@@ -249,6 +258,11 @@ impl Backend {
     /// The active output's rate and actual hardware buffer size.
     pub fn info(&self) -> &Info {
         &self.info
+    }
+
+    /// The largest block devices and the engine are prepared for.
+    pub fn max_block(&self) -> usize {
+        self.info.block
     }
 
     fn connect(&mut self, hw: Hardware, off: usize) -> Result<(), cpal::Error> {
@@ -358,22 +372,18 @@ impl Backend {
             return false;
         }
         self.last_poll.set(Instant::now());
-        if self.info.in_ch == 0 && named(&self.main_in, true).is_some()
+        self.info.in_ch == 0 && named(&self.main_in, true).is_some()
             || self.requested_out != self.info.out_name && named(&self.requested_out, false).is_some()
-        {
-            return true;
+    }
+
+    /// A ticked controller was plugged in or unplugged since `set_midi_inputs`, which the caller
+    /// should then call again. Audio keeps running.
+    pub fn midi_changed(&self) -> bool {
+        if self.wanted_midi.is_empty() || self.midi_poll.get().elapsed() < Duration::from_secs(1) {
+            return false;
         }
-        if !self.wanted_midi.is_empty() {
-            let now = midi_inputs();
-            if self
-                .wanted_midi
-                .iter()
-                .any(|n| now.contains(n) != self.available_midi.contains(n))
-            {
-                return true;
-            }
-        }
-        false
+        self.midi_poll.set(Instant::now());
+        plugged(&self.wanted_midi, &self.available_midi, &midi_inputs())
     }
 
     /// A named strip device that was missing is now available.
@@ -387,12 +397,27 @@ impl Backend {
 
     /// Open one CoreMIDI connection per selected source. MIDI callbacks only
     /// enqueue short channel messages. Mapping happens on the audio thread.
+    /// Sources that were open and are still there stay open.
     pub fn set_midi_inputs(&mut self, names: &[String]) -> Vec<String> {
-        self.midi_ports.clear();
+        let now = if names.is_empty() { Vec::new() } else { midi_inputs() };
+        let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.midi_ports)
+            .into_iter()
+            .partition(|p| names.contains(&p.name) && now.contains(&p.name) && self.available_midi.contains(&p.name));
+        self.midi_ports = keep;
+        for port in gone {
+            // Closed first, so nothing is pressed after the release.
+            drop(port.connection);
+            for msg in port.held.lock().releases() {
+                let _ = self.midi_tx.try_send(msg);
+            }
+        }
         self.wanted_midi = names.to_vec();
-        self.available_midi = if names.is_empty() { Vec::new() } else { midi_inputs() };
+        self.available_midi = now;
         let mut errors = Vec::new();
         for name in names {
+            if self.midi_ports.iter().any(|p| p.name == *name) {
+                continue;
+            }
             let Ok(mut client) = MidiInput::new(CLIENT_NAME) else {
                 errors.push(format!("{name} (unavailable)"));
                 continue;
@@ -407,17 +432,24 @@ impl Backend {
             };
             client.ignore(Ignore::All);
             let tx = self.midi_tx.clone();
+            let held = Arc::new(Mutex::new(Held::default()));
+            let keys = held.clone();
             match client.connect(
                 &port,
                 CLIENT_NAME,
                 move |_, bytes, _| {
                     if let Some(msg) = channel_msg(bytes) {
+                        keys.lock().follow(msg);
                         let _ = tx.try_send(msg);
                     }
                 },
                 (),
             ) {
-                Ok(connection) => self.midi_ports.push(connection),
+                Ok(connection) => self.midi_ports.push(MidiPort {
+                    name: name.clone(),
+                    held,
+                    connection,
+                }),
                 Err(_) => errors.push(format!("{name} (in use?)")),
             }
         }

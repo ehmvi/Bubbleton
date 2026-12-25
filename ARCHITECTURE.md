@@ -70,6 +70,8 @@ Shared state between threads:
   callbacks. The reader interpolates samples when rates differ and corrects for
   clock drift. The engine receives planar channels. Core MIDI callbacks enqueue
   short messages for the output callback to deliver to tracks and mappings.
+  Plugging in or unplugging a ticked controller reopens only that input. The notes and
+  pedals it held are released, and audio and the other controllers go on.
 - VST2, VST3 and CLAP bundles are resolved through Core Foundation. VST3 receives a
   CFBundle at entry. CLAP receives the bundle path and embeds its Cocoa editor
   in an NSView. AppKit owns plugin windows.
@@ -165,7 +167,13 @@ Shared state between threads:
       read as 0; non-finite samples never reach an output; a gain chunk counts only with a gain
       from 1 to 2^24 in exactly four bytes;
     - IR Capture gives up when its source disappears or the engine rate or block size changes;
-    - audio restarts by itself when the server comes back or gets its first output device;
+    - audio restarts by itself when the server's sample rate changes, when the server comes back
+      or gets its first output device;
+    - on Linux another program may change the buffer size while audio runs, without a restart.
+      Devices and the engine stay prepared for the size audio started with (`Backend::max_block`).
+      The engine cuts longer callbacks into pieces of it, and `Info::block` follows the size that
+      runs. The session keeps the chosen size, and our own request takes effect again when the
+      other program lets go;
       a missing named output falls back to the first playback device; rate and block size
       are requested through the JACK client, never through the environment;
     - without a tray host, hiding minimises; plugin editor windows are unmapped while the
@@ -182,8 +190,9 @@ Shared state between threads:
     - A block crosses in shared memory and comes back within the same callback, with one futex
       each way. The child's audio thread takes the priority of the mixer's, from RealtimeKit
       where the user has no realtime limit.
-    - The wait ends at 95 % of the period, less the time the devices after it need, but not
-      before the plugin has had twice its usual time (at most half a period). Past that,
+    - The wait ends at 95 % of the period, less the time the devices after it and the later
+      pieces of the callback need, but not before the plugin has had twice its usual time (at
+      most half the time its piece lasts). Past that,
       or once the process is dead, an effect passes its input on, delayed by its latency, and an
       instrument is silent. Every change is faded over 5 ms.
     - A plugin that ended, or held a block for 2 s, is started again once with its last known

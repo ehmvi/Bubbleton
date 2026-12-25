@@ -1172,7 +1172,158 @@ fn j_cpu_and_no_alloc() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// i. restart: forced quantum and rate, daemon killed and started again (runs last: z_)
+// i. another program forces a buffer size: audio plays on
+
+/// Counts as "the audio thread", and notes the prepares and the largest block.
+#[derive(Default)]
+struct Watch {
+    prepared: AtomicUsize,
+    largest: AtomicUsize,
+}
+impl Processor for Watch {
+    fn prepare(&self, _: f64, _: usize) {
+        self.prepared.fetch_add(1, Ordering::Relaxed);
+    }
+    fn process(&self, l: &mut [f32], _: &mut [f32]) {
+        RT.with(|c| c.set(true));
+        self.largest.fetch_max(l.len(), Ordering::Relaxed);
+    }
+    fn state(&self) -> Vec<u8> {
+        Vec::new()
+    }
+    fn set_state(&self, _: &[u8]) {}
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// A client that records Bubbleton's first output while its flag is set. Unlike the Probe it feeds
+/// nothing back, so the graph gives it every sample in the cycle it is made, at any buffer size.
+#[allow(clippy::type_complexity)]
+fn tape() -> (Box<dyn Any>, Arc<Mutex<Vec<f32>>>, Arc<AtomicBool>) {
+    let (c, _) = Client::new("Tape", ClientOptions::NO_START_SERVER).expect("private server reachable");
+    let port = c.register_port("in", AudioIn::default()).unwrap();
+    let sound = Arc::new(Mutex::new(Vec::with_capacity(REC_CAP)));
+    let on = Arc::new(AtomicBool::new(false));
+    let (s, o) = (sound.clone(), on.clone());
+    let ac = c
+        .activate_async(
+            (),
+            jack::contrib::ClosureProcessHandler::new(move |_: &Client, ps: &ProcessScope| {
+                if o.load(Ordering::Relaxed) {
+                    let mut s = s.lock();
+                    let room = REC_CAP - s.len();
+                    let x = port.as_slice(ps);
+                    s.extend_from_slice(&x[..x.len().min(room)]);
+                }
+                Control::Continue
+            }),
+        )
+        .unwrap();
+    ac.as_client()
+        .connect_ports_by_name("Bubbleton:out_1", "Tape:in")
+        .unwrap();
+    (Box::new(ac), sound, on)
+}
+
+/// The serial of Bubbleton's node. The server never gives one twice.
+fn node_serial() -> String {
+    let nodes = pw_tool(&["pw-cli", "ls", "Node"]);
+    let ours = nodes
+        .split("\tid ")
+        .find(|n| n.contains("node.name = \"Bubbleton\""))
+        .expect("Bubbleton has a node");
+    let serial = ours.lines().find(|l| l.contains("object.serial")).expect("a serial");
+    serial.trim().to_string()
+}
+
+#[test]
+#[ignore]
+fn i_buffer_size_changes_play_on() {
+    guard();
+    let _p = Probe::new();
+    let mut cfg = probe_cfg();
+    cfg.block = 128;
+    // Not the Probe: a loop through it would change its length with the buffer.
+    cfg.wasapi_out = "Test Sink".into();
+    let mut app = start_app(vec![track("T1", 0), master()], cfg, vec![]);
+    let watch = Arc::new(Device {
+        path: "watch".into(),
+        cid: String::new(),
+        name: "Watch".into(),
+        kind: DevKind::Utility,
+        enabled: AtomicBool::new(true),
+        busy_ns: Default::default(),
+        invalid: Default::default(),
+        imp: Box::new(Watch::default()),
+    });
+    app.chans[1]
+        .s
+        .plugins
+        .push(PluginDesc::builtin(BUILTIN_UTILITY, "Utility"));
+    app.chans[1].live.push(Live::Dev(watch.clone()));
+    app.need_rebuild = true;
+    let tape = tape();
+    run(&mut || app.tick(), 500);
+
+    // Another program forces a size and lets go: the same client plays on without a gap.
+    let watch = watch.imp.as_any().downcast_ref::<Watch>().unwrap();
+    let node = node_serial();
+    let engine_block = app.audio.as_ref().unwrap().max_block();
+    assert_eq!(engine_block, 128);
+    let rt = || (RT_ALLOCS.load(Ordering::Relaxed), RT_FREES.load(Ordering::Relaxed));
+    let before = rt();
+    // Each sample of a steady sine follows from the two before it: a gap, a repeat or a click
+    // anywhere breaks that.
+    let k = 2.0 * (std::f64::consts::TAU * FREQ / 48000.0).cos();
+    let follows = |w: &[f32]| (w[2] as f64 - k * w[1] as f64 + w[0] as f64).abs() < 1e-5;
+    app.status.clear();
+    let mut was = 128;
+    for forced in [512, 0, 32, 0, 2048, 0] {
+        let want = if forced == 0 { 128 } else { forced as usize };
+        tape.1.lock().clear();
+        tape.2.store(true, Ordering::Relaxed);
+        set_quantum(forced);
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(500) {
+            assert!(!app.audio.as_ref().unwrap().restart_wanted(), "restart at {want}");
+            app.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        tape.2.store(false, Ordering::Relaxed);
+        let info = app.audio.as_ref().unwrap().info();
+        assert_eq!(info.block, want);
+        assert!((info.latency_ms - 2000.0 * want as f64 / info.sr).abs() < 1e-9);
+        assert_eq!(app.status.contains(&format!("to {want} samples")), want != 128);
+        assert_eq!(app.status.is_empty(), want == 128, "{:?}", app.status);
+        assert_eq!(app.sess.audio.block, 128, "the chosen size stays");
+
+        // libjack itself may skip a client's cycle, or hand it an empty input, while it tells it
+        // the new size. Nothing beyond that one cycle may be missing.
+        let sound = tape.1.lock().clone();
+        assert!(sound.len() > 48000 / 5, "{} samples at {want}", sound.len());
+        let broken: Vec<usize> = (2..sound.len()).filter(|&i| !follows(&sound[i - 2..=i])).collect();
+        let gap = broken.last().map_or(0, |l| l - broken[0] - 1);
+        eprintln!("i {was} -> {want}: {gap} samples missing of {}", sound.len());
+        assert!(gap <= was.max(want), "{was} -> {want}: {gap} samples missing");
+        let loud = sound.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / (sound.len() - gap) as f64;
+        near_db(loud.sqrt(), sine_rms(0.25), 0.1, "i level");
+        was = want;
+    }
+    assert_eq!(rt(), before, "audio thread allocated or freed");
+    assert_eq!(watch.prepared.load(Ordering::Relaxed), 0, "devices were prepared again");
+    assert_eq!(
+        watch.largest.load(Ordering::Relaxed),
+        engine_block,
+        "longest block of a device"
+    );
+    assert_eq!(node_serial(), node, "a new client");
+    drop(tape);
+    stop_app(app);
+}
+
+// ---------------------------------------------------------------------------------------------
+// z. restart: forced rate, daemon killed and started again (runs last)
 
 #[test]
 #[ignore]
@@ -1182,36 +1333,6 @@ fn z_restart() {
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tools/private-pipewire.sh");
     let p = Probe::new();
     let mut app = start_app(vec![track("T1", 0), master()], probe_cfg(), vec![]);
-    let block0 = app.audio.as_ref().unwrap().info().block;
-
-    let out = pw_tool(&["pw-metadata", "-n", "settings", "0", "clock.force-quantum", "512"]);
-    eprintln!("i1 force-quantum 512: {}", out.lines().last().unwrap_or(""));
-    let mut wanted = false;
-    let t0 = Instant::now();
-    while t0.elapsed() < Duration::from_secs(3) && !wanted {
-        wanted = app.audio.as_ref().is_some_and(|a| a.restart_wanted());
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    eprintln!(
-        "i1 restart_wanted after quantum change: {wanted} ({:.0} ms)",
-        t0.elapsed().as_secs_f64() * 1000.0
-    );
-    let lv = measure(&p, &mut || app.tick(), 600, 400);
-    let info = app.audio.as_ref().map(|a| a.info().clone());
-    eprintln!(
-        "i1 after tick: info {info:?}, status {:?}, level {:.2} dB",
-        app.status,
-        db(lv.rms[0])
-    );
-    assert!(wanted, "quantum change did not ask for a restart");
-    assert_eq!(
-        info.as_ref().map(|i| i.block),
-        Some(512),
-        "block after restart (was {block0})"
-    );
-    near_db(lv.rms[0], sine_rms(0.25), 0.05, "i1 level after quantum restart");
-    pw_tool(&["pw-metadata", "-n", "settings", "0", "clock.force-quantum", "0"]);
-    run(&mut || app.tick(), 1000);
 
     let out = pw_tool(&["pw-metadata", "-n", "settings", "0", "clock.force-rate", "44100"]);
     eprintln!("i2 force-rate 44100: {}", out.lines().last().unwrap_or(""));
@@ -2704,7 +2825,7 @@ fn s_shutdown_stress() {
                 app.touch_structure();
                 app.tick();
             }
-            // The server's quantum changes while running (a restart is wanted), stop at a
+            // The server's quantum changes while running (audio plays on), stop at a
             // random moment around it.
             5 => {
                 running(&mut app);

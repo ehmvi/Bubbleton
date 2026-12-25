@@ -22,6 +22,7 @@ pub struct Info {
     /// Buffer sizes offered in Preferences.
     pub blocks: Vec<usize>,
     pub sr: f64,
+    /// Frames per callback now. On Linux another program can change it while audio runs.
     pub block: usize,
     /// Channels of the main input device (0 without one).
     pub in_ch: usize,
@@ -93,6 +94,48 @@ fn channel_msg(bytes: &[u8]) -> Option<[u8; 3]> {
     Some(msg)
 }
 
+/// True when one of the `wanted` MIDI inputs was plugged in or unplugged between two lists.
+#[cfg(any(target_os = "macos", test))]
+fn plugged(wanted: &[String], before: &[String], now: &[String]) -> bool {
+    wanted.iter().any(|n| now.contains(n) != before.contains(n))
+}
+
+/// The notes and sustain pedals one MIDI input holds down, to let go of them when it is unplugged.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct Held {
+    notes: [u128; 16],
+    pedals: u16,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Held {
+    fn follow(&mut self, [status, d1, d2]: [u8; 3]) {
+        let ch = usize::from(status & 0x0F);
+        let note = 1u128 << (d1 & 0x7F);
+        match status & 0xF0 {
+            0x90 if d2 > 0 => self.notes[ch] |= note,
+            0x80 | 0x90 => self.notes[ch] &= !note,
+            0xB0 if d1 == 64 && d2 >= 64 => self.pedals |= 1 << ch,
+            0xB0 if d1 == 64 => self.pedals &= !(1 << ch),
+            _ => {}
+        }
+    }
+
+    /// The messages the player would have sent: pedals up, then note-offs.
+    fn releases(&self) -> impl Iterator<Item = [u8; 3]> + '_ {
+        let pedals = (0..16u8)
+            .filter(|c| self.pedals & 1 << c != 0)
+            .map(|c| [0xB0 | c, 64, 0]);
+        let notes = (0..16u8).flat_map(move |c| {
+            (0..128u8)
+                .filter(move |n| self.notes[usize::from(c)] & 1 << n != 0)
+                .map(move |n| [0x80 | c, n, 0])
+        });
+        pedals.chain(notes)
+    }
+}
+
 /// Flush-to-zero and denormals-are-zero for the calling thread, so decaying signals (a muted
 /// Utility, reverb tails) never turn into slow subnormal floats.
 #[inline(always)]
@@ -140,6 +183,38 @@ mod tests {
         assert_eq!(i.rates, vec![44100, 48000, 88200, 96000, 192000]);
         assert_eq!(i.blocks[0], 16);
         assert_eq!(make_info(0, 0, 0, 0, "").latency_ms, 0.0);
+    }
+
+    #[test]
+    fn only_ticked_midi_inputs_count_as_plugged() {
+        let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let wanted = l(&["Keys", "Pads"]);
+        assert!(!plugged(&wanted, &l(&["Keys"]), &l(&["Keys"])));
+        assert!(!plugged(&wanted, &l(&["Keys"]), &l(&["Other", "Keys"])));
+        assert!(plugged(&wanted, &l(&["Keys"]), &l(&["Keys", "Pads"])));
+        assert!(plugged(&wanted, &l(&["Keys", "Pads"]), &l(&["Pads"])));
+        assert!(!plugged(&[], &l(&["Keys"]), &[]));
+    }
+
+    #[test]
+    fn an_unplugged_input_lets_go_of_what_it_holds() {
+        let mut h = Held::default();
+        for m in [
+            [0x90, 60, 100],
+            [0x90, 64, 100],
+            [0x93, 127, 1],
+            [0xB3, 64, 127],
+            [0xB0, 64, 127],
+            [0x80, 60, 0],
+            [0xB0, 64, 0],
+            [0xB0, 1, 99],
+            [0x95, 0, 9],
+            [0x95, 0, 0],
+        ] {
+            h.follow(m);
+        }
+        let got: Vec<_> = h.releases().collect();
+        assert_eq!(got, [[0xB3, 64, 0], [0x80, 64, 0], [0x83, 127, 0]]);
     }
 
     #[test]

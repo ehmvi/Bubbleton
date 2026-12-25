@@ -169,6 +169,35 @@ fn an_effect_that_fails_in_audio_passes_its_input_on_and_comes_back() {
     }
 }
 
+/// The engine cuts a callback longer than its block into pieces. A plugin that freezes in the
+/// first one must leave time for all the others, not only for the rest of its own piece.
+#[test]
+fn a_frozen_plugin_leaves_time_for_the_rest_of_a_cut_callback() {
+    let Some(rig) = Rig::new("Hostile.clap") else { return };
+    let dev = rig.load("40");
+    play_until(&dev, 0.25);
+    // Eight pieces in a period of 170 ms, each with 8 ms of other work after the plugin.
+    let frames = BLOCK * 32;
+    let callback = || {
+        let t0 = Instant::now();
+        isolated::callback_begin(0, frames, RATE);
+        for _ in 0..8 {
+            let (mut l, mut r) = ([1.0; BLOCK], [1.0; BLOCK]);
+            dev.imp.process(&mut l, &mut r);
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        isolated::callback_end();
+        t0.elapsed()
+    };
+    callback();
+    callback();
+    rig.fail(PROCESS, LOOP);
+    let took = callback();
+    let period = Duration::from_secs_f64(frames as f64 / RATE);
+    // It was waited for, and everything still fitted.
+    assert!(took > period / 2 && took < period, "{took:?} of {period:?}");
+}
+
 #[test]
 fn a_second_failure_leaves_it_bypassed_until_reload() {
     let Some(rig) = Rig::new("Hostile.clap") else { return };

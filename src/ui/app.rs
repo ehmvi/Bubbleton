@@ -134,6 +134,14 @@ pub struct State {
     pub(super) retired: Vec<u32>,
 }
 
+/// What to say when `now` samples run instead of the `chosen` ones.
+#[cfg(target_os = "linux")]
+fn buffer_note(chosen: usize, now: usize) -> Option<String> {
+    (chosen != 0 && now != chosen).then(|| {
+        format!("Another program set the buffer to {now} samples. Your {chosen} samples return when it lets go.")
+    })
+}
+
 /// Copies the state of the built-in devices of a chain (racks included) into their
 /// descriptions; plugins are left alone.
 pub(super) fn sync_builtin_states(descs: &mut [PluginDesc], live: &[Live]) {
@@ -540,6 +548,14 @@ impl App {
             }
         }
         #[cfg(target_os = "linux")]
+        if self.audio.as_mut().is_some_and(|a| a.follow_block()) {
+            self.tell_buffer(true);
+        }
+        #[cfg(target_os = "macos")]
+        if self.audio.as_ref().is_some_and(|a| a.midi_changed()) {
+            self.reopen_midi();
+        }
+        #[cfg(target_os = "linux")]
         self.program_tick();
         // A device that appeared later: give the strips that name it their ports.
         if self.audio.as_ref().is_some_and(|a| a.devices_changed()) {
@@ -813,13 +829,15 @@ impl App {
                 if self.status.starts_with("Audio device error: ") {
                     self.status.clear();
                 }
-                let (sr, block) = (b.info().sr, b.info().block);
+                let (sr, block) = (b.info().sr, b.max_block());
                 #[cfg(target_os = "linux")]
                 self.core.programs.restart(b.client_name());
                 self.audio = Some(b);
                 for c in &self.chans {
                     device::for_each(&c.live, &mut |d| d.imp.prepare(sr, block));
                 }
+                #[cfg(target_os = "linux")]
+                self.tell_buffer(false);
                 self.reopen_midi();
                 self.rebuild_engine();
             }
@@ -829,6 +847,25 @@ impl App {
                 self.core.no_server = (e == crate::audio::NO_SERVER || e == "No output device").then(Instant::now);
                 self.status = format!("Audio device error: {e}");
                 self.rebuild_engine();
+            }
+        }
+    }
+
+    /// Tells in the status that another program `changed` the buffer size, and takes that back
+    /// once the chosen size runs. A session without a choice (0) follows the server silently.
+    #[cfg(target_os = "linux")]
+    fn tell_buffer(&mut self, changed: bool) {
+        let Some(now) = self.audio.as_ref().map(|b| b.info().block) else {
+            return;
+        };
+        let shown = self.core.buffer.take().is_some_and(|s| s == self.status);
+        if shown {
+            self.status.clear();
+        }
+        if shown || changed {
+            self.core.buffer = buffer_note(self.sess.audio.block, now);
+            if let Some(s) = &self.core.buffer {
+                self.status = s.clone();
             }
         }
     }
@@ -844,6 +881,8 @@ impl App {
         let errs = b.set_midi_inputs(&self.sess.midi_in);
         if !errs.is_empty() {
             self.status = format!("MIDI input unavailable: {}", errs.join(", "));
+        } else if self.status.starts_with("MIDI input unavailable: ") {
+            self.status.clear();
         }
     }
 
@@ -1098,10 +1137,10 @@ impl App {
 
     // ---- private -------------------------------------------------------------------------
 
-    /// Rate and block size of the running audio, else of the settings (0 = 48000 / 128).
+    /// Rate and largest block devices are prepared for: of the running audio, else of the settings (0 = 48000 / 128).
     pub(super) fn rate_block(&self) -> (f64, usize) {
         match &self.audio {
-            Some(b) => (b.info().sr, b.info().block),
+            Some(b) => (b.info().sr, b.max_block()),
             None => {
                 let sr = if self.sess.audio.sr == 0 {
                     48000.0
@@ -1717,6 +1756,17 @@ mod tests {
         app.dirty = false;
         app.reopen_midi();
         assert!(!app.dirty);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn another_buffer_size_is_told_unless_none_was_chosen() {
+        assert_eq!(
+            buffer_note(128, 512).unwrap(),
+            "Another program set the buffer to 512 samples. Your 128 samples return when it lets go."
+        );
+        assert_eq!(buffer_note(128, 128), None);
+        assert_eq!(buffer_note(0, 512), None);
     }
 
     fn default_app() -> App {

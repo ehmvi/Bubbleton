@@ -34,6 +34,8 @@ pub struct Clock {
     /// When plugins must have answered. 0 outside a callback.
     end: u64,
     period: u64,
+    /// Frames in the period.
+    frames: usize,
     /// Time spent so far, over all callbacks, on plugins that did not answer in time.
     lost: u64,
     /// When the callback before this one finished, and `lost` at that time.
@@ -46,7 +48,9 @@ pub struct Clock {
 
 thread_local! {
     static CLOCK: Cell<Clock> = const {
-        Cell::new(Clock { end: 0, period: 0, lost: 0, last_end: 0, last_lost: 0, priority: 0, look_up: 0 })
+        Cell::new(Clock {
+            end: 0, period: 0, frames: 0, lost: 0, last_end: 0, last_lost: 0, priority: 0, look_up: 0
+        })
     };
 }
 
@@ -58,6 +62,7 @@ pub fn callback_begin(late: u32, frames: usize, rate: f64) {
     let mut c = CLOCK.get();
     let ns = |frames: f64| (frames / rate * 1e9) as u64;
     c.period = ns(frames as f64);
+    c.frames = frames;
     c.end = (now_ns() + ns(frames as f64 * BUDGET)).saturating_sub(ns(late as f64));
     // The audio server may grant the priority after the first callbacks.
     if c.look_up == 0 {
@@ -102,7 +107,8 @@ pub struct Audio {
     /// The longest time the plugin took lately.
     usual: u64,
     /// When this device was done in the last callback, with `Clock::lost` at that time, and what
-    /// the callback needed after it.
+    /// the callback needed after it. A callback longer than the engine's block comes in pieces:
+    /// this is then about the first piece, and `after` covers the others.
     done_at: u64,
     lost_at: u64,
     after: u64,
@@ -206,7 +212,7 @@ impl Audio {
             off += m;
         }
         let c = CLOCK.get();
-        if c.end != 0 {
+        if c.end != 0 && self.done_at <= c.last_end {
             // What came after this device last time, rising at once and falling slowly.
             // Waiting for a frozen plugin further on is no reason to hurry this one.
             let lost = c.last_lost.saturating_sub(self.lost_at);
@@ -311,10 +317,17 @@ impl Audio {
         let end = if clock.end == 0 {
             now + NO_CLOCK
         } else {
-            let after = self.after + self.after / 4;
+            // In a later piece, part of what follows the first one is already behind us.
+            let past = if self.done_at > clock.last_end {
+                now - self.done_at
+            } else {
+                0
+            };
+            let after = (self.after + self.after / 4).saturating_sub(past);
             // No more than half a period: a plugin too heavy for the period then misses blocks
-            // alone, instead of making the whole mix late.
-            let least = (self.usual * PATIENCE).clamp(clock.period / 10, clock.period / 2);
+            // alone, instead of making the whole mix late. A piece has its share of the period.
+            let period = clock.period * n as u64 / clock.frames.max(n) as u64;
+            let least = (self.usual * PATIENCE).clamp(period / 10, period / 2);
             clock.end.saturating_sub(after).max(now + least)
         };
         let id = sent.wrapping_add(1);

@@ -381,8 +381,7 @@ fn permute(app: &mut App, order: &[usize]) -> bool {
 /// configured values.
 fn rate(app: &App) -> (f64, usize) {
     if let Some(b) = &app.audio {
-        let i = b.info();
-        return (i.sr, i.block);
+        return (b.info().sr, b.max_block());
     }
     let a = &app.sess.audio;
     // A choice: 0 ("server rate") with no server running falls back to 48 kHz / 128.

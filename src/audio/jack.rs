@@ -220,12 +220,12 @@ struct Status {
     /// Generation of the port set the callback uses.
     active_gen: AtomicU64,
     restart: AtomicBool,
-    /// Frames of the last cycle and number of cycles seen (for settling at start).
+    /// Frames of the last cycle, and number of cycles seen (for settling at start).
     frames: AtomicU32,
     cycles: AtomicU32,
-    /// Rate and size reported in `Info`; 0 until known. A notification that differs asks a restart.
+    /// Rate reported in `Info`; 0 until known. A notification that differs asks a restart. The
+    /// size may change at any time: the engine takes any, see [`Backend::follow_block`].
     sr: AtomicU32,
-    block: AtomicU32,
     /// Another client registered ports or itself (after settling); taken by `devices_changed`.
     changed: AtomicBool,
     /// Set when the [`Backend`] goes. Another thread may hold the client a moment longer: its
@@ -242,7 +242,6 @@ impl Status {
             frames: AtomicU32::new(0),
             cycles: AtomicU32::new(0),
             sr: AtomicU32::new(0),
-            block: AtomicU32::new(0),
             changed: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
         }
@@ -356,15 +355,6 @@ impl ProcessHandler for Proc {
 
         self.ins = recycle_in(ins);
         self.outs = recycle_out(outs);
-        Control::Continue
-    }
-
-    fn buffer_size(&mut self, _: &Client, size: Frames) -> Control {
-        fence(Ordering::SeqCst);
-        let known = self.st.block.load(Ordering::Relaxed);
-        if known != 0 && known != size {
-            self.st.restart.store(true, Ordering::Relaxed);
-        }
         Control::Continue
     }
 }
@@ -582,6 +572,7 @@ pub struct Backend {
     // Declared first so it drops first: the callback stops before the ports below go.
     live: Arc<Live>,
     info: Info,
+    max_block: usize,
     st: Arc<Status>,
     main_in: Group,
     main_out: Group,
@@ -748,18 +739,16 @@ impl Backend {
             }
         }
         let sr = c.sample_rate();
-        let quantum = c.buffer_size();
         let seen = st.frames.load(Ordering::Relaxed);
-        let block = if seen != 0 { seen } else { quantum };
+        let block = if seen != 0 { seen } else { c.buffer_size() } as usize;
         st.sr.store(sr, Ordering::Relaxed);
-        st.block.store(block, Ordering::Relaxed);
-        // A change notified before these stores found 0 and was ignored: look once more. With
-        // the fences in the handlers, either they see the stores or this sees the change.
+        // A change notified before this store found 0 and was ignored: look once more. With the
+        // fence in the handler, either it sees the store or this sees the change.
         fence(Ordering::SeqCst);
-        if c.sample_rate() != sr || c.buffer_size() != quantum {
+        if c.sample_rate() != sr {
             st.restart.store(true, Ordering::Relaxed);
         }
-        let info = make_info(sr, block as usize, main_in.ports.len(), main_out.ports.len(), &out_dev);
+        let info = make_info(sr, block, main_in.ports.len(), main_out.ports.len(), &out_dev);
 
         let links = Arc::new(Mutex::new(Vec::new()));
         *LIVE.lock() = Some(Arc::downgrade(&live));
@@ -768,6 +757,7 @@ impl Backend {
         let b = Backend {
             live,
             info,
+            max_block: block,
             st,
             main_in,
             main_out,
@@ -787,6 +777,25 @@ impl Backend {
 
     pub fn info(&self) -> &Info {
         &self.info
+    }
+
+    /// The size this backend started with. Devices and the engine are prepared for it, and
+    /// longer callbacks are cut into pieces of it.
+    pub fn max_block(&self) -> usize {
+        self.max_block
+    }
+
+    /// Brings `info` up to the size the server runs at now. Another program can force one at any
+    /// time and let go of it later. Our own request stays on our node, so it holds again then.
+    /// True when the size changed since the last call.
+    pub fn follow_block(&mut self) -> bool {
+        let block = self.st.frames.load(Ordering::Relaxed) as usize;
+        if block == 0 || block == self.info.block {
+            return false;
+        }
+        let i = &self.info;
+        self.info = make_info(i.sr as u32, block, i.in_ch, i.out_ch, &i.out_name);
+        true
     }
 
     /// Match this exact client against PipeWire before using port serials.
@@ -1056,8 +1065,8 @@ impl Backend {
         range_of((&main.dev, main.ports.len()), &groups, dev)
     }
 
-    /// True once the server has gone away, or its sample rate or buffer size changed, so the
-    /// caller should drop this backend and start a new one. Polled every UI frame.
+    /// True once the server has gone away, or its sample rate changed, so the caller should
+    /// drop this backend and start a new one. Polled every UI frame.
     pub fn restart_wanted(&self) -> bool {
         self.st.restart.load(Ordering::Relaxed)
     }
