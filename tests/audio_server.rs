@@ -7,9 +7,11 @@
 //!
 //! ```sh
 //! D=<scratch>/pw; eval "$(tools/private-pipewire.sh start $D)"
+//! export CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}
 //! PW_DIR=$D HOME=<scratch>/home cargo test --test audio_server -- --ignored --test-threads=1
 //! ```
-//! (`PW_DIR` lets the restart test stop and start the private daemon.)
+//! (`PW_DIR` lets the restart test stop and start the private daemon. Without `CARGO_HOME`,
+//! Cargo follows the private HOME, then downloads and compiles every dependency again.)
 //!
 //! A JACK client "Probe" stands in for the hardware: its `sine_1/2` outputs are flagged
 //! physical (so Bubbleton sees a capture device "Probe") and carry a 997 Hz sine of known
@@ -1394,17 +1396,16 @@ fn z_restart() {
     assert!(recovered, "app did not recover after the daemon came back");
 }
 
-/// Not a check: keeps a Probe running for `PROBE_SECS` seconds (default 30), for runs of the
-/// real app under `tools/run-isolated.sh` with `AUDIO_ENV` naming the private server.
+/// Not a check: keeps a Probe running for `PROBE_SECS` seconds, for runs of the real app under
+/// `tools/run-isolated.sh` with `AUDIO_ENV` naming the private server. Skipped when it is unset.
 #[test]
 #[ignore]
 fn probe_hold() {
+    let Some(secs) = std::env::var("PROBE_SECS").ok().and_then(|s| s.parse().ok()) else {
+        return;
+    };
     guard();
     let p = Probe::new();
-    let secs = std::env::var("PROBE_SECS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(30);
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(secs) && p.sh.cycles.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(100));
