@@ -39,7 +39,7 @@ From an up-to-date, clean checkout of `main`, with Git push access and an authen
 tools/publish.sh 0.1.1
 ```
 
-The helper checks the version, release notes, remote `main`, tag availability and CI result. It pushes the exact commit ID as a new tag. The [Release workflow](https://github.com/ehmvi/Bubbleton/actions/workflows/release.yml) checks the tag against Cargo, builds both archives and launches the program from each. Once it finds a successful CI run for the same commit, it publishes the release notes with the two archives. GitHub shows the SHA-256 of each one on the release page.
+The helper checks the version, release notes, remote `main`, tag availability and CI result. It pushes the exact commit ID as a new tag. The [Release workflow](https://github.com/ehmvi/Bubbleton/actions/workflows/release.yml) checks the tag against Cargo, builds the Linux archive and launches the program from it. CI has already built and launched the Mac one from the same commit; the workflow builds it again only when that archive is missing. Once it finds a successful CI run for the same commit, it publishes the release notes with the two archives. GitHub shows the SHA-256 of each one on the release page.
 
 - The Linux tarball targets x86-64 with glibc 2.35 or newer. It is built on Ubuntu 22.04.
 - The macOS zip contains an ad-hoc signed universal app for macOS 14.2 or newer. The workflow verifies the signature and probes the extracted app. The app is unnotarized.

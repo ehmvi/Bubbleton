@@ -1,7 +1,8 @@
 name: Release
 
 # Pushing a tag vX.Y.Z builds both archives and publishes a GitHub release with them.
-# The tests run in CI: publishing requires its success on the same commit.
+# The tests run in CI: publishing requires its success on the same commit. CI also builds the
+# Mac archive of a new version, which spares the wait for a second Mac.
 # "Run workflow" (manual) only builds both archives and keeps them as workflow artifacts.
 on:
   push:
@@ -17,6 +18,21 @@ env:
   JACK_NO_START_SERVER: "1"
 
 jobs:
+  find-mac:
+    name: Look for the Mac app from CI
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "run=$(tools/find-mac-build.sh "$(git rev-parse HEAD)")" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build Linux archive
     runs-on: ubuntu-24.04
@@ -65,24 +81,22 @@ jobs:
 
   macos:
     name: Build universal macOS app
-    runs-on: macos-15
+    needs: find-mac
+    # Only a build needs a Mac. Passing on the archive from CI does not.
+    runs-on: ${{ needs.find-mac.outputs.run && 'ubuntu-24.04' || 'macos-15' }}
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@v7
-      - name: Install Rust and both Mac targets
-        run: |
-          rustup toolchain install
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      - name: Build and package
-        run: |
-          cargo build --locked --release --target aarch64-apple-darwin
-          cargo build --locked --release --target x86_64-apple-darwin
-          tools/package-macos.sh
-      - name: Check the extracted app
-        run: |
-          ditto -x -k dist/*.zip "$RUNNER_TEMP/extracted"
-          app="$RUNNER_TEMP/extracted/Bubbleton.app"
-          codesign --verify --strict "$app"
-          test "$("$app/Contents/MacOS/Bubbleton" --probe-vst3 /missing.vst3)" = '[]'
+      - name: Take the app CI built from this commit
+        if: needs.find-mac.outputs.run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "${{ needs.find-mac.outputs.run }}" --name bubbleton-universal-macos --dir dist
+      - name: Build and check the universal app
+        if: ${{ !needs.find-mac.outputs.run }}
+        run: tools/build-macos.sh
       - uses: actions/upload-artifact@v7
         with:
           name: bubbleton-universal-macos

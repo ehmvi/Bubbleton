@@ -57,6 +57,29 @@ jobs:
         run: |
           codesign --verify --strict result/Applications/Bubbleton.app
           test "$(result/bin/bubbleton --probe-vst3 /missing.vst3)" = '[]'
+      # Waiting for a second Mac is the slowest part of a release. While the version on main has
+      # no tag, build its Mac archive here; release.yml publishes it for the same commit.
+      - name: Look for a version to release
+        id: version
+        if: runner.os == 'macOS' && github.event_name == 'push'
+        run: |
+          if git ls-remote --exit-code origin "refs/tags/v$(tools/version.sh)" >/dev/null; then
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build and check the universal app
+        if: steps.version.outputs.new == 'true'
+        env:
+          # Outside target/, which rust-cache stores.
+          CARGO_TARGET_DIR: ${{ runner.temp }}/universal
+        run: tools/build-macos.sh
+      - uses: actions/upload-artifact@v7
+        if: steps.version.outputs.new == 'true'
+        with:
+          name: bubbleton-universal-macos
+          path: dist/*.zip
+          if-no-files-found: error
 
   nix:
     name: Nix package (ubuntu-24.04)
