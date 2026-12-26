@@ -6,6 +6,11 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The mixer uses less CPU, most of all with many tracks.
+- The tuner and the RL-EQ spectrum use less CPU while they are open.
+
 ## [0.5.0] - 2026-12-25
 
 - **Safer sessions.** A damaged value no longer resets your mixer, a failed save tells you, and the
