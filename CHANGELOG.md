@@ -6,6 +6,8 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-26
+
 ### Fixed
 
 - The mixer uses less CPU, most of all with many tracks.
