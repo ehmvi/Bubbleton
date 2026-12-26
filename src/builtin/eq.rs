@@ -451,9 +451,7 @@ mod tests {
             resolution: 4,
             ..Settings::default()
         };
-        let t = Instant::now();
         assert!(eq.set_settings(heavy(1000.)));
-        assert!(t.elapsed() < Duration::from_millis(20), "{:?}", t.elapsed());
         assert_eq!(eq.latency_samples(), (4096 << 4) / 2);
         assert!(eq.is_busy());
         let mut picked = false;
@@ -467,6 +465,22 @@ mod tests {
         }
         assert!(picked, "no plan reached the audio thread during the drag");
         assert!(eq.wait_for_build(Duration::from_secs(30)));
+        // The settings can be read while their build runs, so neither an edit nor the lock waits
+        // for one. A busy machine can pause this thread for a whole build, hence the retries.
+        let read_during_a_build = (0..20).any(|_| {
+            hz += 1.;
+            eq.set_settings(heavy(hz));
+            loop {
+                let c = eq.shared.control.lock();
+                let built = !eq.shared.pending.load(Ordering::Acquire);
+                if built || c.request.is_none() {
+                    return !built;
+                }
+                drop(c);
+                std::thread::yield_now();
+            }
+        });
+        assert!(read_during_a_build, "the editor waits for the builds");
         eq.set_settings(heavy(500.));
         eq.prepare(96000., 128);
         assert!(!eq.is_busy());

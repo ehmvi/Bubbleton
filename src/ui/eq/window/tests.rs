@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     device::Processor,
-    dsp::eq::{Band, Filter, MAX_BANDS, Shape},
+    dsp::eq::{Band, Filter, MAX_BANDS, Prepared, Shape},
 };
 use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput};
 
@@ -451,6 +451,8 @@ fn an_undo_that_changes_nothing_keeps_the_next_edit() {
 
 /// A drag of every band of a full EQ in Linear Phase at Maximum resolution. Building its
 /// filters takes about 40 ms; the frame must not wait for that, only show the new curve.
+/// The limit is a build timed here, not a number of milliseconds, because CI machines are slow
+/// and pause at random. A pause slows one frame; a build in the frame would slow them all.
 #[test]
 fn a_linear_phase_drag_frame_does_not_wait_for_the_filters() {
     use std::time::{Duration, Instant};
@@ -485,20 +487,24 @@ fn a_linear_phase_drag_frame_does_not_wait_for_the_filters() {
         p += vec2(4., 4.);
         rig.frame(0.016, vec![Event::PointerMoved(p)]);
     }
-    let frames = 20;
-    let mut slowest = Duration::ZERO;
-    for k in 0..frames {
+    let mut frames = [Duration::ZERO; 20];
+    for (k, time) in frames.iter_mut().enumerate() {
         p += vec2(if k % 2 == 0 { 3. } else { -2. }, 1.);
         let before = rig.eq.settings().bands[50].f;
         let t = Instant::now();
         assert!(rig.frame(0.016, vec![Event::PointerMoved(p)]), "every frame is an edit");
-        slowest = slowest.max(t.elapsed());
+        *time = t.elapsed();
         // The graph draws from the settings, which change in the same frame.
         assert_ne!(rig.eq.settings().bands[50].f, before);
     }
     rig.button(p, PointerButton::Primary, false);
-    assert!(slowest < Duration::from_millis(25), "slowest drag frame {slowest:?}");
     assert!(rig.eq.wait_for_build(Duration::from_secs(30)), "the last edit is built");
+    let t = Instant::now();
+    drop(Prepared::new(rig.eq.settings(), rig.eq.sample_rate()));
+    let build = t.elapsed();
+    frames.sort();
+    let typical = frames[frames.len() / 2];
+    assert!(typical < build / 2, "drag frame {typical:?}, build {build:?}");
 }
 
 #[test]
