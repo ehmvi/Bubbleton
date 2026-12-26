@@ -95,64 +95,59 @@ impl MonoRing {
 /// Remove DC in place and estimate the fundamental in Hz, if the window passes
 /// both the RMS gate and YIN's periodicity threshold (sections 2.4–2.5).
 pub fn detect_pitch(buf: &mut [f32], sr: f32) -> Option<f32> {
-    Yin::default().detect(buf, sr)
-}
-
-/// Scratch space retained between UI frames.
-#[derive(Default)]
-struct Yin {
-    d: Vec<f32>,
-    cmnd: Vec<f32>,
-}
-
-impl Yin {
-    fn detect(&mut self, buf: &mut [f32], sr: f32) -> Option<f32> {
-        if buf.is_empty() || !sr.is_finite() || sr <= 0.0 {
-            return None;
-        }
-        let n = buf.len() as f32;
-        let mean = buf.iter().sum::<f32>() / n;
-        let mut energy = 0.0;
-        for x in buf.iter_mut() {
-            *x -= mean;
-            energy += *x * *x;
-        }
-        if !energy.is_finite() || (energy / n).sqrt() < SILENCE_RMS {
-            return None;
-        }
-
-        let w = buf.len() / 2;
-        let tau_min = ((sr / MAX_HZ) as usize).max(2);
-        let tau_max = ((sr / MIN_HZ) as usize).saturating_add(2).min(w.saturating_sub(2));
-        if tau_min > tau_max {
-            return None;
-        }
-        let Self { d, cmnd } = self;
-        d.resize(tau_max + 2, 0.0);
-        cmnd.resize(tau_max + 2, 1.0);
-        let mut run = 0.0;
-        for tau in 1..=tau_max + 1 {
-            let mut sum = 0.0;
-            for (&x, &y) in buf[..w].iter().zip(&buf[tau..tau + w]) {
-                let diff = x - y;
-                sum += diff * diff;
-            }
-            d[tau] = sum;
-            run += sum;
-            cmnd[tau] = if run > 0.0 { sum * tau as f32 / run } else { 1.0 };
-        }
-
-        // No global-minimum fallback. Refine the first trough using the raw differences.
-        let mut t = (tau_min..=tau_max).find(|&t| cmnd[t] < YIN_THRESHOLD)?;
-        while t < tau_max && cmnd[t] > cmnd[t + 1] {
-            t += 1;
-        }
-        let (a, b, c) = (d[t - 1], d[t], d[t + 1]);
-        let den = a - 2.0 * b + c;
-        let shift = if den.abs() > 1e-9 { 0.5 * (a - c) / den } else { 0.0 };
-        let f = sr / (t as f32 + shift);
-        (f.is_finite() && (MIN_HZ..=MAX_HZ).contains(&f)).then_some(f)
+    if buf.is_empty() || !sr.is_finite() || sr <= 0.0 {
+        return None;
     }
+    let n = buf.len() as f32;
+    let mean = buf.iter().sum::<f32>() / n;
+    let mut energy = 0.0;
+    for x in buf.iter_mut() {
+        *x -= mean;
+        energy += *x * *x;
+    }
+    if !energy.is_finite() || (energy / n).sqrt() < SILENCE_RMS {
+        return None;
+    }
+
+    let w = buf.len() / 2;
+    let tau_min = ((sr / MAX_HZ) as usize).max(2);
+    let tau_max = ((sr / MIN_HZ) as usize).saturating_add(2).min(w.saturating_sub(2));
+    if tau_min > tau_max {
+        return None;
+    }
+    // The raw and normalised differences of one lag. The running sum needs every lag from 1 up,
+    // but none past the first trough, so compute them on the way there.
+    let mut run = 0.0;
+    let mut lag = |tau: usize| {
+        let mut sum = 0.0;
+        for (&x, &y) in buf[..w].iter().zip(&buf[tau..tau + w]) {
+            let diff = x - y;
+            sum += diff * diff;
+        }
+        run += sum;
+        (sum, if run > 0.0 { sum * tau as f32 / run } else { 1.0 })
+    };
+
+    // No global-minimum fallback. Refine the first trough using the raw differences.
+    let dips = |(_, norm): (f32, f32)| norm < YIN_THRESHOLD;
+    let (mut t, mut before, mut here) = (1, 0.0, lag(1));
+    while t < tau_min || !dips(here) {
+        if t == tau_max {
+            return None;
+        }
+        t += 1;
+        (before, here) = (here.0, lag(t));
+    }
+    let mut after = lag(t + 1);
+    while t < tau_max && here.1 > after.1 {
+        t += 1;
+        (before, here, after) = (here.0, after, lag(t + 1));
+    }
+    let (a, b, c) = (before, here.0, after.0);
+    let den = a - 2.0 * b + c;
+    let shift = if den.abs() > 1e-9 { 0.5 * (a - c) / den } else { 0.0 };
+    let f = sr / (t as f32 + shift);
+    (f.is_finite() && (MIN_HZ..=MAX_HZ).contains(&f)).then_some(f)
 }
 
 /// Range and default of the A4 reference control, in Hz.
@@ -217,7 +212,6 @@ pub struct TunerTracker {
     last_frame: Instant,
     last_analyzed: u64,
     buf: Vec<f32>,
-    yin: Yin,
     /// Reference of the current frame, in Hz.
     a4: f32,
 }
@@ -245,7 +239,6 @@ impl TunerTracker {
             last_frame: now,
             last_analyzed: 0,
             buf: Vec::new(),
-            yin: Yin::default(),
             a4: A4_DEFAULT,
         }
     }
@@ -276,7 +269,7 @@ impl TunerTracker {
             self.last_analyzed = total;
             self.buf.resize(n, 0.0);
             ring.copy_ending_at(total, &mut self.buf);
-            if let Some(f) = self.yin.detect(&mut self.buf, sr) {
+            if let Some(f) = detect_pitch(&mut self.buf, sr) {
                 let (note, cents) = hz_to_note_cents(f, self.a4);
                 self.track(note, cents, now);
             }
@@ -378,6 +371,63 @@ mod tests {
         for hz in [82.41, 77.3, 440.0, 659.25, 1200.0] {
             assert_pitch(&mut sine(hz, 4096), hz);
         }
+    }
+
+    /// YIN over every lag, as the definition reads.
+    fn full_search(buf: &[f32], sr: f32) -> Option<f32> {
+        let mean = buf.iter().sum::<f32>() / buf.len() as f32;
+        let buf: Vec<f32> = buf.iter().map(|x| x - mean).collect();
+        let w = buf.len() / 2;
+        let tau_min = (sr / MAX_HZ) as usize;
+        let tau_max = ((sr / MIN_HZ) as usize + 2).min(w - 2);
+        let (mut d, mut norm, mut run) = (vec![0.0], vec![1.0], 0.0);
+        for tau in 1..=tau_max + 1 {
+            let sum = (0..w).fold(0.0, |s, i| s + (buf[i] - buf[i + tau]) * (buf[i] - buf[i + tau]));
+            run += sum;
+            d.push(sum);
+            norm.push(if run > 0.0 { sum * tau as f32 / run } else { 1.0 });
+        }
+        let mut t = (tau_min..=tau_max).find(|&t| norm[t] < YIN_THRESHOLD)?;
+        while t < tau_max && norm[t] > norm[t + 1] {
+            t += 1;
+        }
+        let den = d[t - 1] - 2.0 * d[t] + d[t + 1];
+        let shift = if den.abs() > 1e-9 {
+            0.5 * (d[t - 1] - d[t + 1]) / den
+        } else {
+            0.0
+        };
+        Some(sr / (t as f32 + shift)).filter(|f| (MIN_HZ..=MAX_HZ).contains(f))
+    }
+
+    #[test]
+    fn stopping_at_the_first_trough_changes_no_bit() {
+        let mut seed = 1u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed as f32 / u32::MAX as f32 - 0.5
+        };
+        let (mut found, mut missed) = (0, 0);
+        for step in 0..60 {
+            let hz = 42.0 * 1.0625f32.powi(step);
+            for dirt in [0.0, 0.05, 0.5, 4.0] {
+                // A string with overtones, down to noise that hides it.
+                let wave: Vec<f32> = (0..4096)
+                    .map(|i| {
+                        let x = TAU * hz * i as f32 / SR;
+                        x.sin() + 0.6 * (2.0 * x).sin() + 0.3 * (3.01 * x).sin() + dirt * noise()
+                    })
+                    .collect();
+                let want = full_search(&wave, SR);
+                assert_eq!(
+                    detect_pitch(&mut wave.clone(), SR).map(f32::to_bits),
+                    want.map(f32::to_bits),
+                    "{hz} Hz, noise {dirt}"
+                );
+                if want.is_some() { found += 1 } else { missed += 1 }
+            }
+        }
+        assert!(found > 50 && missed > 50, "{found} found, {missed} missed");
     }
 
     #[test]
