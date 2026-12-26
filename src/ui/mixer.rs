@@ -250,6 +250,39 @@ mod tests {
         }
     }
 
+    /// Every new clip rectangle costs the interface a draw call and two buffer uploads per frame.
+    #[test]
+    fn a_strip_shares_one_draw_call() {
+        let draw_calls = |tracks: usize| {
+            let mut sess = Session::default();
+            for i in 2..tracks {
+                sess.strips.insert(i, Strip::new(Kind::Track, "Microphone", i, 2));
+            }
+            for (k, s) in sess.strips.iter_mut().enumerate() {
+                s.id = k as u32 + 1;
+            }
+            let mut app = App::blank(sess);
+            let ctx = egui::Context::default();
+            super::super::style::apply(&ctx);
+            let size = vec2(300.0 + tracks as f32 * STRIP_PITCH, 760.0);
+            let mut calls = 0;
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| show(&mut app, ui));
+                out.textures_delta.clear();
+                calls = ctx.tessellate(out.shapes, 1.0).len();
+            }
+            calls
+        };
+        let (few, many) = (draw_calls(4), draw_calls(24));
+        println!("{few} draw calls with 4 tracks, {many} with 24");
+        // A strip is one, and its bubble with the value over it takes a few more.
+        assert!((many - few).div_ceil(20) <= 4, "{few} with 4 tracks, {many} with 24");
+    }
+
     #[test]
     fn headless_frames_draw() {
         let mut app = App::blank(Session::default());

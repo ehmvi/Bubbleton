@@ -22,13 +22,43 @@ pub fn button(ui: &mut egui::Ui, rect: egui::Rect, text: &str, active: bool) -> 
     }
 }
 
+/// [`egui::Painter::text`] cut to `bounds`. The text gets a clip rectangle of its own only when
+/// it sticks out: each new one costs a draw call and two buffer uploads in every frame.
+#[allow(clippy::too_many_arguments)]
+pub fn text_within(
+    ui: &egui::Ui,
+    bounds: Rect,
+    pos: egui::Pos2,
+    align: Align2,
+    text: &str,
+    font: egui::FontId,
+    colour: Color32,
+) {
+    let p = ui.painter();
+    let galley = p.layout_no_wrap(text.to_owned(), font, colour);
+    let at = align.anchor_size(pos, galley.size()).min;
+    if bounds.contains_rect(galley.mesh_bounds.translate(at.to_vec2())) {
+        p.galley(at, galley, colour);
+    } else {
+        p.with_clip_rect(ui.clip_rect().intersect(bounds))
+            .galley(at, galley, colour);
+    }
+}
+
 /// [`button`] with explicit fill and label colours (the strip's solo "S" uses the `solo` fill).
 pub fn button_colored(ui: &mut egui::Ui, rect: Rect, text: &str, fill: Color32, label: Color32) -> egui::Response {
     let id = rect_id(ui, "button", text, rect);
     let resp = ui.interact(rect, id, Sense::click());
-    let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
-    p.rect_filled(rect, ROUND.min(rect.height() * 0.3), fill);
-    p.text(rect.center(), Align2::CENTER_CENTER, text, mono(TEXT_PT), label);
+    ui.painter().rect_filled(rect, ROUND.min(rect.height() * 0.3), fill);
+    text_within(
+        ui,
+        rect,
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        mono(TEXT_PT),
+        label,
+    );
     resp
 }
 
@@ -129,7 +159,7 @@ pub fn value_box(
         Sense::hover()
     };
     let resp = ui.interact(rect, id, sense);
-    let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+    let p = ui.painter().clone();
     p.rect_filled(rect, ROUND, col(t.field));
     if let Some(f) = fill {
         let f = f.clamp(0.0, 1.0);
@@ -171,7 +201,9 @@ pub fn value_box(
     if resp.hovered() || resp.dragged() {
         p.rect_stroke(rect, ROUND, Stroke::new(1.0, col(t.dim)), StrokeKind::Inside);
     }
-    p.text(
+    text_within(
+        ui,
+        rect,
         rect.center(),
         Align2::CENTER_CENTER,
         text,
@@ -246,7 +278,7 @@ pub fn combo_frame(ui: &mut egui::Ui, id: Id, rect: Rect, text: &str, enabled: b
     let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
     let t = theme();
     // No border at rest, the hovered widget stroke of the style otherwise.
-    let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect.expand(1.0)));
+    let p = ui.painter();
     let radius = CornerRadius::same(ROUND as u8);
     p.rect_filled(rect, radius, col(t.field));
     if resp.hovered() && enabled {

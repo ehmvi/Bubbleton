@@ -513,7 +513,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, i: usize, rect: egui::Rect) {
     show_in_band(app, ui, i, rect, band);
 }
 
+/// Everything in a strip shares its clip rectangle, so that it paints in one draw call.
 pub(super) fn show_in_band(app: &mut App, ui: &mut egui::Ui, i: usize, rect: Rect, band: SendBand) {
+    let clip = ui.clip_rect();
+    ui.set_clip_rect(clip.intersect(rect));
+    show_clipped(app, ui, i, rect, band);
+    ui.set_clip_rect(clip);
+}
+
+fn show_clipped(app: &mut App, ui: &mut egui::Ui, i: usize, rect: Rect, band: SendBand) {
     if i >= app.chans.len() {
         return;
     }
@@ -526,7 +534,7 @@ pub(super) fn show_in_band(app: &mut App, ui: &mut egui::Ui, i: usize, rect: Rec
     let map_mode = app.map_mode;
     let edit = !map_mode;
     let id = |salt: &'static str| Id::unique(("strip", sid, salt));
-    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+    let painter = ui.painter().clone();
 
     // The body takes clicks so the mixer background behind it does not. It is registered
     // first, so it is hovered only where no control of the strip lies on top.
@@ -736,8 +744,7 @@ fn header_name_width(g: &Geo, kind: Kind) -> f32 {
 fn draw_header(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo) {
     let ink = col(theme().text);
     let (sid, kind) = (app.chans[i].s.id, app.chans[i].s.kind);
-    let clip = ui.clip_rect();
-    let hp = ui.painter().with_clip_rect(clip.intersect(g.header));
+    let hp = ui.painter().clone();
     let resp = ui.interact(g.header, Id::unique(("strip", sid, "hdr")), Sense::click_and_drag());
     if super::browser::drag_pointer(ui, g.header).is_some() {
         hp.rect_stroke(g.header, 0.0, Stroke::new(2.0, col(theme().orange)), StrokeKind::Inside);
@@ -1038,10 +1045,7 @@ fn draw_routing(
     let s = &app.chans[i].s;
     let (sid, kind) = (s.id, s.kind);
     let id = |salt: &'static str| Id::unique(("strip", sid, salt));
-    let p = ui.painter().with_clip_rect(
-        ui.clip_rect()
-            .intersect(Rect::from_min_max(pos2(g.x0, g.y0), pos2(g.x1, g.y1))),
-    );
+    let p = ui.painter().clone();
     let mut route: Option<Route> = None;
     let is_midi = s.is_midi();
 
@@ -1200,20 +1204,22 @@ fn draw_routing(
 
 fn draw_lufs(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo) {
     let t = theme();
-    let p = ui
-        .painter()
-        .with_clip_rect(ui.clip_rect().intersect(g.lufs.expand(1.0)));
     let r = g.lufs;
+    let bounds = r.expand(1.0);
     let l = app.chans[i].meter.lufs.get();
     let cx = r.center().x;
-    p.text(
+    widgets::text_within(
+        ui,
+        bounds,
         pos2(cx - 2.0, r.center().y),
         Align2::RIGHT_CENTER,
-        lufs_text(l),
+        &lufs_text(l),
         mono(LUFS_PT),
         col(t.text),
     );
-    p.text(
+    widgets::text_within(
+        ui,
+        bounds,
         pos2(cx + 1.0, r.center().y),
         Align2::LEFT_CENTER,
         "LUFS",
@@ -1228,8 +1234,8 @@ fn draw_lufs(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo) {
 fn draw_fader(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, edit: bool) {
     let t = theme();
     let sid = app.chans[i].s.id;
-    let area = Rect::from_min_max(pos2(g.x0, g.y0), pos2(g.x1, g.y1)).intersect(ui.clip_rect());
-    let p = ui.painter().with_clip_rect(area);
+    let area = ui.clip_rect();
+    let p = ui.painter().clone();
     if g.h <= 0.0 {
         return;
     }
@@ -1377,10 +1383,7 @@ fn draw_power(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, edit: bool) {
     let s = &app.chans[i].s;
     let (sid, kind, on) = (s.id, s.kind, s.active);
     let base = if kind == Kind::Return { t.orange } else { t.cyan };
-    let p = ui.painter().with_clip_rect(
-        ui.clip_rect()
-            .intersect(Rect::from_min_max(pos2(g.x0, g.y0), pos2(g.x1, g.y1))),
-    );
+    let p = ui.painter().clone();
     let c = g.power.center();
     let icon = if on {
         let sc = |v: u8| (v as f32 * 0.18 + 0.5) as u8;
@@ -1431,7 +1434,7 @@ fn draw_solo(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, edit: bool) {
     let resp = if edit {
         widgets::button_colored(ui, g.solo, "S", fill, label)
     } else {
-        let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(g.solo));
+        let p = ui.painter();
         p.rect_filled(g.solo, 1.0, fill);
         p.text(g.solo.center(), Align2::CENTER_CENTER, "S", mono(TEXT_PT), label);
         ui.interact(g.solo, Id::unique(("strip", sid, "solo")), Sense::hover())
